@@ -1,0 +1,20 @@
+{
+  "provider": "astral-sh/python-build-standalone",
+  "release": "20261201",
+  "version": "3.12.16",
+  "flavor": "install_only_stripped",
+  "assets": {
+    "arm64": {
+      "filename": "cpython-3.12.16+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-aarch64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "36a3944fac60849b70a557f7b3ae6bbe71ffd8776a903b836e9517067de83f65",
+      "download_bytes": 25272624
+    },
+    "x86_64": {
+      "filename": "cpython-3.12.16+20261201-x86_64-apple-darwin-install_only_stripped.tar.gz",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "67787e702e1deee0e5b718668371b122ae3df669298890c47a5a1b03874b1607",
+      "download_bytes": 25006269
+    }
+  }
+}

@@ -1,0 +1,34 @@
+name: macOS build and unit tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Ensure OpenSSL 3
+        run: |
+          if ! brew list --versions openssl@3 >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
+          fi
+          echo "CODEX_QUOTA_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+      - name: Build and unit tests
+        run: ./test.sh --unit
+        env:
+          CODEX_QUOTA_SIGNING_DIR: ${{ runner.temp }}/quota-overlay-signing
+      # Interactive AX/window-ordering fixtures need a logged-in GUI session.
+      # They are intentionally run separately via ./test.sh --gui on a Mac.

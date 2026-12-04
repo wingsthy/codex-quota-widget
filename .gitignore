@@ -1,0 +1,30 @@
+# Generated applications, protocol dumps and private acceptance evidence.
+/build/
+*.app/
+*.app.backup-*/
+*.dmg
+
+# Python and macOS caches.
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local diagnostics and sampled process data.
+*.log
+*.sample.txt
+codex-quota-diagnostics*.json
+/diagnostics.json
+
+# Local environment, account and signing material must stay on the machine.
+.env
+.env.*
+!.env.example
+auth.json
+Signing/
+*.keychain
+*.keychain-db
+*.p12
+*.pfx
+*.key
+private-key.pem
+keychain-password

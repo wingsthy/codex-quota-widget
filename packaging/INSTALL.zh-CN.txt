@@ -1,0 +1,35 @@
+Codex 额度圆环 — macOS 自签名 Beta 安装包
+
+支持范围：Apple 芯片 (arm64)，macOS 13+ 构建目标。
+实际验证系统与限制见 README；Intel、Windows 尚无此预编译包。
+本包使用固定自签名，未使用 Developer ID 签名、未经 Apple 公证。
+当前完成开发机器验证；其他 Mac 下载后首次安装仍待实测，按 Beta 提供。
+macOS 可能提示无法验证开发者。仅确认来源与校验可信后，按 Apple 针对单个
+应用的“隐私与安全性 → 仍要打开”流程操作；不保证所有系统策略都允许。
+安装器和安装后的组件是两个 App，首次打开的系统确认可能需要分别处理。
+请勿关闭 Gatekeeper、重置辅助功能或关闭系统安全设置。
+
+安装：打开 Install Codex Quota.app，点击“检查并安装”。
+应用安装至 ~/Applications/Codex Quota Overlay.app，自动设置用户登录启动。
+请先安装独立 Codex CLI，并在终端用 ChatGPT 账号登录。
+安装前会检查 codex --version 和 codex login status。找不到 CLI 时可点击
+“选择 Codex CLI…”。终端中运行 command -v codex 可查看实际路径。
+升级默认沿用原 CLI 和 CODEX_HOME。安装过程不复制登录凭据。
+首次安装需允许该组件的辅助功能权限。此次同签名本机升级无需重新授权。
+不同签名的更新会被安装器拒绝，保留原应用和权限。
+
+内置独立 CPython，不要求用户安装 Python、OpenSSL 3 或 Xcode Command Line Tools。
+私有 Python 不运行 pip，也不改变用户的 PATH、Python、Conda 或 venv。
+私有运行时仅属于应用，删除应用即可一并移除。
+
+使用：前台每5秒、后台每60秒刷新，最多1个请求在途，4秒请求超时。
+点击其他应用时仅在原圆环位置仍露出且能安全校验时保留。
+被遮挡、最小化、侧栏覆盖或定位证据不足时隐藏。
+
+卸载：双击 Uninstall.command；移除应用与登录项。
+样式、诊断配置、旧应用备份和原本机签名资料保留，不删除用户环境。
+更新备份位于 ~/Applications/Codex Quota Overlay.app.backup-*，确认升级正常后可自行清理。
+
+许可证：项目 MIT；内置 CPython 及第三方运行时许可证见
+应用 Contents/Resources/Python/LICENSE* 和 THIRD_PARTY_LICENSES。
+不要分享本机 Signing、钥匙串、凭据或原始调试日志。
