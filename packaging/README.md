@@ -22,7 +22,7 @@
 `InstallerCore.swift` 使用系统 Foundation / ditto / codesign / launchctl，无 Python、OpenSSL 或编译器运行依赖。GUI 与 `--install` 使用同一个后端；`--verify` 校验安装内容与原签名，`--check-cli` 检查 CLI 与 ChatGPT 登录状态。`--install` 和 `--check-cli` 均可用 `--codex <绝对路径>` 指定可执行文件。
 
 1. 校验完整签名、应用标识、私有运行时以及新包是否满足原 App designated requirement。
-2. 检查选中的 CLI 及其 ChatGPT 登录状态。每条检查命令最多等待 5 秒，原始输出仅在内存中分类。
+2. 检查已配置的 CLI、独立安装或经过签名验证的桌面内置 CLI，以及它的 ChatGPT 登录状态。每条 CLI 检查命令最多等待 5 秒，原始输出仅在内存中分类。
 3. 在用户 Applications 内暂存并再校验。默认保留原 CLI 与 CODEX_HOME，用户可显式选择其他 CLI。所选 CLI 目录加入该组件的 LaunchAgent PATH，以便启动依赖同目录 Node 的 npm CLI。
 4. 停止原用户 LaunchAgent，备份原 App，原位置替换，原生写入 plist，启动原 label。
 5. 替换或启动失败时尝试回滚原 App / plist / 启动项。配置、Signing、认证、TCC 均不改。

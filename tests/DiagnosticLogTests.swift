@@ -24,6 +24,9 @@ struct DiagnosticLogTests {
         precondition(PublicDiagnosticEvent.from("Model fallback: PRIVATE BODY") == nil)
         precondition(PublicDiagnosticEvent.from("Quota refresh unavailable: reason=PRIVATE") == nil)
         precondition(PublicDiagnosticEvent.from("Overlay placement: aligned")?["state"] == "aligned")
+        precondition(PublicDiagnosticEvent.from("Overlay placement reason: no-free-gap")?["state"] == "no-free-gap")
+        precondition(PublicDiagnosticEvent.from("Main composer covered: sidebar-at-model")?["state"] == "sidebar-covered")
+        precondition(PublicDiagnosticEvent.from("Overlay placement reason: SECRET") == nil)
         var captured: [String] = []
         let log = DiagnosticLog(subsystem: "test", category: "test", configuration: .init()) { captured.append($0) }
         log.notice("Quota updated: remaining=75, fetched_at=123")
@@ -40,6 +43,11 @@ struct DiagnosticLogTests {
         precondition(captured.count == 3 && captured.last?.contains("available") == true,
                      "Recovery must appear immediately after an error state")
         precondition(PublicDiagnosticEvent.from("Quota activity: source=native active=false reader_present=true")?["state"] == "false")
+        let previousCount = captured.count
+        log.notice("Overlay placement reason: no-free-gap")
+        log.notice("Overlay placement reason: ax-interrupted")
+        log.notice("Overlay placement reason: no-free-gap")
+        precondition(captured.count == previousCount + 2, "Alternating reasons remain rate-limited independently")
         print("Diagnostic log privacy and configuration tests passed")
     }
 }

@@ -10,11 +10,11 @@ macOS 上的独立额度覆盖组件：在 Codex 主会话输入框旁显示当�
 
 ### 自签名 Beta 安装包（Apple 芯片）
 
-从 [GitHub Beta 发布页](https://github.com/wingsthy/codex-quota-widget/releases/tag/v1.1.1-beta) 下载 `Codex-Quota-1.1.1-macOS-arm64-self-signed-beta.dmg` 和同名 `.sha256` 文件。在下载目录用 `shasum -a 256 -c Codex-Quota-1.1.1-macOS-arm64-self-signed-beta.dmg.sha256` 核对安装包。打开 DMG，运行 **Install Codex Quota.app** 并点击“检查并安装”。安装器会校验签名、保留原应用备份，并设置用户登录启动。安装至 `~/Applications/Codex Quota Overlay.app`。
+在 [GitHub Releases](https://github.com/wingsthy/codex-quota-widget/releases) 下载 Apple 芯片自签名 Beta DMG 和同名 `.sha256` 文件。在下载目录用 `shasum -a 256 -c <校验文件名>` 核对安装包。打开 DMG，运行 **Install Codex Quota.app** 并点击“检查并安装”。安装器会校验签名、保留原应用备份，并设置用户登录启动。安装至 `~/Applications/Codex Quota Overlay.app`。
 
-- 包内提供私有 CPython。**安装使用无需额外安装 Python、OpenSSL 3 或 Xcode Command Line Tools**。请先安装独立 Codex CLI，并用 ChatGPT 账号登录。
+- 包内提供私有 CPython。**安装使用无需额外安装 Python、OpenSSL 3 或 Xcode Command Line Tools**。请先在 ChatGPT 桌面版中登录，或用已安装的独立 Codex CLI 登录 ChatGPT。
 - 点击“检查并安装”后，安装器先运行 `codex --version` 和 `codex login status`。CLI 缺失、无法启动或登录状态未通过时，按窗口提示处理后重试。
-- 安装器会沿用已有 CLI 路径，首次安装时查找 `~/.local/bin/codex`、`/opt/homebrew/bin/codex`、`/usr/local/bin/codex`。用 NVM、asdf 或自定义目录时，可在终端运行 `command -v codex` 确认位置，再点击“选择 Codex CLI…”指定文件。若选中的是依赖交互 shell 的 shim，可改选实际可执行文件。
+- 安装器会沿用已有 CLI 路径，首次安装时查找 `~/.local/bin/codex`、`/opt/homebrew/bin/codex`、`/usr/local/bin/codex`。找不到独立 CLI 时，1.1.2 起会验证并尝试 ChatGPT 桌面版自带的 CLI。用自定义目录时，可在终端运行 `command -v codex`，再点击「选择 Codex CLI…」指定实际可执行文件。两处都找不到时，点击「CLI 安装帮助」。
 - 私有 Python 通过 App 内绝对路径和 `-I -S -B` 启动，与用户的 Python、Conda、venv 和 shell 环境隔离。CLI 路径仅写入组件自己的启动配置。
 - 升级默认沿用原 LaunchAgent 的 CLI / CODEX_HOME 路径，移除旧的外部 Python 路径。样式、Signing 与凭据不变。新旧签名身份不一致时会在停止原组件前拒绝更新。
 - 首次安装需在「系统设置 → 隐私与安全性 → 辅助功能」允许组件。本机同签名升级不重新申请权限；签名身份或系统权限变化不能保证复用授权。

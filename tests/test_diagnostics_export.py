@@ -27,6 +27,12 @@ class DiagnosticsExportTests(unittest.TestCase):
         result = export.sanitize({'type': 'quota-overlay-event', 'event': 'lookup-slow', 'wall_ms': 'NaN', 'cpu_ms': -1})
         self.assertEqual(result, {'event': 'lookup-slow'})
 
+    def test_placement_reason_is_allowlisted(self):
+        event = {'type': 'quota-overlay-event', 'event': 'placement-reason', 'state': 'sidebar-covered',
+                 'frame': 'PRIVATE GEOMETRY', 'editor_text': 'PRIVATE CONTENT'}
+        self.assertEqual(export.sanitize(event), {'event': 'placement-reason', 'state': 'sidebar-covered'})
+        self.assertIsNone(export.sanitize(dict(event, state='PRIVATE CONTENT')))
+
     def test_collector_is_bounded_and_skips_legacy_text(self):
         line = json.dumps({'type': 'quota-overlay-event', 'event': 'placement', 'state': 'aligned'})
         records, omitted, truncated = export.collect([line] * (export.MAX_RECORDS + 1))

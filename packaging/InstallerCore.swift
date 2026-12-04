@@ -10,7 +10,7 @@ struct InstallFailure: LocalizedError {
 enum CodexPreflight {
     static func check(environment: [String: String], timeout: TimeInterval = 5) throws {
         guard let path = environment["CODEX_QUOTA_CODEX"] else {
-            throw InstallFailure(message: "找不到 Codex CLI。请先安装，或选择已安装的 codex 可执行文件。")
+            throw InstallFailure(message: "找不到 Codex CLI。请先安装并登录 ChatGPT 桌面版，或按「CLI 安装帮助」安装独立 CLI。已安装在自定义目录时，可点「选择 Codex CLI…」。")
         }
         let executable = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         guard path.hasPrefix("/"),
@@ -139,6 +139,38 @@ struct UserInstallation {
         data.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
     }
 
+    static func desktopCLI(in app: URL, verify: (URL) -> Bool) -> URL? {
+        guard (try? bundleInfo(app)["CFBundleIdentifier"] as? String) == "com.openai.codex" else { return nil }
+        let root = app.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        let paths = ["Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex", "Contents/Resources/codex"]
+        return paths.lazy.map { app.appendingPathComponent($0) }.first { path in
+            let resolved = path.standardizedFileURL.resolvingSymlinksInPath()
+            return resolved.path.hasPrefix(root)
+                && (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                && FileManager.default.isExecutableFile(atPath: path.path)
+                && verify(resolved)
+        }
+    }
+
+    private func installedDesktopCLI() -> URL? {
+        let identifier = "com.openai.codex"
+        let candidates = [NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier),
+                          URL(fileURLWithPath: "/Applications/ChatGPT.app"),
+                          URL(fileURLWithPath: "/Applications/Codex.app"),
+                          home.appendingPathComponent("Applications/ChatGPT.app"),
+                          home.appendingPathComponent("Applications/Codex.app")].compactMap { $0 }
+        var seen = Set<URL>()
+        for app in candidates where seen.insert(app.standardizedFileURL.resolvingSymlinksInPath()).inserted {
+            let cli = Self.desktopCLI(in: app) { executable in
+                // Verify OpenAI's Apple-issued signing identity before automatically running bundled code.
+                let requirement = #"=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2""#
+                return (try? Self.run("/usr/bin/codesign", ["--verify", "--strict", "--test-requirement", requirement, executable.path])) != nil
+            }
+            if let cli { return cli }
+        }
+        return nil
+    }
+
     func environment(previous: [String: Any]?, selectedCLI: String? = nil) -> [String: String] {
         let old = previous?["EnvironmentVariables"] as? [String: String] ?? [:]
         var env: [String: String] = [:]
@@ -151,6 +183,7 @@ struct UserInstallation {
             for path in [home.appendingPathComponent(".local/bin/codex").path, "/opt/homebrew/bin/codex", "/usr/local/bin/codex"] {
                 if fm.isExecutableFile(atPath: path) { env["CODEX_QUOTA_CODEX"] = path; break }
             }
+            if env["CODEX_QUOTA_CODEX"] == nil { env["CODEX_QUOTA_CODEX"] = installedDesktopCLI()?.path }
         }
         // npm launchers can require a node executable alongside codex. Finder
         // does not inherit the terminal's full PATH, so save the chosen directory.

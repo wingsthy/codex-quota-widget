@@ -36,6 +36,24 @@ struct InstallerCoreTests {
           *) exit 9 ;;
         esac
         """
+        let desktop = root.appendingPathComponent("Renamed ChatGPT.app")
+        let embedded = desktop.appendingPathComponent("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
+        try executable(at: embedded, script: loggedIn)
+        let info = desktop.appendingPathComponent("Contents/Info.plist")
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.openai.codex"], format: .xml, options: 0).write(to: info)
+        precondition(UserInstallation.desktopCLI(in: desktop, verify: { _ in true }) == embedded)
+        precondition(UserInstallation.desktopCLI(in: desktop, verify: { _ in false }) == nil,
+                     "Auto-detection must reject an untrusted desktop executable")
+        try FileManager.default.removeItem(at: embedded)
+        let outside = root.appendingPathComponent("outside/codex")
+        try executable(at: outside, script: loggedIn)
+        try FileManager.default.createSymbolicLink(at: embedded, withDestinationURL: outside)
+        precondition(UserInstallation.desktopCLI(in: desktop, verify: { _ in true }) == nil,
+                     "Auto-detection must stay inside the desktop bundle")
+        let legacy = desktop.appendingPathComponent("Contents/Resources/codex")
+        try executable(at: legacy, script: loggedIn)
+        precondition(UserInstallation.desktopCLI(in: desktop, verify: { _ in true }) == legacy)
+
         try executable(at: defaultCLI, script: loggedIn)
         try backend.checkCLI()
         // The executable can be in a directory with spaces and can depend on

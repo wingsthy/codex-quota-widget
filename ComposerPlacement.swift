@@ -545,6 +545,26 @@ enum ComposerPlacement {
 
     enum AnchorKind { case nativeRing, modelButton }
 
+    struct FooterSearchBudget {
+        private var remaining = 80
+        private var deadline: TimeInterval?
+
+        func hasRoom(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+            remaining > 0 && (deadline.map { now < $0 } ?? true)
+        }
+
+        mutating func take(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+            guard hasRoom(at: now) else { return false }
+            if deadline == nil { deadline = now + 0.06 }
+            remaining -= 1
+            return true
+        }
+    }
+
+    static func canSearchParentFooter(completed: Bool, sameEditor: Bool, foundAnchor: Bool) -> Bool {
+        completed && sameEditor && !foundAnchor
+    }
+
     enum ModelHit {
         case visible, sidebar, obstructed, unavailable, broadMainGroup
     }
@@ -1031,6 +1051,7 @@ final class ComposerLocator {
         quotaActivity = false
         mayDeferRetainedMovement = false
         if recoveryStartedAt == nil { recoveryStartedAt = startedAt }
+        log.notice("Overlay placement reason: ax-interrupted")
         return .indicatorUnavailable
     }
 
@@ -1182,7 +1203,8 @@ final class ComposerLocator {
             } else if let composer = focusedComposer ?? recovery.composer ?? cachedMainComposer {
                 cachedMainComposer = composer
                 beginPhase("local-search")
-                let controls = findControlsInComposer(composer, windowFrame: windowFrame)
+                var budget = ComposerPlacement.FooterSearchBudget()
+                let controls = findControlsInComposer(composer, windowFrame: windowFrame, budget: &budget)
                 if let editor = controls.editor { cachedEditor = editor }
                 if let indicator = controls.indicator {
                     cachedIndicator = indicator
@@ -1234,9 +1256,11 @@ final class ComposerLocator {
         }
         guard !readPass.interrupted else { return .indicatorUnavailable }
         guard let indicatorFrame, let editor = cachedEditor else {
+            log.notice("Overlay placement reason: \(cachedEditor == nil ? "editor-missing" : "anchor-missing")")
             return hasSecondaryPane ? .mainIndicatorUnavailable : .indicatorUnavailable
         }
         guard ComposerPlacement.matchesComposer(indicator: indicatorFrame, editor: editor.frame) else {
+            log.notice("Overlay placement reason: pair-mismatch")
             cachedIndicator = nil
             cachedEditor = nil
             return .mainIndicatorUnavailable
@@ -1249,9 +1273,15 @@ final class ComposerLocator {
             case .sidebar:
                 noteCovered("sidebar-at-model")
                 return .mainIndicatorUnavailable
-            case .unavailable: return .indicatorUnavailable
-            case .obstructed: return .obstructed
-            case .broadMainGroup: return .modelVisibilityUnconfirmed
+            case .unavailable:
+                if !readPass.interrupted { log.notice("Overlay placement reason: model-hit-unavailable") }
+                return .indicatorUnavailable
+            case .obstructed:
+                if !readPass.interrupted { log.notice("Overlay placement reason: model-hit-mismatch") }
+                return .obstructed
+            case .broadMainGroup:
+                log.notice("Overlay placement reason: model-hit-unconfirmed")
+                return .modelVisibilityUnconfirmed
             }
         }
         if !isModelAnchor, let label = cachedIndicator?.label {
@@ -1309,6 +1339,7 @@ final class ComposerLocator {
                (alternativeSurface == nil || gapIsClear(app: app, pid: pid, frame: retained, avoidContent: true)) {
                 return .retainingAlignment(retained)
             }
+            if !readPass.interrupted, !sidebarCoverage.hidden { log.notice("Overlay placement reason: no-free-gap") }
             return .obstructed
         }
         passPlacementValidated = true
@@ -1773,6 +1804,7 @@ final class ComposerLocator {
             fallbackReport("root", "reason=\(readPass.interrupted ? "interrupted" : "editor-missing")")
             return
         }
+        var budget = ComposerPlacement.FooterSearchBudget()
         var parent = element(attribute(editor.element, kAXParentAttribute))
         for _ in 0..<5 {
             guard let node = parent else { fallbackReport("root", "reason=no-parent"); break }
@@ -1785,7 +1817,7 @@ final class ComposerLocator {
             if bounds.contains(editor.frame), bounds.maxY >= editor.frame.maxY + 24 {
                 beginPhase("footer-fallback")
                 fallbackReport("root", "reason=scanning editor=\(editor.frame) container=\(bounds)")
-                let controls = findControlsInComposer(node, windowFrame: window, allowModel: true)
+                let controls = findControlsInComposer(node, windowFrame: window, allowModel: true, budget: &budget)
                 lastModelScanAt = ProcessInfo.processInfo.systemUptime
                 if let foundEditor = controls.editor, CFEqual(foundEditor.element, editor.element),
                    let anchor = controls.indicator {
@@ -1808,12 +1840,16 @@ final class ComposerLocator {
                         label: freshLabel, readAt: ProcessInfo.processInfo.systemUptime, kind: anchor.kind)
                     cachedMainComposer = node
                     search = nil
+                    return
                 } else {
                     let sameEditor = controls.editor.map { CFEqual($0.element, editor.element) } ?? false
                     fallbackReport("accept", "reason=no-pair same_editor=\(sameEditor) anchor=\(controls.indicator != nil)")
-                    if cachedIndicator?.kind == .modelButton { cachedIndicator = nil }
+                    // A nested editor wrapper can be tall enough to pass the
+                    // geometry gate while its footer is a sibling. Expand only
+                    // after a complete scan found this editor and no anchor.
+                    guard ComposerPlacement.canSearchParentFooter(completed: controls.complete,
+                        sameEditor: sameEditor, foundAnchor: controls.indicator != nil), budget.hasRoom() else { break }
                 }
-                return
             }
             parent = element(attribute(node, kAXParentAttribute))
         }
@@ -1928,7 +1964,8 @@ final class ComposerLocator {
         return (nil, nil)
     }
 
-    private func findControlsInComposer(_ composer: AXUIElement, windowFrame: CGRect, allowModel: Bool = false) -> (indicator: Indicator?, editor: Editor?) {
+    private func findControlsInComposer(_ composer: AXUIElement, windowFrame: CGRect, allowModel: Bool = false,
+        budget: inout ComposerPlacement.FooterSearchBudget) -> (indicator: Indicator?, editor: Editor?, complete: Bool) {
         let startingBatches = footerLabelBatchReads
         let startingSingles = footerLabelSingleReads
         var pending = [composer]
@@ -1942,9 +1979,7 @@ final class ComposerLocator {
                 fallbackReport("scan", "nodes=\(visited) complete=\(pending.isEmpty) interrupted=\(readPass.interrupted) editors=\(editors.count) rings=\(indicators.filter { $0.kind == .nativeRing }.count) models=\(indicators.filter { $0.kind == .modelButton }.count) selected=\(selection) label_batches=\(footerLabelBatchReads - startingBatches) label_singles=\(footerLabelSingleReads - startingSingles) buttons=\(buttons.joined(separator: ";"))")
             }
         }
-        let deadline = Date().addingTimeInterval(0.06)
-        for _ in 0..<80 {
-            guard Date() < deadline, let current = pending.popLast() else { break }
+        while !pending.isEmpty, !readPass.interrupted, budget.take(), let current = pending.popLast() {
             visited += 1
             guard let role = attribute(current, kAXRoleAttribute) as? String else { continue }
             if paneOf(current) == .secondary {
@@ -1955,7 +1990,7 @@ final class ComposerLocator {
                 guard let labels = footerButtonLabels(current) else {
                     // An incomplete label batch cannot establish native-ring absence.
                     selection = "labels-unavailable"
-                    return (nil, nil)
+                    return (nil, nil, false)
                 }
                 knownLabels = labels
             }
@@ -1989,7 +2024,7 @@ final class ComposerLocator {
                     anchors: indicators.map { ($0.frame, $0.pane, $0.kind) },
                     editors: editors.map { ($0.frame, $0.pane) }, in: windowFrame, scanComplete: false) {
                     selection = "native-ring"
-                    return (indicators[pair.indicator], editors[pair.editor])
+                    return (indicators[pair.indicator], editors[pair.editor], false)
                 }
             }
             if role == kAXTextAreaRole || role == kAXStaticTextRole { continue }
@@ -1997,14 +2032,15 @@ final class ComposerLocator {
                 pending.append(contentsOf: children)
             }
         }
+        let complete = pending.isEmpty && !readPass.interrupted
         if let pair = ComposerPlacement.footerControlIndices(
             anchors: indicators.map { ($0.frame, $0.pane, $0.kind) },
             editors: editors.map { ($0.frame, $0.pane) }, in: windowFrame,
-            scanComplete: pending.isEmpty && !readPass.interrupted) {
+            scanComplete: complete) {
             selection = String(describing: indicators[pair.indicator].kind)
-            return (indicators[pair.indicator], editors[pair.editor])
+            return (indicators[pair.indicator], editors[pair.editor], complete)
         }
-        return (nil, pending.isEmpty && editors.count == 1 ? editors.first : nil)
+        return (nil, complete && editors.count == 1 ? editors.first : nil, complete)
     }
 
     private func findMainIndicator(in window: AXUIElement, windowFrame: CGRect) -> (indicator: Indicator?, hasSecondaryPane: Bool) {

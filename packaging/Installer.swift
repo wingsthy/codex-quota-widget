@@ -51,6 +51,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     let status = NSTextField(wrappingLabelWithString: "")
     let selection = NSTextField(labelWithString: "自动查找 Codex CLI")
     let choose = NSButton(title: "选择 Codex CLI…", target: nil, action: nil)
+    let cliHelp = NSButton(title: "CLI 安装帮助", target: nil, action: nil)
     let install = NSButton(title: "检查并安装", target: nil, action: nil)
 
     init(payload: URL, installation: UserInstallation, selectedCLI: String?) {
@@ -64,19 +65,21 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         window.isReleasedWhenClosed = false
         let title = NSTextField(labelWithString: "Codex 额度圆环")
         title.font = .systemFont(ofSize: 24, weight: .semibold)
-        let detail = NSTextField(wrappingLabelWithString: "自签名 Beta · Apple 芯片 · macOS 13+ · 未公证\n\n安装到 ~/Applications，并设置当前用户登录启动。\n内置私有 Python，首次使用需允许辅助功能。\n安装前检查 Codex CLI 和 ChatGPT 登录状态。")
+        let detail = NSTextField(wrappingLabelWithString: "自签名 Beta · Apple 芯片 · macOS 13+ · 未公证\n\n安装到 ~/Applications，并设置当前用户登录启动。\n内置私有 Python，首次使用需允许辅助功能。\n支持独立 CLI 或桌面 App 自带的 Codex，安装前检查 ChatGPT 登录。")
         detail.font = .systemFont(ofSize: 13)
         detail.textColor = .secondaryLabelColor
         install.target = self; install.action = #selector(performInstall)
         install.bezelStyle = .rounded; install.keyEquivalent = "\r"
         choose.target = self; choose.action = #selector(chooseCLI)
         choose.bezelStyle = .rounded
+        cliHelp.target = self; cliHelp.action = #selector(openCLIHelp)
+        cliHelp.bezelStyle = .rounded
         selection.lineBreakMode = .byTruncatingMiddle
         selection.font = .systemFont(ofSize: 12)
         updateCLISelection()
         status.font = .systemFont(ofSize: 12)
         status.maximumNumberOfLines = 4
-        let actions = NSStackView(views: [install, choose])
+        let actions = NSStackView(views: [install, choose, cliHelp])
         actions.spacing = 8
         let stack = NSStackView(views: [title, detail, selection, actions, status])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 18
@@ -97,6 +100,10 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     private func updateCLISelection() {
         selection.stringValue = selectedCLI ?? "自动查找 Codex CLI"
         selection.toolTip = selectedCLI
+    }
+
+    @objc func openCLIHelp() {
+        NSWorkspace.shared.open(URL(string: "https://learn.chatgpt.com/docs/codex/cli")!)
     }
 
     @objc func chooseCLI() {

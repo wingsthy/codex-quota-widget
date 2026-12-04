@@ -71,6 +71,16 @@ enum PublicDiagnosticEvent {
         if message.hasPrefix("Overlay placement: ") {
             return state("placement", String(message.dropFirst("Overlay placement: ".count)), allowed: ["aligned", "obstructed", "indicatorUnavailable", "mainIndicatorUnavailable", "waitingForPermission", "windowUnavailable", "permissionRequired", "notRunning"])
         }
+        if message.hasPrefix("Overlay placement reason: ") {
+            return state("placement-reason", String(message.dropFirst("Overlay placement reason: ".count)),
+                allowed: ["ax-interrupted", "editor-missing", "anchor-missing", "pair-mismatch",
+                          "model-hit-unavailable", "model-hit-mismatch", "model-hit-unconfirmed", "no-free-gap"])
+        }
+        if message.hasPrefix("Main composer covered: ") {
+            return ["retained-position", "sidebar-at-model", "sidebar-only-search", "sidebar-at-overlay"]
+                .contains(String(message.dropFirst("Main composer covered: ".count)))
+                ? state("placement-reason", "sidebar-covered", allowed: ["sidebar-covered"]) : nil
+        }
         if message.hasPrefix("Overlay presentation:") { return fields("presentation", flags: ["ordered", "on_screen"]) }
         if message.hasPrefix("Overlay attachment:") {
             let mode = message.dropFirst("Overlay attachment: ".count).prefix(while: { $0 != "," })
@@ -129,8 +139,9 @@ final class DiagnosticLog {
         var event = PublicDiagnosticEvent.from(message)
         if event == nil, error { event = ["type": "quota-overlay-event", "event": "operation-error"] }
         guard var event else { return }
-        let key = event["event"]! + ":" + (event["kind"] ?? "")
         let state = event["state"] ?? event["source_hint"] ?? ""
+        let kind = event["event"]!
+        let key = kind + ":" + (kind == "placement-reason" ? state : event["kind"] ?? "")
         lock.lock()
         if let previous = repeats[key], previous.state == state, now - previous.at < configuration.summaryInterval,
            !["routine-summary", "timeout-source", "timeout-recovered", "presentation", "permission", "diagnostics-dropped"].contains(event["event"]!) {

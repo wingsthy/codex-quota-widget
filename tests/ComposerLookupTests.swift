@@ -5,6 +5,7 @@ import Foundation
 struct ComposerLookupTests {
     static func main() {
         testModelVisibilityDuringSidebarReflow()
+        testNestedEditorFooterSearch()
         let imageMetadata: [CFTypeRef] = [kAXImageRole as CFString, kCFNull!, kCFNull!, kCFNull!, kCFBooleanFalse!]
         let imageIdentity = ComposerPlacement.nativeIdentity(from:
             imageMetadata + ["Context usage: 7%" as CFString, "Context usage: 8%" as CFString])
@@ -298,6 +299,30 @@ struct ComposerLookupTests {
         let invalidSize = AXValueCreate(.cgSize, &size)!
         precondition(ComposerPlacement.readGeometry(batch: { .values([position, invalidSize]) }, single: single) == nil)
         print("Composer lookup tests passed")
+    }
+
+    static func testNestedEditorFooterSearch() {
+        let window = CGRect(x: 0, y: 0, width: 900, height: 800)
+        let editor = CGRect(x: 110, y: 690, width: 680, height: 40)
+        let button = CGRect(x: 660, y: 752, width: 110, height: 22)
+        let editors: [(frame: CGRect, pane: ComposerPlacement.Pane)] = [(editor, .main)]
+        let nested = ComposerPlacement.footerControlIndices(anchors: [], editors: editors, in: window, scanComplete: true)
+        precondition(nested == nil)
+        precondition(ComposerPlacement.canSearchParentFooter(completed: true, sameEditor: true, foundAnchor: false))
+        let enclosing = ComposerPlacement.footerControlIndices(anchors: [(button, .main, .modelButton)],
+            editors: editors, in: window, scanComplete: true)
+        precondition(enclosing?.indicator == 0 && enclosing?.editor == 0, "The neighboring toolbar belongs to the same editor")
+        precondition(ComposerPlacement.footerControlIndices(anchors: [(button, .secondary, .modelButton)],
+            editors: editors, in: window, scanComplete: true) == nil, "Never use the sidebar toolbar")
+        precondition(!ComposerPlacement.canSearchParentFooter(completed: false, sameEditor: true, foundAnchor: false))
+        precondition(!ComposerPlacement.canSearchParentFooter(completed: true, sameEditor: false, foundAnchor: false))
+        precondition(!ComposerPlacement.canSearchParentFooter(completed: true, sameEditor: true, foundAnchor: true))
+
+        var sharedBudget = ComposerPlacement.FooterSearchBudget()
+        for _ in 0..<80 { precondition(sharedBudget.take(at: 100)) }
+        precondition(!sharedBudget.take(at: 100), "Parent scans do not receive another node budget")
+        var timed = ComposerPlacement.FooterSearchBudget()
+        precondition(timed.take(at: 100) && !timed.take(at: 100.061), "Ancestor scans share one deadline")
     }
 
     private static func testModelVisibilityDuringSidebarReflow() {
