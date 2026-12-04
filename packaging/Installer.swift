@@ -135,13 +135,32 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
                 installing = false
                 window.standardWindowButton(.closeButton)?.isEnabled = true
                 switch result {
-                case .success:
-                    status.stringValue = "安装完成，组件已启动。首次使用请在系统设置中允许辅助功能；已有授权无需重复设置。"
-                    install.title = "已安装"
+                case .success(let backup):
+                    if backup == nil {
+                        status.stringValue = "安装完成。请在「Codex 额度圆环设置」中完成授权并确认圆环已显示。"
+                        install.title = "打开设置窗口"
+                        install.action = #selector(openSetup)
+                        install.isEnabled = true
+                    } else {
+                        status.stringValue = "更新完成。打开 Codex 主会话即可查看额度圆环。"
+                        install.title = "已安装"
+                    }
                 case .failure(let error):
                     status.stringValue = error.localizedDescription; status.toolTip = error.localizedDescription
                     install.isEnabled = true
                     choose.isEnabled = true
+                }
+            }
+        }
+    }
+
+    @objc private func openSetup() {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.arguments = ["--show-setup"]
+        NSWorkspace.shared.openApplication(at: installation.app, configuration: configuration) { [weak self] _, error in
+            if error != nil {
+                DispatchQueue.main.async {
+                    self?.status.stringValue = "无法打开设置窗口。请从 ~/Applications 打开「Codex 额度圆环」，并查看系统是否提示允许打开。"
                 }
             }
         }

@@ -17,6 +17,7 @@ final class QuotaController: NSObject {
     @objc func refreshNow() {}
     @objc func openAppearanceConfig() {}
     @objc func requestPlacementPermission() {}
+    @objc func showSetup() {}
     @objc func quit() {}
     func recordDraw(startedAt: TimeInterval, cpuStart: UInt64) {}
 }

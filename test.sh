@@ -19,6 +19,7 @@ suites = {
     'Formatter': ['QuotaFormatter.swift'],
     'QuotaDisplayCache': ['QuotaFormatter.swift'],
     'Appearance': ['QuotaAppearance.swift'],
+    'QuotaSetup': ['QuotaSetup.swift'],
     'PythonRuntime': ['PythonRuntime.swift'],
     'QuotaFeed': base + ['PythonRuntime.swift', 'QuotaFormatter.swift', 'QuotaFeed.swift'],
     'QuotaDiagnosticLog': base + ['PythonRuntime.swift', 'QuotaFormatter.swift', 'QuotaFeed.swift'],

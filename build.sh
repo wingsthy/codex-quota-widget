@@ -13,7 +13,7 @@ VERSION="$(cat "$PROJECT_DIR/VERSION")"
 BUILD_DIR="$PROJECT_DIR/build"
 mkdir -p "$BUILD_DIR"
 BINARY="$BUILD_DIR/codex-quota-overlay"
-swiftc -O -target "$(uname -m)-apple-macosx13.0" -framework AppKit "$PROJECT_DIR/DiagnosticLog.swift" "$PROJECT_DIR/RoutineLogPolicy.swift" "$PROJECT_DIR/QuotaFormatter.swift" "$PROJECT_DIR/QuotaAppearance.swift" "$PROJECT_DIR/PythonRuntime.swift" "$PROJECT_DIR/QuotaFeed.swift" "$PROJECT_DIR/ComposerPlacement.swift" "$PROJECT_DIR/ComposerEvents.swift" "$PROJECT_DIR/MainActivity.swift" "$PROJECT_DIR/ForegroundIdentity.swift" "$PROJECT_DIR/PlacementTimer.swift" "$PROJECT_DIR/BackgroundVisibility.swift" "$PROJECT_DIR/QuotaOverlay.swift" -o "$BINARY"
+swiftc -O -target "$(uname -m)-apple-macosx13.0" -framework AppKit "$PROJECT_DIR/DiagnosticLog.swift" "$PROJECT_DIR/RoutineLogPolicy.swift" "$PROJECT_DIR/QuotaFormatter.swift" "$PROJECT_DIR/QuotaAppearance.swift" "$PROJECT_DIR/PythonRuntime.swift" "$PROJECT_DIR/QuotaFeed.swift" "$PROJECT_DIR/ComposerPlacement.swift" "$PROJECT_DIR/ComposerEvents.swift" "$PROJECT_DIR/MainActivity.swift" "$PROJECT_DIR/ForegroundIdentity.swift" "$PROJECT_DIR/PlacementTimer.swift" "$PROJECT_DIR/BackgroundVisibility.swift" "$PROJECT_DIR/QuotaSetup.swift" "$PROJECT_DIR/QuotaOverlay.swift" -o "$BINARY"
 make_app() {
   local APP_PATH="$1" BUNDLE_ID="$2" DISPLAY_NAME="$3"
   rm -rf "$APP_PATH"

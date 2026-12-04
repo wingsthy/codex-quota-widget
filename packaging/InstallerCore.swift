@@ -200,9 +200,11 @@ struct UserInstallation {
         try CodexPreflight.check(environment: environment(previous: previous, selectedCLI: selectedCLI))
     }
 
-    private func agentData(environment: [String: String]) throws -> Data {
+    private func agentData(environment: [String: String], firstInstall: Bool) throws -> Data {
+        var arguments = [app.appendingPathComponent("Contents/MacOS/CodexQuotaOverlay").path]
+        if firstInstall { arguments.append("--first-run-setup=\(UUID().uuidString)") }
         let plist: [String: Any] = [
-            "Label": Self.label, "ProgramArguments": [app.appendingPathComponent("Contents/MacOS/CodexQuotaOverlay").path],
+            "Label": Self.label, "ProgramArguments": arguments,
             "RunAtLoad": true, "KeepAlive": ["SuccessfulExit": false], "ThrottleInterval": 30,
             "LimitLoadToSessionType": "Aqua", "EnvironmentVariables": environment
         ]
@@ -227,7 +229,7 @@ struct UserInstallation {
         }
         try fm.createDirectory(at: app.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.createDirectory(at: agent.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let newAgent = try agentData(environment: environment)
+        let newAgent = try agentData(environment: environment, firstInstall: existing == nil)
         let stage = app.deletingLastPathComponent().appendingPathComponent(".quota-install-\(UUID().uuidString).app")
         defer { try? fm.removeItem(at: stage) }
         try Self.run("/usr/bin/ditto", [payload.path, stage.path])

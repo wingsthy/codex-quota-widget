@@ -74,6 +74,13 @@ struct InstallerCoreTests {
         try PropertyListSerialization.data(fromPropertyList: previous, format: .xml, options: 0).write(to: backend.agent)
         let firstBackup = try backend.install(payload: payload, selectedCLI: customCLI.path)
         precondition(firstBackup == nil)
+        let firstAgentData = try Data(contentsOf: backend.agent)
+        let firstAgent = try PropertyListSerialization.propertyList(from: firstAgentData, format: nil) as! [String: Any]
+        let firstArguments = firstAgent["ProgramArguments"] as! [String]
+        precondition(firstArguments.count == 2)
+        precondition(firstArguments[0] == backend.app.appendingPathComponent("Contents/MacOS/CodexQuotaOverlay").path)
+        let setupPrefix = "--first-run-setup="
+        precondition(firstArguments[1].hasPrefix(setupPrefix) && UUID(uuidString: String(firstArguments[1].dropFirst(setupPrefix.count))) != nil)
         let sentinel = backend.support.appendingPathComponent("appearance.json")
         try Data("preserved settings".utf8).write(to: sentinel)
         let backup = try backend.install(payload: payload)

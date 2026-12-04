@@ -10,14 +10,17 @@ macOS 上的独立额度覆盖组件：在 Codex 主会话输入框旁显示当�
 
 ### 自签名 Beta 安装包（Apple 芯片）
 
-在 [GitHub Releases](https://github.com/wingsthy/codex-quota-widget/releases) 下载 Apple 芯片自签名 Beta DMG 和同名 `.sha256` 文件。在下载目录用 `shasum -a 256 -c <校验文件名>` 核对安装包。打开 DMG，运行 **Install Codex Quota.app** 并点击“检查并安装”。安装器会校验签名、保留原应用备份，并设置用户登录启动。安装至 `~/Applications/Codex Quota Overlay.app`。
+在 [GitHub Releases](https://github.com/wingsthy/codex-quota-widget/releases) 下载 Apple 芯片自签名 Beta DMG 和同名 `.sha256` 文件。在下载目录用 `shasum -a 256 -c <校验文件名>` 核对安装包。
+
+1. **首次打开安装器。** 打开 DMG 并尝试运行 **Install Codex Quota.app**。如果 macOS 提示无法验证开发者，确认来源和校验值后，在「系统设置 → 隐私与安全性」点击「仍要打开」，然后点击「检查并安装」。组件装到 `~/Applications/Codex Quota Overlay.app`；如果 macOS 单独拦住组件，也从这里打开组件一次，再按系统提示操作。参见 [Apple 的首次打开步骤](https://support.apple.com/zh-cn/102445)。
+2. **允许辅助功能并确认显示。** 在「Codex 额度圆环设置」中点击「启用辅助功能…」，允许「Codex 额度圆环」，再点击「打开 Codex」。进入主会话后，在原生圆环左边查看剩余额度百分比。安装器的「打开设置窗口」可以重新打开引导。
 
 - 包内提供私有 CPython。**安装使用无需额外安装 Python、OpenSSL 3 或 Xcode Command Line Tools**。请先在 ChatGPT 桌面版中登录，或用已安装的独立 Codex CLI 登录 ChatGPT。
 - 点击“检查并安装”后，安装器先运行 `codex --version` 和 `codex login status`。CLI 缺失、无法启动或登录状态未通过时，按窗口提示处理后重试。
 - 安装器会沿用已有 CLI 路径，首次安装时查找 `~/.local/bin/codex`、`/opt/homebrew/bin/codex`、`/usr/local/bin/codex`。找不到独立 CLI 时，1.1.2 起会验证并尝试 ChatGPT 桌面版自带的 CLI。用自定义目录时，可在终端运行 `command -v codex`，再点击「选择 Codex CLI…」指定实际可执行文件。两处都找不到时，点击「CLI 安装帮助」。
 - 私有 Python 通过 App 内绝对路径和 `-I -S -B` 启动，与用户的 Python、Conda、venv 和 shell 环境隔离。CLI 路径仅写入组件自己的启动配置。
 - 升级默认沿用原 LaunchAgent 的 CLI / CODEX_HOME 路径，移除旧的外部 Python 路径。样式、Signing 与凭据不变。新旧签名身份不一致时会在停止原组件前拒绝更新。
-- 首次安装需在「系统设置 → 隐私与安全性 → 辅助功能」允许组件。本机同签名升级不重新申请权限；签名身份或系统权限变化不能保证复用授权。
+- 设置窗口会显示定位和额度读取状态。也可从 `~/Applications` 打开组件，或右键圆环选择「设置与显示状态…」重新查看。签名身份或系统权限变化可能需要重新授权。
 - **这个包使用固定自签名，未使用 Developer ID、未经 Apple 公证，按 Beta 发布。** GitHub 可分发自签名包；macOS 可能阻止首次打开。仅在确认下载来源和校验文件可信后，按 [Apple 针对单个应用的打开说明](https://support.apple.com/en-us/102445) 操作，不关闭全局 Gatekeeper、不导入签名私钥或设置系统根证书信任。当前仅在开发机器验证，另一台 Mac 的完整下载/安装流程仍待实测，不保证无提示双击可用。
 - 当前预编译包仅验证 arm64。本机 macOS 27 已验证；macOS 13 是构建最低目标，尚未逐版本实测。Intel 可继续使用源码构建，暂未发布预编译包。
 

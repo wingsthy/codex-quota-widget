@@ -53,6 +53,9 @@ final class QuotaView: NSView {
             enable.target = controller
             menu.addItem(enable)
         }
+        let setup = NSMenuItem(title: "设置与显示状态…", action: #selector(QuotaController.showSetup), keyEquivalent: "")
+        setup.target = controller
+        menu.addItem(setup)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出额度圆环", action: #selector(QuotaController.quit), keyEquivalent: "")
         quit.target = controller
@@ -137,6 +140,9 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     private var view: QuotaView!
     private var quotaReading = QuotaReading()
     private var displayCache = QuotaDisplayCache()
+    private var setupWindow: QuotaSetupWindow?
+    private var setupCodexIsActive = false
+    private var setupQuotaUnavailable = false
     private var lastRefresh = Date.distantPast
     private lazy var quotaFeed = QuotaFeed { [weak self] value in
         guard let self else { return }
@@ -350,6 +356,54 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         }
         quotaFeed.start(active: targetIsFrontmost())
         foregroundChanged()
+        if !preview, CommandLine.arguments.contains("--show-setup") ||
+            QuotaSetupInvitation.consume(arguments: CommandLine.arguments, defaults: .standard) {
+            showSetup()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showSetup()
+        return false
+    }
+
+    @objc func showSetup() {
+        guard !preview else { return }
+        if setupWindow == nil {
+            let setup = QuotaSetupWindow()
+            setup.requestPermission = { [weak self] in self?.requestPlacementPermission() }
+            setup.openCodex = { [weak self] in self?.openCodexForSetup() }
+            setup.refreshQuota = { [weak self] in self?.refreshNow() }
+            setup.onClose = { [weak self] in self?.setupWindow = nil }
+            setupWindow = setup
+        }
+        updateSetup(showing: true)
+        setupWindow?.showWindow(nil)
+        if !setupCodexIsActive, !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    }
+
+    private func openCodexForSetup() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: targetBundleID) else {
+            setupWindow?.showOpenError()
+            return
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            if error != nil { DispatchQueue.main.async { self?.setupWindow?.showOpenError() } }
+        }
+    }
+
+    private func updateSetup(showing: Bool = false) {
+        guard let setupWindow, let window = setupWindow.window else { return }
+        if !showing, !window.isKeyWindow, !NSApp.isActive, !setupCodexIsActive {
+            if window.isVisible { window.orderOut(nil) }
+            return
+        }
+        setupWindow.update(QuotaSetupStatus(
+            trusted: automaticPlacementEnabled, codexActive: setupCodexIsActive,
+            aligned: isAutomaticallyAligned, visible: panel.isVisible && panel.occlusionState.contains(.visible),
+            obstructed: placementStatus == .obstructed, hasQuota: view.entries.first?.remainingPercent != nil,
+            quotaUnavailable: setupQuotaUnavailable || !view.entries.isEmpty))
+        if !showing, !window.isVisible { window.orderFrontRegardless() }
     }
 
     private func initialPosition() -> NSPoint {
@@ -840,6 +894,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
 
     @objc private func panelVisibilityChanged(_ notification: Notification) {
         logPresentation()
+        updateSetup()
     }
 
     private func logPresentation() {
@@ -875,6 +930,8 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         defer { logPresentation() }
         cancelProvisionalPlacement()
         let active = targetIsFrontmost()
+        setupCodexIsActive = active
+        defer { updateSetup() }
         quotaFeed.setActive(active)
         if active {
             backgroundVisibility?.enterForeground()
@@ -917,6 +974,8 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         }
         let now = Date()
         let reading = quotaReading.display(now: now.timeIntervalSince1970, uptime: ProcessInfo.processInfo.systemUptime)
+        if case .unavailable = reading { setupQuotaUnavailable = true }
+        else { setupQuotaUnavailable = false }
         if case .available(let data, let cached) = reading {
             let display = measureMainStep("render.format", { displayCache.entries(data, now: now) })
             measureMainStep(display.reused ? "render.assign.cached-format" : "render.assign.new-format", {
@@ -942,6 +1001,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             measureMainStep("render.ax-label", { view.setAccessibilityLabel("Codex 额度\(view.fallbackText)") })
             measureMainStep("render.tooltip", { view.toolTip = help })
         }
+        updateSetup()
     }
 
     func applicationWillTerminate(_ notification: Notification) { quotaFeed.stop() }
