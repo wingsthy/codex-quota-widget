@@ -73,6 +73,11 @@ fi
 signing_password=$(cat "$PASSWORD_PATH")
 signing_step 'signing keychain unlock' security unlock-keychain -p "$signing_password" "$KEYCHAIN_PATH"
 fingerprint=$("$OPENSSL_BIN" x509 -in "$CERTIFICATE_PATH" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)
+if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+  # The keychain was initialized in a staging directory and moved. Register
+  # the final path for the signing services used by the disposable runner.
+  signing_step 'runner keychain registration' security list-keychains -d user -s "$KEYCHAIN_PATH"
+fi
 # Runtime binaries are nested code; sign them before sealing the outer app.
 if [[ -d "$APP_PATH/Contents/Resources/Python" ]]; then
   python_bin="$(quota_find_python)"
@@ -82,6 +87,9 @@ fi
 # re-sign that payload; its main app requirement must match the installed app.
 bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP_PATH/Contents/Info.plist")
 requirement="identifier \"$bundle_id\" and certificate leaf = H\"$fingerprint\""
-signing_step 'app signing' /usr/bin/codesign --force --sign "$fingerprint" --keychain "$KEYCHAIN_PATH" \
-  --timestamp=none --requirements "=designated => $requirement" "$APP_PATH"
+if ! signing_step 'app signing' /usr/bin/codesign --force --sign "$fingerprint" --keychain "$KEYCHAIN_PATH" \
+  --timestamp=none --requirements "=designated => $requirement" "$APP_PATH"; then
+  security find-identity -p codesigning "$KEYCHAIN_PATH" >&2 || true
+  exit 1
+fi
 signing_step 'app signature verification' /usr/bin/codesign --verify --strict --test-requirement "=$requirement" "$APP_PATH"
