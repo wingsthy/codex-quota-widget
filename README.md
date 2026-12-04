@@ -49,7 +49,9 @@ brew install openssl@3
 {"fontSize":13,"normalColor":"#34C759","warningColor":"systemOrange","criticalColor":"systemRed"}
 ```
 
-30% 及以上使用 normalColor，11–29% 使用 warningColor，0–10% 使用 criticalColor。圆环从 12 点开始逆时针扣减。紧凑布局优先保留重置日期。
+圆环默认在 30% 及以上显示绿色，11–29% 显示橙色，0–10% 显示红色。可用 `normalColor`、`warningColor` 和 `criticalColor` 分别自定义。圆环从 12 点开始逆时针扣减。紧凑布局优先保留重置日期。
+
+从旧版升级后，如果仍显示蓝色，可以将 `appearance.json` 中的 `normalColor` 改为 `#34C759`，或删除这一项以采用新默认值。
 
 ## Plus / Pro 与额度周期
 

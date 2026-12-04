@@ -5,7 +5,7 @@ struct AppearanceTests {
     static func main() throws {
         let custom = try QuotaAppearance.decode(Data(##"{"fontSize": 17, "criticalColor": "#FF0000"}"##.utf8))
         precondition(custom.fontSize == 17)
-        precondition(custom.normalColor == "systemBlue")
+        precondition(custom.normalColor == "#34C759")
         let zero = custom.trackColor(remainingPercent: 0).usingColorSpace(.sRGB)!
         precondition(zero.redComponent == 1 && zero.greenComponent == 0 && zero.blueComponent == 0)
         precondition(QuotaAppearance.standard.trackColor(remainingPercent: 0) == .systemRed)
@@ -13,8 +13,11 @@ struct AppearanceTests {
         precondition(custom.progressColor(remainingPercent: 10) == custom.trackColor(remainingPercent: 0))
         precondition(custom.progressColor(remainingPercent: 11) == .systemOrange)
         precondition(custom.progressColor(remainingPercent: 29) == .systemOrange)
-        precondition(custom.progressColor(remainingPercent: 30) == .systemBlue,
-                     "30% must use the configured normal color")
+        precondition(custom.progressColor(remainingPercent: 30) == QuotaAppearance.color("#34C759"),
+                     "30% must use the default green when no normal color was set")
+        let customBlue = try QuotaAppearance.decode(Data(#"{"normalColor": "systemBlue"}"#.utf8))
+        precondition(customBlue.progressColor(remainingPercent: 30) == .systemBlue,
+                     "An explicitly configured normal color must override the default")
         precondition(QuotaAppearanceLayout(fontSize: 20).panelSize.width > QuotaAppearanceLayout(fontSize: 13).panelSize.width)
         for fontSize in [CGFloat(8), 13, 20] {
             let layout = QuotaAppearanceLayout(fontSize: fontSize)

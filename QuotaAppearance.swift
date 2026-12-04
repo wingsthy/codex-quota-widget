@@ -2,7 +2,7 @@ import AppKit
 
 struct QuotaAppearance: Encodable, Equatable {
     var fontSize: CGFloat = 13
-    var normalColor = "systemBlue"
+    var normalColor = "#34C759"
     var warningColor = "systemOrange"
     var criticalColor = "systemRed"
     var percentTextColor = "label"
@@ -45,7 +45,7 @@ struct QuotaAppearance: Encodable, Equatable {
     func progressColor(remainingPercent: Int) -> NSColor {
         if remainingPercent <= 10 { return Self.color(criticalColor) ?? .systemRed }
         if remainingPercent < 30 { return Self.color(warningColor) ?? .systemOrange }
-        return Self.color(normalColor) ?? .systemBlue
+        return Self.color(normalColor) ?? .systemGreen
     }
 
     static func color(_ value: String) -> NSColor? {
