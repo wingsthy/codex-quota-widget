@@ -171,6 +171,7 @@ private final class BackgroundCheckCancellation {
 
 final class BackgroundQuotaVisibility {
     private weak var panel: NSPanel?
+    private let onConfirmation: () -> Void
     private let queue = DispatchQueue(label: "com.wingsthy.codex.quotaoverlay.background-visibility",
                                       qos: .utility)
     private let log = DiagnosticLog(subsystem: "com.wingsthy.codex.quotaoverlay", category: "placement")
@@ -192,8 +193,12 @@ final class BackgroundQuotaVisibility {
     private var totalMS: Double = 0
     private var maximumMS: Double = 0
 
-    init(panel: NSPanel) { self.panel = panel }
+    init(panel: NSPanel, onConfirmation: @escaping () -> Void) {
+        self.panel = panel
+        self.onConfirmation = onConfirmation
+    }
     var isShowing: Bool { active && panel?.isVisible == true }
+    var hasVerifiedAnchor: Bool { active && verified && anchor != nil }
 
     func remember(_ anchor: BackgroundVisibilityAnchor?) {
         precondition(Thread.isMainThread)
@@ -337,6 +342,7 @@ final class BackgroundQuotaVisibility {
                 }
                 func show(number: Int, needsOrdering: Bool, screenOverlay: Bool) {
                     guard result.2 else { self.fallback("anchor-unconfirmed"); return }
+                    let wasVerified = self.verified
                     self.verified = true
                     self.windowNumber = number
                     if !panel.isVisible || needsOrdering {
@@ -359,6 +365,7 @@ final class BackgroundQuotaVisibility {
                     }
                     self.report(panel.isVisible ? (screenOverlay ? "visible-screen-overlay-verified" : "visible") :
                                                     "fallback-ordering")
+                    if !wasVerified && panel.isVisible { self.onConfirmation() }
                 }
                 switch result.0 {
                 case .visible(let number, let needsOrdering):

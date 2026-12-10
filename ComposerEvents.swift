@@ -83,14 +83,19 @@ struct ComposerEventBatch {
     private var entries: [(String, Int)] = []
     private(set) var count = 0
     private(set) var latestLayoutAt: TimeInterval?
+    private(set) var menuOpened = false
+    private(set) var menuClosed = false
     mutating func record(_ name: String, at time: TimeInterval) {
         let entry = (name, Int(time * 1000))
         count += 1
         if entries.count < 12 { entries.append(entry) }
         else { entries[11] = entry }
+        if name == kAXMenuOpenedNotification { menuOpened = true }
+        if name == kAXMenuClosedNotification { menuClosed = true }
         switch name {
         case kAXMovedNotification, kAXResizedNotification, kAXLayoutChangedNotification,
-             kAXSelectedChildrenChangedNotification, kAXUIElementDestroyedNotification:
+             kAXSelectedChildrenChangedNotification, kAXUIElementDestroyedNotification,
+             kAXMenuOpenedNotification, kAXMenuClosedNotification:
             latestLayoutAt = max(latestLayoutAt ?? time, time)
         default: break
         }
@@ -99,6 +104,27 @@ struct ComposerEventBatch {
     func supersedes(sampledAt: TimeInterval) -> Bool {
         latestLayoutAt.map { $0 > sampledAt } ?? false
     }
+}
+
+struct ComposerMenuState {
+    private(set) var elements: [AXUIElement] = []
+
+    mutating func opened(_ element: AXUIElement) {
+        guard !elements.contains(where: { CFEqual(element, $0) }) else { return }
+        elements.append(element)
+        if elements.count > 8 { elements.removeFirst() }
+    }
+
+    mutating func closed(_ element: AXUIElement) {
+        guard let index = elements.firstIndex(where: { CFEqual(element, $0) }) else {
+            // Some clients report the application when the menu tree closes.
+            reset()
+            return
+        }
+        elements.removeSubrange(index...)
+    }
+
+    mutating func reset() { elements.removeAll(keepingCapacity: true) }
 }
 
 struct ComposerEventPlan<Node: Hashable> {
@@ -183,7 +209,7 @@ final class ComposerEvents {
     private var activationRetry: DispatchWorkItem?
     private var plan = Plan()
     private struct Observation {
-        let pid: pid_t
+        let pid: pid_t?
         let elements: [AXUIElement]
     }
     private let work: ComposerSubscriptionWork<Observation>
@@ -200,7 +226,7 @@ final class ComposerEvents {
     private var subscriptionGeneration = 0
     private var registrationsSinceNotice = 0
     private var notificationsSeen = Set<String>()
-    private let onChange: (String, TimeInterval) -> Void
+    private let onChange: (String, TimeInterval, AXUIElement) -> Void
     private let log = DiagnosticLog(subsystem: "com.wingsthy.codex.quotaoverlay", category: "placement")
     private let notifications = [
         kAXMainWindowChangedNotification, kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification,
@@ -210,7 +236,7 @@ final class ComposerEvents {
         kAXWindowDeminiaturizedNotification,
     ]
 
-    init(queue: DispatchQueue, onChange: @escaping (String, TimeInterval) -> Void) {
+    init(queue: DispatchQueue, onChange: @escaping (String, TimeInterval, AXUIElement) -> Void) {
         self.work = ComposerSubscriptionWork(placementQueue: queue)
         self.onChange = onChange
         log.notice("Event worker: subscriptions isolated from placement; shared elements keep process-default timeout")
@@ -254,8 +280,12 @@ final class ComposerEvents {
 
     func observe(pid: pid_t, elements newElements: [AXUIElement]) {
         work.submit(Observation(pid: pid, elements: newElements)) { [weak self] observation in
-            self?.applyObservation(pid: observation.pid, elements: observation.elements)
+            if let pid = observation.pid { self?.applyObservation(pid: pid, elements: observation.elements) }
         }
+    }
+
+    func suspend() {
+        work.submit(Observation(pid: nil, elements: [])) { [weak self] _ in self?.stop() }
     }
 
     private func applyObservation(pid: pid_t, elements newElements: [AXUIElement]) {
@@ -270,7 +300,7 @@ final class ComposerEvents {
         if self.pid != pid {
             stop()
             var created: AXObserver?
-            let result = AXObserverCreate(pid, { _, _, notification, context in
+            let result = AXObserverCreate(pid, { _, element, notification, context in
                 guard let context else { return }
                 let monitor = Unmanaged<ComposerEvents>.fromOpaque(context).takeUnretainedValue()
                 let received = ProcessInfo.processInfo.systemUptime
@@ -279,7 +309,7 @@ final class ComposerEvents {
                 if monitor.notificationsSeen.insert(name).inserted {
                     monitor.log.notice("Received accessibility event: \(name)")
                 }
-                monitor.onChange(name, received)
+                monitor.onChange(name, received, element)
             }, &created)
             guard result == .success, let created else {
                 log.error("Accessibility event subscription failed: \(result.rawValue)")
@@ -296,9 +326,12 @@ final class ComposerEvents {
         for element in newElements where !requested.contains(where: { CFEqual($0, element) }) {
             requested.append(element)
         }
+        let menuEvents = [kAXMenuOpenedNotification, kAXMenuClosedNotification].map {
+            Plan.Subscription(node: ElementKey(element: app), notification: $0)
+        }
         plan.update(requested.flatMap { element in
             notifications.map { Plan.Subscription(node: ElementKey(element: element), notification: $0) }
-        })
+        } + menuEvents)
         scheduleSubscriptionStep()
     }
 

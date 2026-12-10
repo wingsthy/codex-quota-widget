@@ -1,18 +1,18 @@
 #!/bin/bash
 set -euo pipefail
-LABEL="com.wingsthy.codex.quotaoverlay"
-APP_PATH="$HOME/Applications/Codex Quota Overlay.app"
-PLIST_PATH="$HOME/Library/LaunchAgents/$LABEL.plist"
-if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
-  launchctl bootout "gui/$(id -u)/$LABEL"
+PROJECT_DIR="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
+installer="$PROJECT_DIR/Install Codex Quota.app/Contents/MacOS/QuotaInstaller"
+if [[ -x "$installer" ]]; then
+  exec "$installer" --uninstall
 fi
-rm -f "$PLIST_PATH"
-if [[ -d "$APP_PATH" ]]; then
-  bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)
-  if [[ "$bundle_id" == "$LABEL" ]]; then
-    rm -rf "$APP_PATH"
-  else
-    printf 'Left unrelated app untouched: %s\n' "$APP_PATH" >&2
-  fi
+if [[ ! -f "$PROJECT_DIR/packaging/SourceInstaller.swift" ]]; then
+  printf 'Open Uninstall.command from the mounted Codex Quota disk image.\n' >&2
+  exit 1
 fi
-printf 'Removed the overlay and login startup. Source files were preserved.\n'
+
+scratch="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/quota-source-uninstall.XXXXXXXX")"
+trap '/bin/rm -rf "$scratch"' EXIT
+/usr/bin/swiftc -O -target "$(/usr/bin/uname -m)-apple-macosx13.0" \
+  "$PROJECT_DIR/QuotaLanguage.swift" "$PROJECT_DIR/InstallLifecycle.swift" "$PROJECT_DIR/QuotaCLISource.swift" "$PROJECT_DIR/PythonRuntime.swift" \
+  "$PROJECT_DIR/packaging/InstallerCore.swift" "$PROJECT_DIR/packaging/SourceInstaller.swift" -o "$scratch/quota-source-installer"
+"$scratch/quota-source-installer" --uninstall

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Read only the current Codex account's rate limits via its app-server."""
+import errno
 import json
+import hmac
 import math
 import os
 import re
+import select
 import selectors
 import signal
 import shutil
@@ -14,8 +17,14 @@ import time
 import threading
 from pathlib import Path
 
+FOREGROUND_INTERVAL = 30
+BACKGROUND_INTERVAL = 60
+MAX_BACKOFF = 300
+INVALID_EXECUTABLE_ERRORS = {errno.ENOENT, errno.ENOEXEC, errno.EACCES, errno.EPERM}
+
 if sys.platform == 'darwin':
     import ctypes
+    INVALID_EXECUTABLE_ERRORS.update((errno.EBADEXEC, errno.EBADARCH, errno.ESHLIBVERS, errno.EBADMACHO))
     _system_clock = ctypes.CDLL('/usr/lib/libSystem.B.dylib').clock_gettime_nsec_np
     _system_clock.argtypes = [ctypes.c_int]
     _system_clock.restype = ctypes.c_uint64
@@ -50,7 +59,9 @@ def _rate_limit_rpc_failure(error):
         if http:
             if http[1] in ('401', '403'):
                 return 'Codex 登录不可用'
-            if http[1] in ('408', '429', '500', '502', '503', '504'):
+            if http[1] == '429':
+                return 'Codex 额度接口限流'
+            if http[1] in ('408', '500', '502', '503', '504'):
                 return 'Codex 额度接口暂时不可用'
         elif re.match(r'error sending request for url \(https?://', detail):
             return 'Codex 额度接口暂时不可用'
@@ -90,34 +101,77 @@ class _WatchControl:
     """Keep only the latest activity state and one pending refresh intent."""
     def __init__(self):
         self._lock = threading.Lock()
-        self._ready = threading.Event()
+        self._wake_read, self._wake_write = os.pipe()
+        os.set_blocking(self._wake_read, False)
+        os.set_blocking(self._wake_write, False)
+        self._wake_pending = False
         self._active = None
         self._refresh = False
+        self._manual = False
+        self._manual_id = None
+        self._usage_salt = None
         self._stop = False
+        self._termination_requested = False
         self._received = 0
         self._coalesced = 0
 
     def put(self, command):
         with self._lock:
+            if self._wake_write is None:
+                return
             self._received += 1
-            if self._refresh and command.get('refresh') is True:
+            refresh = command.get('refresh') is True
+            if self._refresh and refresh:
                 self._coalesced += 1
             if isinstance(command.get('active'), bool):
                 self._active = command['active']
-            self._refresh = self._refresh or command.get('refresh') is True
+            if 'usage_salt' in command:
+                value = command['usage_salt']
+                self._usage_salt = value if isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) else None
+            self._refresh = self._refresh or refresh
+            manual = refresh and command.get('manual') is not False
+            self._manual = self._manual or manual
+            if manual and isinstance(command.get('manual_id'), str) and len(command['manual_id']) == 36:
+                self._manual_id = command['manual_id']
             self._stop = self._stop or command.get('stop') is True
-            self._ready.set()
+            if not self._wake_pending:
+                os.write(self._wake_write, b'\0')
+                self._wake_pending = True
 
     def take(self):
         with self._lock:
-            command = {'active': self._active, 'refresh': self._refresh, 'stop': self._stop}
+            command = {'active': self._active, 'refresh': self._refresh, 'manual': self._manual,
+                       'manual_id': self._manual_id, 'stop': self._stop or self._termination_requested}
             self._active = None
             self._refresh = False
-            self._ready.clear()
+            self._manual = False
+            self._manual_id = None
+            self._drain_wake()
             return command
 
-    def wait(self, timeout):
-        self._ready.wait(timeout)
+    def fileno(self):
+        return self._wake_read
+
+    def acknowledge_wake(self):
+        # An in-flight RPC only consumes readiness. The scheduler still owns
+        # the coalesced intents, and a later stop can signal the pipe again.
+        with self._lock:
+            self._drain_wake()
+
+    def _drain_wake(self):
+        if self._wake_pending:
+            os.read(self._wake_read, 1)
+            self._wake_pending = False
+
+    def close(self):
+        with self._lock:
+            os.close(self._wake_read)
+            os.close(self._wake_write)
+            self._wake_write = None
+
+    def usage_salt(self):
+        with self._lock:
+            return self._usage_salt
 
     def diagnostic(self):
         with self._lock:
@@ -126,22 +180,36 @@ class _WatchControl:
 
     def stopping(self):
         with self._lock:
-            return self._stop
+            return self._stop or self._termination_requested
+
+    def terminate(self, _signal, _frame):
+        # A signal can arrive while the main thread holds _lock or is already
+        # reaping the CLI. Wake the reader without throwing or taking the lock.
+        self._termination_requested = True
+        wake_write = self._wake_write
+        if wake_write is not None:
+            try:
+                os.write(wake_write, b'\0')
+            except OSError:
+                pass
 
 
 def _number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    # Keep values representable by the native decoder without converting an
+    # unbounded JSON integer to a float. The bounds also exclude NaN and infinity.
+    return type(value) in (int, float) and -sys.maxsize - 1 <= value <= sys.maxsize
 
 
 def normalize_limits(result, fetched_at):
     if not isinstance(result, dict):
         raise QuotaUnavailable('额度数据不可用')
+    legacy = result.get('rateLimits')
     buckets = result.get('rateLimitsByLimitId')
     if not isinstance(buckets, dict) or not buckets:
-        legacy = result.get('rateLimits')
         if not isinstance(legacy, dict):
             raise QuotaUnavailable('额度数据不可用')
-        buckets = {legacy.get('limitId') or 'codex': legacy}
+        legacy_id = legacy.get('limitId')
+        buckets = {legacy_id if isinstance(legacy_id, str) and legacy_id else 'codex': legacy}
     windows = []
     for bucket_id in sorted(buckets, key=lambda key: (key != 'codex', str(key))):
         bucket = buckets[bucket_id]
@@ -159,13 +227,23 @@ def normalize_limits(result, fetched_at):
             windows.append({
                 'bucket': str(bucket_id),
                 'label': label if isinstance(label, str) and label else None,
-                'window_minutes': int(duration) if _number(duration) and duration > 0 else None,
+                'window_minutes': int(duration) if _number(duration) and duration >= 1 else None,
                 'remaining_percent': remaining,
-                'resets_at': int(reset) if _number(reset) and reset > 0 else None,
+                'resets_at': int(reset) if _number(reset) and reset >= 1 else None,
             })
     if not windows:
         raise QuotaUnavailable('额度数据不可用')
-    return {'status': 'ok', 'fetched_at': fetched_at, 'windows': windows}
+    snapshot = {'status': 'ok', 'fetched_at': fetched_at, 'windows': windows}
+    for bucket in (buckets.get('codex'), legacy):
+        plan = bucket.get('planType') if isinstance(bucket, dict) else None
+        if isinstance(plan, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,32}', plan):
+            snapshot['plan_type'] = plan
+            break
+    resets = result.get('rateLimitResetCredits')
+    count = resets.get('availableCount') if isinstance(resets, dict) else None
+    if type(count) is int and 0 <= count <= sys.maxsize:
+        snapshot['reset_credits_available'] = count
+    return snapshot
 
 
 def find_codex():
@@ -185,12 +263,16 @@ def find_codex():
     raise QuotaUnavailable('找不到 Codex CLI')
 
 
+def _credential_file():
+    home = Path(os.environ['CODEX_HOME']).expanduser() if os.environ.get('CODEX_HOME') else Path.home() / '.codex'
+    return home / 'auth.json'
+
+
 def _credential_file_version():
     # Only compare filesystem metadata. Never read or export credentials.
     # If the login's file cannot be verified, do not offer the old reading.
     try:
-        home = Path(os.environ['CODEX_HOME']).expanduser() if os.environ.get('CODEX_HOME') else Path.home() / '.codex'
-        info = (home / 'auth.json').stat()
+        info = _credential_file().stat()
     except (OSError, RuntimeError, ValueError):
         return None
     if not stat.S_ISREG(info.st_mode):
@@ -198,16 +280,95 @@ def _credential_file_version():
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def usage_account_key(result, salt):
+    """Keep only a local pseudonym for a verified user AND selected workspace."""
+    account = result.get('account')
+    routing = result.get('workspaceRouting')
+    if not isinstance(account, dict) or account.get('type') != 'chatgpt' or not isinstance(routing, dict):
+        return None
+    user_id, workspace = result.get('userId'), routing.get('chatgptAccountId')
+    if any(not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', value)
+           for value in (user_id, workspace)):
+        return None
+    message = b'codex-quota-usage-v1\0' + user_id.encode('ascii') + b'\0' + workspace.encode('ascii')
+    return hmac.digest(bytes.fromhex(salt), message, 'sha256').hex()
+
+
+class _CredentialWake:
+    """Watch the selected login file and the links that can redirect that path."""
+    def __init__(self):
+        self.path = _credential_file()
+        self.queue = select.kqueue()
+        self.watched = []
+        self.rearm()
+
+    def _watch(self, path, expected, notes, open_flags=0):
+        # Darwin O_EVTONLY requests notifications without reading bytes.
+        try:
+            fd = os.open(path, getattr(os, 'O_EVTONLY', 0x8000) | os.O_NONBLOCK | open_flags)
+        except OSError:
+            return False
+        try:
+            if not expected(os.fstat(fd).st_mode):
+                return False
+            self.queue.control([select.kevent(fd, filter=select.KQ_FILTER_VNODE,
+                               flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=notes)], 0, 0)
+            self.watched.append(fd)
+            fd = None
+            return True
+        except OSError:
+            return False
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def rearm(self):
+        previous, self.watched = self.watched, []
+        identity_notes = select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
+        file_notes = identity_notes | select.KQ_NOTE_WRITE | select.KQ_NOTE_ATTRIB
+        try:
+            # Observe the links themselves as well as the file they resolve to.
+            # Replacing a link leaves the old target vnode untouched.
+            for path in (*reversed(self.path.parents), self.path):
+                self._watch(path, stat.S_ISLNK, identity_notes, getattr(os, 'O_SYMLINK', 0x200000))
+            watching_file = self._watch(self.path, stat.S_ISREG, file_notes)
+            # Writes elsewhere in the login directory need not wake a reader
+            # with an existing auth file. Directory identity changes still do.
+            directory_notes = identity_notes if watching_file else file_notes
+            self._watch(self.path.parent, stat.S_ISDIR, directory_notes)
+        finally:
+            for fd in previous:
+                os.close(fd)
+
+    def fileno(self):
+        return self.queue.fileno()
+
+    def close(self):
+        self.queue.close()
+        for fd in self.watched:
+            os.close(fd)
+
+
 class _RPCReader:
-    def __init__(self, process, deadline, cancelled=None):
+    def __init__(self, process, deadline, commands=None, account_changed=None, usage_enabled=False,
+                 selector=None, credential_changed=None):
         self.process = process
         self.deadline = deadline
         self.buffer = b''
-        self.selector = selectors.DefaultSelector()
-        self.selector.register(process.stdout, selectors.EVENT_READ)
+        self.owns_selector = selector is None
+        self.selector = selectors.DefaultSelector() if selector is None else selector
+        self.selector.register(process.stdout, selectors.EVENT_READ, 'server')
+        if commands is not None and self.owns_selector:
+            self.selector.register(commands, selectors.EVENT_READ, 'control')
         self.notifications = []
-        self.account_updated = False
-        self.cancelled = cancelled
+        self.account_generation = 0
+        self.routing_generation = 0
+        self.logged_out = False
+        self.usage_enabled = usage_enabled
+        self.usage_proof = None
+        self.account_changed = account_changed
+        self.credential_changed = credential_changed
+        self.commands = commands
         self._diagnostic = None
 
     def begin_diagnostic(self):
@@ -248,38 +409,61 @@ class _RPCReader:
             if started is not None:
                 self._diagnostic['send_ms'] += (time.monotonic() - started) * 1000
 
+    def _buffered_message(self, deadline):
+        while b'\n' in self.buffer and time.monotonic() < deadline:
+            line, self.buffer = self.buffer.split(b'\n', 1)
+            try:
+                msg = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if self._diagnostic is not None:
+                self._diagnostic['messages'] += 1
+            if msg.get('method') == 'account/updated':
+                params = msg.get('params')
+                if isinstance(params, dict) and 'authMode' in params:
+                    mode = params['authMode']
+                    if mode is None or isinstance(mode, str):
+                        if isinstance(mode, str) and params.get('reason') == 'workspaceRoutingReady':
+                            self.routing_generation += 1
+                        else:
+                            self.account_generation += 1
+                            self.logged_out = mode is None
+                            if self.account_changed is not None:
+                                self.account_changed(self.logged_out)
+            return msg
+        return None
+
     def message(self, timeout=None):
         deadline = self.deadline if timeout is None else time.monotonic() + timeout
         while True:
-            if self.cancelled is not None and self.cancelled():
+            if self.commands is not None and self.commands.stopping():
                 raise _WatchStopped()
             if time.monotonic() >= deadline:
                 if timeout is not None:
                     return None
                 raise QuotaUnavailable('读取额度超时')
-            while b'\n' in self.buffer:
-                line, self.buffer = self.buffer.split(b'\n', 1)
-                try:
-                    msg = json.loads(line)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                if self._diagnostic is not None:
-                    self._diagnostic['messages'] += 1
-                if msg.get('method') == 'account/updated':
-                    self.account_updated = True
+            msg = self._buffered_message(deadline)
+            if msg is not None:
                 return msg
             remaining = deadline - time.monotonic()
-            wait = min(0.2, remaining) if self.cancelled is not None else remaining
-            if remaining > 0 and self._select(wait):
-                pass
-            elif self.cancelled is not None and remaining > 0:
-                continue
-            else:
+            ready = {key.data for key, _ in self._select(remaining)} if remaining > 0 else set()
+            if not ready:
                 if timeout is not None:
                     return None
                 raise QuotaUnavailable('读取额度超时')
+            if 'credentials' in ready:
+                self.credential_changed()
+            if 'control' in ready:
+                if self.commands.stopping():
+                    raise _WatchStopped()
+                if timeout is None:
+                    self.commands.acknowledge_wake()
+            if 'server' not in ready:
+                if timeout is not None:
+                    return None
+                continue
             try:
                 data = os.read(self.process.stdout.fileno(), 65536)
             except OSError as exc:
@@ -295,20 +479,55 @@ class _RPCReader:
     def response(self, request_id, *, rate_limits=False):
         while True:
             msg = self.message()
-            if msg.get('id') != request_id:
-                if self._diagnostic is not None and 'id' in msg:
-                    self._diagnostic['unmatched_replies'] += 1
-                if msg.get('method') in ('account/rateLimits/updated', 'account/updated'):
-                    self.notifications = (self.notifications + [msg])[-100:]
-                continue
-            if rate_limits and 'error' in msg:
-                raise QuotaUnavailable(_rate_limit_rpc_failure(msg['error']))
-            if 'error' in msg or not isinstance(msg.get('result'), dict):
-                raise QuotaUnavailable('Codex 未返回额度数据')
-            return msg['result']
+            if msg.get('id') == request_id:
+                break
+            self._remember_notification(msg)
+        # RPCs are sequential. Drain complete lines already received so a
+        # queued account change can invalidate this reply before publication.
+        # Do not wait for another read or extend the request's deadline.
+        while (pending := self._buffered_message(self.deadline)) is not None:
+            self._remember_notification(pending)
+        if time.monotonic() >= self.deadline:
+            raise QuotaUnavailable('读取额度超时')
+        if rate_limits and 'error' in msg:
+            raise QuotaUnavailable(_rate_limit_rpc_failure(msg['error']))
+        if 'error' in msg or not isinstance(msg.get('result'), dict):
+            raise QuotaUnavailable('Codex 未返回额度数据')
+        return msg['result']
+
+    def _remember_notification(self, msg):
+        if self._diagnostic is not None and 'id' in msg:
+            self._diagnostic['unmatched_replies'] += 1
+        if msg.get('method') == 'account/rateLimits/updated':
+            self.notifications = (self.notifications + [msg])[-100:]
 
     def close(self):
-        self.selector.close()
+        if self.owns_selector:
+            self.selector.close()
+        else:
+            self.selector.unregister(self.process.stdout)
+
+    def usage_scope(self, salt, login_version):
+        return salt, self.account_generation, self.routing_generation, login_version
+
+    def cached_usage_key(self, scope):
+        if self.usage_proof is not None and self.usage_proof[0] == scope:
+            return self.usage_proof[1]
+
+    def establish_usage_key(self, scope, request_id):
+        if self.usage_proof is not None and self.usage_proof[0] == scope:
+            return
+        salt, generation, _, login_version = scope
+        self.usage_proof = (scope, None)
+        self.deadline = time.monotonic() + 0.5
+        try:
+            self.send({'method': 'account/read', 'id': request_id, 'params': {'refreshToken': False}})
+            identity = usage_account_key(self.response(request_id), salt)
+        except QuotaUnavailable:
+            return
+        if self.logged_out or generation != self.account_generation or login_version != _credential_file_version():
+            return
+        self.usage_proof = (self.usage_scope(salt, login_version), identity)
 
 
 def _shutdown(process, rpc):
@@ -342,44 +561,77 @@ def read_limits(codex_path=None, timeout=20):
         rpc.send({'method': 'initialize', 'id': 0, 'params': {'clientInfo': {'name': 'codex_quota_widget', 'title': 'Codex Quota Widget', 'version': '1.0.0'}}})
         rpc.response(0)
         rpc.send({'method': 'initialized', 'params': {}})
+        login = rpc.account_generation, _credential_file_version()
         rpc.send({'method': 'account/rateLimits/read', 'id': 1,
                   'params': {'excludeResetCreditDetails': True}})
-        return normalize_limits(rpc.response(1, rate_limits=True), int(time.time()))
+        result = rpc.response(1, rate_limits=True)
+        if rpc.logged_out or login != (rpc.account_generation, _credential_file_version()):
+            raise QuotaUnavailable('Codex 账号已变更')
+        return normalize_limits(result, int(time.time()))
     finally:
         _shutdown(process, rpc)
 
 
 def limits_changed(message, previous):
     """Rolling notifications are sparse hints; never publish them as full snapshots."""
-    if message.get('method') == 'account/updated':
-        return True
     if message.get('method') != 'account/rateLimits/updated':
         return False
     params = message.get('params')
     update = params.get('rateLimits') if isinstance(params, dict) else None
     if not isinstance(update, dict):
         return False
-    buckets = previous.get('rateLimitsByLimitId') or {}
-    old = buckets.get(update.get('limitId') or 'codex') if isinstance(buckets, dict) else None
-    old = old or previous.get('rateLimits') or {}
+    limit_id = update.get('limitId')
+    if limit_id is not None and not isinstance(limit_id, str):
+        return False
+    buckets = previous.get('rateLimitsByLimitId')
+    old = buckets.get(limit_id or 'codex') if isinstance(buckets, dict) else None
+    if not isinstance(old, dict) or not old:
+        old = previous.get('rateLimits')
+    if not isinstance(old, dict):
+        old = {}
     for field in ('primary', 'secondary'):
         incoming = update.get(field)
         if not isinstance(incoming, dict):
             continue
-        known = old.get(field) or {}
+        prior_window = old.get(field)
+        known = prior_window if isinstance(prior_window, dict) else {}
         for key in ('usedPercent', 'windowDurationMins', 'resetsAt'):
             value = incoming.get(key)
-            if value is not None and value != known.get(key):
+            if _number(value) and value != known.get(key):
                 return True
     return False
 
 
-def watch_limits(codex_path=None, timeout=4, interval=5, background_interval=60,
-                 control=None, emit=None, diagnostic=None):
-    """Use one in-flight read and retry on the same bounded polling cadence."""
+def retry_interval(cadence, background_interval, timeouts, rate_limits):
+    timeout_steps = min(max(0, timeouts - 1), 4)
+    timeout_delay = min(MAX_BACKOFF, cadence * 2 ** timeout_steps)
+    if not rate_limits:
+        return max(cadence, timeout_delay)
+    rate_limit_base = max(cadence, background_interval)
+    rate_limit_delay = min(MAX_BACKOFF, rate_limit_base * 2 ** min(rate_limits - 1, 4))
+    return max(rate_limit_base, rate_limit_delay, timeout_delay)
+
+
+def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, background_interval=BACKGROUND_INTERVAL,
+                 control=None, emit=None, diagnostic=None, manual_interval=5, handle_sigterm=False):
+    """Use one in-flight read and keep scheduled backoff across activity changes."""
     control = sys.stdin if control is None else control
     emit = emit or (lambda data: print(json.dumps(data, ensure_ascii=False, allow_nan=False), flush=True))
+    path = codex_path or find_codex()
+    desktop_source = os.environ.get('CODEX_QUOTA_SOURCE') == 'desktop'
+    verified_fingerprint = os.environ.get('CODEX_QUOTA_DESKTOP_STAMP') if desktop_source else None
     commands = _WatchControl()
+    selector = selectors.DefaultSelector()
+    selector.register(commands, selectors.EVENT_READ, 'control')
+    credential_wake = None
+    if sys.platform == 'darwin':
+        try:
+            credential_wake = _CredentialWake()
+            selector.register(credential_wake, selectors.EVENT_READ, 'credentials')
+        except (OSError, RuntimeError):
+            if credential_wake is not None:
+                credential_wake.close()
+                credential_wake = None
 
     def read_commands():
         try:
@@ -396,14 +648,19 @@ def watch_limits(codex_path=None, timeout=4, interval=5, background_interval=60,
             commands.put({'stop': True})
 
     threading.Thread(target=read_commands, daemon=True).start()
-    path = codex_path or find_codex()
     process, rpc = None, None
     active, next_read, next_connect, request_id, previous = True, 0, 0, 1, {}
     last_attempt, last_connect, failed = None, None, False
+    last_success_at = None
     last_success_login, request_login = None, None
+    connection_login = None
+    observed_login = _credential_file_version()
+    account_read_at, account_state = None, None
     in_flight, current_id, sequence = 0, 0, 0
     next_reason = 'startup'
+    manual_id = None
     timeout_episode = _TimeoutEpisode()
+    rate_limit_count = 0
 
     def trace(event, **fields):
         nonlocal sequence
@@ -424,64 +681,183 @@ def watch_limits(codex_path=None, timeout=4, interval=5, background_interval=60,
         except (OSError, ValueError):
             pass
 
-    trace('reader-start')
+    def apply_notifications(messages):
+        nonlocal next_reason
+        if failed:
+            return
+        if any(limits_changed(message, previous) for message in messages):
+            # Quota-only hints share the next scheduled query.
+            next_reason = 'notification'
+            trace('refresh-applied', reason='notification', deferred=False)
+
+    def invalidate_account(logged_out):
+        nonlocal previous, last_success_at, last_success_login, account_state
+        previous, last_success_at, last_success_login = {}, None, None
+        if account_state != logged_out:
+            account_state = logged_out
+            emit({'type': 'quota_account_changed', 'logged_out': logged_out})
+
+    def account_changed(logged_out):
+        nonlocal account_read_at
+        invalidate_account(logged_out)
+        # Collect consecutive notifications and let any current request finish
+        # before querying the new account. A logout has no immediate read.
+        account_read_at = (None if logged_out else
+                           max(time.monotonic() + 0.2, (last_attempt or 0) + manual_interval))
+
+    def observe_credentials(version):
+        nonlocal observed_login
+        if version != observed_login:
+            observed_login = version
+            # File events can establish a change, but only the CLI can say
+            # whether it is now signed out, for example with keyring storage.
+            if version is not None or account_state is not True:
+                account_changed(False)
+
+    def credential_changed():
+        credential_wake.rearm()
+        observe_credentials(_credential_file_version())
+
+    previous_sigterm = signal.signal(signal.SIGTERM, commands.terminate) if handle_sigterm else None
     try:
+        trace('reader-start')
         while True:
             command = commands.take()
             if command['stop']:
                 return
-            refresh = command['refresh']
-            changed_activity = False
-            if isinstance(command['active'], bool) and command['active'] != active:
+            now = time.monotonic()
+            stale = last_success_at is None or now - last_success_at >= interval
+            changed_activity = isinstance(command['active'], bool) and command['active'] != active
+            if changed_activity:
                 active = command['active']
-                changed_activity = True
-                refresh = refresh or active
-                if last_attempt is not None:
+                if failed and not active:
+                    latest_attempt = max(last_attempt or 0, last_connect or 0)
+                    next_read = next_connect = max(next_read, latest_attempt + background_interval)
+                elif not failed and last_attempt is not None:
                     next_read = last_attempt + (interval if active else background_interval)
-                if rpc is None and last_connect is not None:
-                    next_connect = min(next_connect, last_connect + (interval if active else background_interval))
-            # Failure cooldown also covers a burst of manual/layout refreshes.
-            if refresh and not failed:
-                next_read = 0
-                next_reason = 'foreground' if changed_activity and active else 'refresh'
+                    if active and not stale:
+                        next_read = max(next_read, last_success_at + interval)
+            foreground_refresh = changed_activity and active and stale
+            manual_refresh = command['manual']
+            earliest_refresh = last_attempt + manual_interval if last_attempt is not None else 0
+            cooling_down = manual_refresh and now < earliest_refresh
+            layout_refresh = command['refresh'] and not manual_refresh and active and stale
+            accepted_manual = manual_refresh and not failed and not cooling_down
+            refresh = not failed and (foreground_refresh or accepted_manual or layout_refresh)
+            if refresh:
+                # Invalidating a reading can make it stale just after a query.
+                next_read = earliest_refresh
+                next_reason = 'foreground' if foreground_refresh else 'refresh'
             if command['active'] is not None:
                 trace('activity-applied', changed=changed_activity)
             if command['refresh']:
-                trace('refresh-applied', deferred=failed)
+                trace('refresh-applied', deferred=not refresh or next_read > now)
+            if command['manual_id'] is not None:
+                if accepted_manual:
+                    manual_id = command['manual_id']
+                else:
+                    outcome = 'cooldown' if cooling_down and not failed else 'deferred'
+                    emit({'type': 'quota_refresh_feedback', 'id': command['manual_id'], 'outcome': outcome})
+            if account_read_at is not None and not failed:
+                next_read = account_read_at
+                next_reason = 'notification'
             stage = 'idle'
             try:
                 if rpc is None:
                     if time.monotonic() < next_connect:
-                        commands.wait(max(0, next_connect - time.monotonic()))
+                        ready = selector.select(max(0, next_connect - time.monotonic()))
+                        if any(key.data == 'credentials' for key, _ in ready):
+                            credential_changed()
                         continue
                     stage = 'initialize'
                     last_connect = time.monotonic()
                     trace('connection-start')
+                    connection_login = _credential_file_version()
+                    observe_credentials(connection_login)
+                    executable = None
+                    if desktop_source:
+                        try:
+                            executable = os.stat(path)
+                        except OSError:
+                            pass
+                    fingerprint = None
+                    if executable is not None:
+                        seconds, nanoseconds = divmod(executable.st_ctime_ns, 1_000_000_000)
+                        fingerprint = f'{executable.st_dev}:{executable.st_ino}:{seconds}:{nanoseconds}'
+                    changed_executable = verified_fingerprint is not None and fingerprint != verified_fingerprint
                     try:
+                        if changed_executable:
+                            raise FileNotFoundError(errno.ENOENT, 'Desktop CLI needs verification')
                         process = subprocess.Popen([path, 'app-server'], stdin=subprocess.PIPE,
                                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                     except OSError as exc:
+                        if changed_executable or not Path(path).is_file() or not os.access(path, os.X_OK):
+                            # The native supervisor owns source discovery. Its
+                            # existing retry schedule can resolve a moved,
+                            # signed desktop CLI after this reader exits.
+                            unavailable = {'status': 'unavailable', 'message': '找不到 Codex CLI',
+                                           'stage': 'initialize', 'retain_previous': False}
+                            # With a prior successful query and no failure backoff,
+                            # the supervisor can check a replacement after the same cooldown.
+                            if desktop_source and active and not failed and last_attempt is not None:
+                                unavailable['desktop_retry_in_seconds'] = max(
+                                    0.0, last_attempt + manual_interval - time.monotonic())
+                            emit(unavailable)
+                            return
+                        if executable is not None and exc.errno in INVALID_EXECUTABLE_ERRORS:
+                            # Identify the failed file for the native supervisor only.
+                            # This record is separate from diagnostics and contains no path.
+                            seconds, nanoseconds = divmod(executable.st_ctime_ns, 1_000_000_000)
+                            emit({'status': 'unavailable', 'message': '无法启动 Codex CLI', 'stage': 'initialize',
+                                  'retain_previous': False, 'failed_executable': {
+                                      'device': executable.st_dev, 'inode': executable.st_ino,
+                                      'change_seconds': seconds, 'change_nanoseconds': nanoseconds}})
+                            return
                         raise QuotaUnavailable('无法启动 Codex CLI') from exc
-                    rpc = _RPCReader(process, last_connect + timeout, cancelled=commands.stopping)
+                    experimental = commands.usage_salt() is not None
+                    rpc = _RPCReader(process, last_connect + timeout, commands=commands,
+                                     account_changed=account_changed, usage_enabled=experimental,
+                                     selector=selector, credential_changed=credential_changed)
                     if diagnostic is not None:
                         rpc.begin_diagnostic()
-                    rpc.send({'method': 'initialize', 'id': 0, 'params': {'clientInfo': {'name': 'codex_quota_widget', 'title': 'Codex Quota Widget', 'version': '1.1.0'}}})
+                    params = {'clientInfo': {'name': 'codex_quota_widget', 'title': 'Codex Quota Widget', 'version': '1.1.0'}}
+                    if experimental:
+                        params['capabilities'] = {'experimentalApi': True}
+                    rpc.send({'method': 'initialize', 'id': 0, 'params': params})
                     rpc.response(0)
                     rpc.send({'method': 'initialized', 'params': {}})
                     trace('connection-ready', server_pid=process.pid,
                           duration_ms=round((time.monotonic() - last_connect) * 1000, 3))
-                    # Reconnection can finish during the existing retry wait.
-                    # Quota reads still wait for their scheduled cadence.
                     continue
                 if time.monotonic() >= next_read:
-                    stage = 'read'
+                    salt = commands.usage_salt()
+                    if salt is not None and not rpc.usage_enabled:
+                        # Reconnect at a scheduled read when opting into workspace metadata.
+                        _shutdown(process, rpc)
+                        process, rpc = None, None
+                        next_connect = 0
+                        continue
                     request_login = _credential_file_version()
+                    observe_credentials(request_login)
+                    if request_login != connection_login:
+                        # A different process may have changed the saved login
+                        # without notifying this app-server. Do not reuse it.
+                        _shutdown(process, rpc)
+                        process, rpc = None, None
+                        next_connect = 0
+                        continue
+                    stage = 'read'
+                    account_read_at = None
+                    request_generation = rpc.account_generation
+                    usage_scope = rpc.usage_scope(salt, request_login) if salt is not None else None
+                    usage_key = rpc.cached_usage_key(usage_scope) if usage_scope is not None else None
                     rpc.deadline = time.monotonic() + timeout
                     current_id = request_id
                     request_id += 1
                     request_started = time.monotonic()
                     last_attempt = request_started
-                    next_read = request_started + (interval if active else background_interval)
+                    cadence = interval if active else background_interval
+                    next_read = request_started + cadence
                     in_flight += 1
                     trace('request-start', reason=next_reason, server_pid=process.pid,
                           reset_details_excluded=True)
@@ -494,32 +870,78 @@ def watch_limits(codex_path=None, timeout=4, interval=5, background_interval=60,
                     rpc.send({'method': 'account/rateLimits/read', 'id': current_id,
                               'params': {'excludeResetCreditDetails': True}})
                     result = rpc.response(current_id, rate_limits=True)
+                    current_login = _credential_file_version()
+                    observe_credentials(current_login)
+                    if request_generation != rpc.account_generation or request_login != current_login:
+                        if rate_limit_count:
+                            delay = retry_interval(cadence, background_interval, timeout_episode.count, rate_limit_count)
+                            next_read = request_started + delay
+                            next_reason = 'retry'
+                        in_flight -= 1
+                        trace('request-end', outcome='account-changed',
+                              duration_ms=round((time.monotonic() - request_started) * 1000, 3))
+                        rpc.notifications = []
+                        if manual_id is not None and account_read_at is None:
+                            outcome = 'auth-unavailable' if account_state is True else 'deferred'
+                            emit({'type': 'quota_refresh_feedback', 'id': manual_id, 'outcome': outcome})
+                            manual_id = None
+                        continue
+                    if rpc.logged_out:
+                        raise QuotaUnavailable('Codex 登录不可用')
                     snapshot = normalize_limits(result, int(time.time()))
-                    last_success_login = (request_login if request_login == _credential_file_version()
-                                          and not rpc.account_updated else None)
-                    rpc.account_updated = False
+                    last_success_login = current_login
+                    account_state = None
                     previous, failed = result, False
+                    last_success_at = time.monotonic()
+                    rate_limit_count = 0
                     in_flight -= 1
                     trace('request-end', outcome='ok',
                           duration_ms=round((time.monotonic() - request_started) * 1000, 3))
                     recovery = timeout_episode.recovered(time.monotonic())
                     if recovery is not None:
                         trace('timeout-recovered', **recovery)
+                    usage_requested = salt is not None and salt == commands.usage_salt()
+                    if usage_requested:
+                        snapshot['usage_request_id'] = current_id
+                        # This proof qualified the request when it started.
+                        # Only reuse it for the same scope at publication.
+                        confirmed_scope = rpc.usage_scope(salt, current_login)
+                        if confirmed_scope != usage_scope:
+                            usage_key = None
+                        if usage_key is not None:
+                            snapshot['usage_account_key'] = usage_key
                     emit(snapshot)
+                    if manual_id is not None:
+                        emit({'type': 'quota_refresh_feedback', 'id': manual_id, 'outcome': 'ok'})
+                        manual_id = None
+                    if usage_requested and salt == commands.usage_salt():
+                        # A later identity response could belong to a different
+                        # account. It only qualifies future reads in its scope.
+                        if usage_key is None:
+                            rpc.establish_usage_key(confirmed_scope, request_id)
+                            request_id += 1
+                        if (request_generation == rpc.account_generation and salt == commands.usage_salt()
+                                and current_login == _credential_file_version()):
+                            emit({'type': 'quota_usage_identity', 'request_id': current_id, 'account_key': usage_key})
                     notifications, rpc.notifications = rpc.notifications, []
-                    if any(limits_changed(msg, previous) for msg in notifications):
-                        next_read = min(next_read, time.monotonic() + 0.2)
-                        next_reason = 'notification'
-                        trace('refresh-applied', reason='notification', deferred=False)
+                    apply_notifications(notifications)
                 else:
-                    msg = rpc.message(timeout=min(0.2, max(0, next_read - time.monotonic())))
-                    if msg is not None and not failed and limits_changed(msg, previous):
-                        next_read = min(next_read, time.monotonic() + 0.2)
-                        next_reason = 'notification'
-                        trace('refresh-applied', reason='notification', deferred=False)
+                    msg = rpc.message(timeout=max(0, next_read - time.monotonic()))
+                    if msg is not None:
+                        apply_notifications([msg])
             except QuotaUnavailable as exc:
                 response_ended = time.monotonic()
-                if str(exc) == '读取额度超时':
+                current_login = _credential_file_version()
+                observe_credentials(current_login)
+                obsolete = (stage == 'read' and rpc is not None and
+                            (request_generation != rpc.account_generation or request_login != current_login))
+                outcome = {'读取额度超时': 'timeout', 'Codex 连接失败': 'connection-failed',
+                           'Codex 已停止响应': 'connection-closed', 'Codex 未返回额度数据': 'rpc-error',
+                           'Codex 额度接口暂时不可用': 'transient-rpc-error', 'Codex 登录不可用': 'auth-unavailable',
+                           'Codex 额度接口限流': 'rate-limited', '额度数据不可用': 'missing-windows',
+                           '额度响应格式异常': 'invalid-response', '无法启动 Codex CLI': 'launch-failed'
+                           }.get(str(exc), 'invalid-response')
+                if outcome == 'timeout':
                     detail_due = timeout_episode.timeout(response_ended)
                     if diagnostic is not None and detail_due and rpc is not None:
                         trace('timeout-source', stage=stage,
@@ -527,13 +949,9 @@ def watch_limits(codex_path=None, timeout=4, interval=5, background_interval=60,
                               source_records=timeout_episode.details, **rpc.timeout_diagnostic())
                 else:
                     timeout_episode = _TimeoutEpisode()
-                retain_previous = (stage == 'read' and str(exc) in (
-                                       '读取额度超时', 'Codex 额度接口暂时不可用')
-                                   and rpc is not None and not rpc.account_updated
-                                   and last_success_login is not None
-                                   and request_login == last_success_login == _credential_file_version())
-                if not retain_previous:
-                    last_success_login = None
+                # A different failure does not confirm the rate limit has cleared.
+                if outcome == 'rate-limited':
+                    rate_limit_count += 1
                 # Reap the old server before the next attempt so its delayed
                 # response cannot race a new request or accumulate work.
                 if process is not None:
@@ -541,19 +959,25 @@ def watch_limits(codex_path=None, timeout=4, interval=5, background_interval=60,
                     _shutdown(process, rpc)
                     trace('connection-closed', server_pid=old_pid,
                           cleanup_ms=round((time.monotonic() - response_ended) * 1000, 3))
+                    # Login may change while waiting for the old process to
+                    # exit. Invalidate it before publishing any cache decision.
+                    login_after_cleanup = _credential_file_version()
+                    if login_after_cleanup != current_login:
+                        observe_credentials(login_after_cleanup)
+                        obsolete = True
+                retain_previous = (stage == 'read' and outcome in ('timeout', 'transient-rpc-error', 'rate-limited')
+                                   and not obsolete
+                                   and last_success_login is not None
+                                   and request_login == last_success_login == current_login)
+                if not retain_previous:
+                    last_success_login = None
                 process, rpc = None, None
                 previous, failed = {}, True
-                if stage == 'read':
-                    next_connect = time.monotonic()
-                else:
-                    next_connect = max(time.monotonic(), (last_connect or 0) +
-                                       (interval if active else background_interval))
+                cadence = interval if active else background_interval
+                delay = retry_interval(cadence, background_interval, timeout_episode.count, rate_limit_count)
+                attempt_at = last_attempt if stage == 'read' else last_connect
+                next_read = next_connect = max(time.monotonic(), attempt_at + delay)
                 next_reason = 'retry'
-                outcome = {'读取额度超时': 'timeout', 'Codex 连接失败': 'connection-failed',
-                           'Codex 已停止响应': 'connection-closed', 'Codex 未返回额度数据': 'rpc-error',
-                           'Codex 额度接口暂时不可用': 'transient-rpc-error', 'Codex 登录不可用': 'auth-unavailable',
-                           '额度数据不可用': 'missing-windows', '额度响应格式异常': 'invalid-response',
-                           '无法启动 Codex CLI': 'launch-failed'}.get(str(exc), 'invalid-response')
                 if in_flight:
                     in_flight -= 1
                     trace('request-end', outcome=outcome,
@@ -561,29 +985,50 @@ def watch_limits(codex_path=None, timeout=4, interval=5, background_interval=60,
                           duration_ms=round((time.monotonic() - request_started) * 1000, 3),
                           response_ms=round((response_ended - request_started) * 1000, 3),
                           cleanup_ms=round((time.monotonic() - response_ended) * 1000, 3))
-                trace('retry-scheduled', stage=stage, outcome=outcome)
-                emit({'status': 'unavailable', 'message': str(exc), 'stage': stage,
-                      'retain_previous': retain_previous,
-                      'retry_in_seconds': round(max(0, max(next_read, next_connect) - time.monotonic()), 3)})
+                backoff = rate_limit_count > 0 or timeout_episode.count >= 2
+                trace('retry-scheduled', stage=stage, outcome=outcome, backoff_ms=delay * 1000 if backoff else None)
+                if not obsolete:
+                    emit({'status': 'unavailable', 'message': str(exc), 'stage': stage,
+                          'retain_previous': retain_previous,
+                          'retry_in_seconds': round(max(0, max(next_read, next_connect) - time.monotonic()), 3)})
+                if manual_id is not None:
+                    if obsolete:
+                        outcome = 'auth-unavailable' if account_state is True else 'deferred'
+                    emit({'type': 'quota_refresh_feedback', 'id': manual_id, 'outcome': outcome})
+                    manual_id = None
     except _WatchStopped:
         return
     finally:
-        if process is not None:
-            _shutdown(process, rpc)
-        if in_flight:
-            in_flight -= 1
-            trace('request-end', outcome='stopped',
-                  duration_ms=round((time.monotonic() - request_started) * 1000, 3))
-        trace('reader-stop')
+        try:
+            if process is not None:
+                _shutdown(process, rpc)
+            selector.close()
+            if credential_wake is not None:
+                credential_wake.close()
+            commands.close()
+            if in_flight:
+                in_flight -= 1
+                trace('request-end', outcome='stopped',
+                      duration_ms=round((time.monotonic() - request_started) * 1000, 3))
+            trace('reader-stop')
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def main():
     try:
-        if '--watch' in sys.argv[1:]:
-            def terminate(_signal, _frame):
-                raise SystemExit(0)
-            signal.signal(signal.SIGTERM, terminate)
-            watch_limits(diagnostic=lambda record: print(json.dumps(record, ensure_ascii=False, allow_nan=False), flush=True))
+        if '--check-quota' in sys.argv[1:]:
+            snapshot = read_limits(timeout=7)
+            now = time.time()
+            if not any(window['remaining_percent'] is not None and
+                       (window['resets_at'] is None or now < window['resets_at'])
+                       for window in snapshot['windows']):
+                raise QuotaUnavailable('额度数据不可用')
+            print('ok')
+        elif '--watch' in sys.argv[1:]:
+            watch_limits(diagnostic=lambda record: print(json.dumps(record, ensure_ascii=False, allow_nan=False), flush=True),
+                         handle_sigterm=True)
         else:
             print(json.dumps(read_limits(), ensure_ascii=False, allow_nan=False))
     except QuotaUnavailable as exc:

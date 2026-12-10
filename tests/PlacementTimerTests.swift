@@ -4,6 +4,9 @@ import Foundation
 struct PlacementTimerTests {
     static func main() {
         testModelVisibilityRetry()
+        testRecoverySchedule()
+        testMissingAnchorWatch()
+        testRequestCoalescing()
         var tracking = HorizontalTrackingWindow()
         precondition(tracking.nextDelay(at: 1) == nil, "Steady watching must not start a burst")
         tracking.arm(at: 10)
@@ -50,6 +53,66 @@ struct PlacementTimerTests {
         RunLoop.main.run(until: Date().addingTimeInterval(0.03))
         precondition(fired == 2, "A one-shot timer must not fire a second time")
         print("Placement timer tests passed")
+    }
+
+    private static func testRequestCoalescing() {
+        var requests = PlacementRequestBatch()
+        precondition(!requests.hasRequest)
+        requests.add(periodic: false)
+        requests.add(periodic: true)
+        requests.add(periodic: false)
+        precondition(requests.hasRequest && requests.takePeriodic(),
+                     "Coalescing a watchdog request with UI work must preserve its source")
+        precondition(!requests.hasRequest && !requests.takePeriodic())
+        requests.add(periodic: false)
+        precondition(requests.hasRequest && !requests.takePeriodic())
+        precondition(!requests.hasRequest, "The following lookup must not inherit the previous source")
+    }
+
+    private static func testRecoverySchedule() {
+        var recovery = PlacementRecoverySchedule()
+        recovery.reset(at: 10)
+        for (offset, delay, precise) in [(0.0, 0.03, true), (0.03, 0.06, true), (0.09, 0.12, true),
+                                         (0.21, 0.24, false), (0.45, 0.25, false), (1.9, 0.25, false)] {
+            let attempt = recovery.next(at: 10 + offset, searching: false, controlsMissing: true)
+            precondition(attempt?.delay == delay && attempt?.precise == precise)
+        }
+        precondition(recovery.next(at: 12, searching: false, controlsMissing: true) == nil)
+        precondition(recovery.next(at: 12, searching: true, controlsMissing: false)?.delay == 0.25)
+        recovery.reset(at: 13)
+        let retry = recovery.next(at: 13, searching: false, controlsMissing: false, modelHitUnconfirmed: true)
+        precondition(retry?.modelRetry?.delay == 0.03)
+        precondition(retry?.precise == true)
+    }
+
+    private static func testMissingAnchorWatch() {
+        var recovery = PlacementRecoverySchedule()
+        recovery.reset(at: 20)
+        let quickRetry = recovery.next(at: 20, searching: false, controlsMissing: true, waitForMissingAnchor: true)
+        precondition(quickRetry?.delay == 0.03 && quickRetry?.anchorWatch == false)
+        let ongoingSearch = recovery.next(at: 22, searching: true, controlsMissing: true, waitForMissingAnchor: true)
+        guard ongoingSearch?.delay == 1.25, ongoingSearch?.anchorWatch == true else {
+            fputs("A verified editor with a missing anchor must leave fast retry even while a search remains queued.\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+        let lateRetry = recovery.next(at: 22, searching: false, controlsMissing: true, waitForMissingAnchor: true)
+        precondition(lateRetry?.delay == 1.25 && lateRetry?.anchorWatch == true)
+        precondition(recovery.coversFallback(hasPlacementWork: true))
+        precondition(!recovery.coversFallback(hasPlacementWork: false), "The five-second fallback still runs if its replacement is gone")
+        let repeatRetry = recovery.next(at: 23.25, searching: false, controlsMissing: true, waitForMissingAnchor: true)
+        precondition(repeatRetry?.delay == 1.25 && repeatRetry?.anchorWatch == true)
+        precondition(recovery.next(at: 24.5, searching: false, controlsMissing: false) == nil,
+                     "A covered composer or an incomplete read must end the anchor watch")
+        precondition(!recovery.coversFallback(hasPlacementWork: true))
+
+        _ = recovery.next(at: 30, searching: false, controlsMissing: true, waitForMissingAnchor: true)
+        recovery.reset(at: 30.1)
+        precondition(!recovery.coversFallback(hasPlacementWork: true))
+        precondition(recovery.next(at: 30.1, searching: false, controlsMissing: true)?.delay == 0.03,
+                     "A new layout event must retain the existing short retry path")
+        _ = recovery.next(at: 33, searching: false, controlsMissing: true, waitForMissingAnchor: true)
+        recovery.stopAnchorWatch()
+        precondition(!recovery.coversFallback(hasPlacementWork: true), "A restored anchor must return to ordinary tracking")
     }
 
     private static func testModelVisibilityRetry() {

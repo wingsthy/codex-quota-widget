@@ -3,6 +3,29 @@ import Foundation
 @main
 struct ComposerPlacementTests {
     static func main() {
+        let submit = CGRect(x: 40, y: 60, width: 80, height: 26)
+        var probes = 0
+        let verifiedQuestion = ComposerPlacement.questionVisibility(in: submit, application: { _ in .obstructed },
+            system: { point in
+                probes += 1
+                return point.x == submit.midX ? .broadMainGroup : .visible
+            }, stillCurrent: { true })
+        precondition(verifiedQuestion == .visible && probes == 2,
+                     "The app's mismatched hit must be cross-checked with the live card in system hit testing")
+        let noProbe: (CGPoint) -> ComposerPlacement.ModelHit = { _ in
+            preconditionFailure("A conclusive application hit must not trigger more calls")
+        }
+        precondition(ComposerPlacement.questionVisibility(in: submit, application: { _ in .visible },
+            system: noProbe, stillCurrent: { true }) == .visible)
+        precondition(ComposerPlacement.questionVisibility(in: submit, application: { _ in .sidebar },
+            system: noProbe, stillCurrent: { true }) == .sidebar)
+        precondition(ComposerPlacement.questionVisibility(in: submit, application: { _ in .obstructed },
+            system: { _ in .sidebar }, stillCurrent: { true }) == .sidebar)
+        precondition(ComposerPlacement.questionVisibility(in: submit, application: { _ in .obstructed },
+            system: { _ in .broadMainGroup }, stillCurrent: { true }) == .broadMainGroup)
+        precondition(ComposerPlacement.questionVisibility(in: submit, application: { _ in .obstructed },
+            system: { _ in .visible }, stillCurrent: { false }) == .unavailable)
+
         for label in ["GPT-6 Astra High", "GPT-6.1 Sol Ultra", "6.1 Sol High", "Select model", "选择模型"] {
             precondition(ComposerPlacement.isModelButtonLabel(label), label)
         }

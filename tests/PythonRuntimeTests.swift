@@ -26,6 +26,52 @@ struct PythonRuntimeTests {
         } catch {}
         let development = try PythonRuntime.resolve(resources: root, bundled: false, environment: ["CODEX_QUOTA_PYTHON": "/usr/bin/python3"])
         precondition(development.executable.path == "/usr/bin/python3")
+
+        let sourcePython = root.appendingPathComponent("source python")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: sourcePython)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sourcePython.path)
+        let installed = root.appendingPathComponent("Applications/Codex Quota Overlay.app")
+        let label = "com.wingsthy.codex.quotaoverlay"
+        let agent = root.appendingPathComponent("Library/LaunchAgents/\(label).plist")
+        try FileManager.default.createDirectory(at: agent.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fixture: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": [installed.appendingPathComponent("Contents/MacOS/CodexQuotaOverlay").path],
+            "EnvironmentVariables": ["CODEX_QUOTA_CODEX": "/private/bin/codex", "CODEX_HOME": "/private/account",
+                                     "CODEX_QUOTA_PYTHON": sourcePython.path, "PRIVATE_VARIABLE": "hidden"]
+        ]
+        try PropertyListSerialization.data(fromPropertyList: fixture, format: .xml, options: 0).write(to: agent)
+        let saved = PythonRuntime.installedReaderEnvironment([:], bundle: installed, home: root)
+        guard saved["CODEX_QUOTA_PYTHON"] == sourcePython.path else {
+            fputs("Opening the installed source app must recover its saved Python.\n", stderr)
+            exit(1)
+        }
+        precondition(saved == ["CODEX_QUOTA_CODEX": "/private/bin/codex", "CODEX_HOME": "/private/account",
+                               "CODEX_QUOTA_PYTHON": sourcePython.path,
+                               "PATH": "/private/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"])
+        precondition(PythonRuntime.cliSearchPath(executable: "/opt/homebrew/bin/codex", source: "standalone")
+                     == "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin")
+        precondition(PythonRuntime.cliSearchPath(executable: "/private/bin/codex", source: "desktop")
+                     == "/private/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        let reopened = try PythonRuntime.resolve(resources: root, bundled: false, environment: saved)
+        precondition(reopened.executable == sourcePython)
+        let explicitPython = PythonRuntime.installedReaderEnvironment(["CODEX_QUOTA_PYTHON": "/chosen/python"],
+                                                                     bundle: installed, home: root)
+        precondition(explicitPython["CODEX_QUOTA_PYTHON"] == "/chosen/python")
+        let explicit = ["CODEX_QUOTA_CODEX": "/chosen", "CODEX_HOME": "/other/account"]
+        precondition(PythonRuntime.installedReaderEnvironment(explicit, bundle: installed, home: root) == explicit)
+        let inheritedHome = ["CODEX_HOME": "/other/account"]
+        precondition(PythonRuntime.installedReaderEnvironment(inheritedHome, bundle: installed, home: root) == saved)
+        var defaultAccount = fixture
+        defaultAccount["EnvironmentVariables"] = ["CODEX_QUOTA_CODEX": "/private/bin/codex"]
+        try PropertyListSerialization.data(fromPropertyList: defaultAccount, format: .xml, options: 0).write(to: agent)
+        precondition(PythonRuntime.installedReaderEnvironment(inheritedHome, bundle: installed, home: root)["CODEX_HOME"] == "")
+        let backup = installed.appendingPathExtension("backup")
+        precondition(PythonRuntime.installedReaderEnvironment([:], bundle: backup, home: root).isEmpty)
+        var stale = fixture
+        stale["ProgramArguments"] = [backup.appendingPathComponent("Contents/MacOS/CodexQuotaOverlay").path]
+        try PropertyListSerialization.data(fromPropertyList: stale, format: .xml, options: 0).write(to: agent)
+        precondition(PythonRuntime.installedReaderEnvironment([:], bundle: installed, home: root).isEmpty)
         print("Python runtime isolation policy tests passed")
     }
 }

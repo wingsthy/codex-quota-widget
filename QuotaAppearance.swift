@@ -17,9 +17,21 @@ struct QuotaAppearance: Encodable, Equatable {
         let files = FileManager.default
         guard !files.fileExists(atPath: url.path) else { return }
         try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try standard.encoded().write(to: url, options: .withoutOverwriting)
+    }
+
+    @discardableResult
+    func save(to url: URL) throws -> Data {
+        let data = try encoded()
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        return data
+    }
+
+    private func encoded() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(standard).write(to: url, options: .withoutOverwriting)
+        return try encoder.encode(self)
     }
 
     static func decode(_ data: Data) throws -> QuotaAppearance {
@@ -66,6 +78,14 @@ struct QuotaAppearance: Encodable, Equatable {
         }
     }
 
+    static func colorCode(for color: NSColor) -> String? {
+        guard let rgb = color.usingColorSpace(.sRGB) else { return nil }
+        func byte(_ component: CGFloat) -> Int {
+            Int((min(1, max(0, component)) * 255).rounded())
+        }
+        return String(format: "#%02X%02X%02X", byte(rgb.redComponent), byte(rgb.greenComponent), byte(rgb.blueComponent))
+    }
+
     private struct Overrides: Decodable {
         let fontSize: CGFloat?
         let normalColor: String?
@@ -83,6 +103,8 @@ struct QuotaAppearanceLayout {
     let resetWidth: CGFloat
     let dateWidth: CGFloat
     let panelSize: CGSize
+    let labeledWidth: CGFloat
+    let dualWidth: CGFloat
 
     var resetX: CGFloat { 21 + percentWidth + 3 }
     var fittingSizes: [CGSize] {
@@ -90,16 +112,42 @@ struct QuotaAppearanceLayout {
          CGSize(width: resetX, height: panelSize.height)]
     }
 
-    init(fontSize: CGFloat) {
+    func labeledDateWidth(dual: Bool) -> CGFloat {
+        (dual ? dualWidth : labeledWidth) + dateWidth + 6
+    }
+
+    func labeledSizes(dual: Bool, compact: Bool, primaryHasDate: Bool) -> [CGSize] {
+        let date = labeledDateWidth(dual: dual)
+        var widths = compact ? [date] : [(dual ? dualWidth : labeledWidth) + resetWidth + 6, date]
+        if dual {
+            widths.append(labeledDateWidth(dual: false))
+            if !primaryHasDate, !widths.contains(dualWidth) {
+                widths.append(dualWidth)
+                widths.sort(by: >)
+            }
+        }
+        widths.append(labeledWidth)
+        return widths.map { CGSize(width: $0, height: panelSize.height) }
+    }
+
+    init(fontSize: CGFloat, isChinese: Bool = true) {
         let regular = NSFont.systemFont(ofSize: fontSize, weight: .regular)
         let medium = NSFont.systemFont(ofSize: fontSize, weight: .medium)
         func width(_ text: String, font: NSFont) -> CGFloat {
             (text as NSString).size(withAttributes: [.font: font]).width
         }
-        percentWidth = ceil((0...100).map { width("\($0)%", font: medium) }.max() ?? 0) + 1
+        let unknown = (isChinese ? QuotaLanguage.chinese : .english).shortUnknown
+        let percentage = (0...100).map { width("\($0)%", font: medium) }.max() ?? 0
+        percentWidth = ceil(max(percentage, width(unknown, font: medium))) + 1
         let digitWidth = (0...9).map { width(String($0), font: regular) }.max() ?? 0
         resetWidth = ceil(8 * digitWidth + width("/ :", font: regular)) + 2
         dateWidth = ceil(4 * digitWidth + width("/", font: regular)) + 2
+        let weekWidth = width(isChinese ? "周 " : "Week ", font: medium)
+        let periodWidth = max(width("5h ", font: medium), weekWidth, width(isChinese ? "999分钟 " : "999m ", font: medium))
+        let amountWidth = max(percentWidth, width(isChinese ? "待刷新" : "Due", font: medium))
+        labeledWidth = ceil(24 + periodWidth + amountWidth)
+        let twoPeriods = 24 + width("5h   ", font: medium) + weekWidth + 2 * amountWidth
+        dualWidth = max(labeledWidth + 8, ceil(twoPeriods))
         panelSize = CGSize(width: 21 + percentWidth + 3 + resetWidth + 3,
                            height: max(28, ceil(regular.ascender - regular.descender + regular.leading) + 6))
     }

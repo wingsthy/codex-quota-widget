@@ -9,6 +9,49 @@ struct PythonRuntime {
         let environment: [String: String]
     }
 
+    static func isInstalled(_ bundle: URL, in home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        let installed = home.appendingPathComponent("Applications/Codex Quota Overlay.app")
+        return bundle.resolvingSymlinksInPath().path == installed.resolvingSymlinksInPath().path
+    }
+
+    static func cliSearchPath(executable: String, source: String?) -> String {
+        let directory = URL(fileURLWithPath: executable).deletingLastPathComponent().path
+        var search = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        // A standalone npm launcher can live outside the package manager's
+        // Node directory. Keep the additional lookup bounded and deterministic.
+        if source != "desktop" { search += ["/opt/homebrew/bin", "/usr/local/bin"] }
+        return ([directory] + search.filter { $0 != directory }).joined(separator: ":")
+    }
+
+    // Finder can start the installed app without launchd's reader environment.
+    // Reuse only the setup for this installed executable, and keep the CLI and
+    // account directory together. A managed instance also reads the newest
+    // selection after the settings window has repaired its on-disk source.
+    static func installedReaderEnvironment(_ environment: [String: String], bundle: URL,
+                                           home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                           useSavedSelection: Bool = false) -> [String: String] {
+        guard useSavedSelection || environment["CODEX_QUOTA_CODEX"] == nil, isInstalled(bundle, in: home) else { return environment }
+        let installed = home.appendingPathComponent("Applications/Codex Quota Overlay.app")
+        let label = "com.wingsthy.codex.quotaoverlay"
+        let agent = home.appendingPathComponent("Library/LaunchAgents/\(label).plist")
+        guard let size = try? agent.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 64 * 1024,
+              let bytes = try? Data(contentsOf: agent),
+              let plist = try? PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+              plist["Label"] as? String == label,
+              (plist["ProgramArguments"] as? [String])?.first == installed.appendingPathComponent("Contents/MacOS/CodexQuotaOverlay").path,
+              let saved = plist["EnvironmentVariables"] as? [String: String],
+              let cli = saved["CODEX_QUOTA_CODEX"], cli.hasPrefix("/") else { return environment }
+        var result = environment
+        result["CODEX_QUOTA_CODEX"] = cli
+        result["CODEX_QUOTA_SOURCE"] = saved["CODEX_QUOTA_SOURCE"]
+        result["CODEX_HOME"] = saved["CODEX_HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil } ?? ""
+        if result["CODEX_QUOTA_PYTHON"] == nil, let python = saved["CODEX_QUOTA_PYTHON"], python.hasPrefix("/") {
+            result["CODEX_QUOTA_PYTHON"] = python
+        }
+        result["PATH"] = cliSearchPath(executable: cli, source: saved["CODEX_QUOTA_SOURCE"])
+        return result
+    }
+
     static func resolve(resources: URL, bundled: Bool, environment: [String: String]) throws -> Launch {
         let executable: URL
         if bundled {

@@ -1,9 +1,11 @@
 import Foundation
+import Combine
 import OSLog
 import CoreFoundation
 
 struct DiagnosticConfiguration {
     let debugDeadline: TimeInterval?
+    let placementRecoveryDeadline: TimeInterval?
     let summaryInterval: TimeInterval
 
     init(values: [String: Any] = [:], uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -15,6 +17,8 @@ struct DiagnosticConfiguration {
         let debug = values["level"] as? String == "debug" || values["verbose"] as? Bool == true
         let minutes = number("debugMinutes") ?? 30
         debugDeadline = debug ? uptime + min(60, max(1, minutes)) * 60 : nil
+        let recoveryMinutes = number("placementRecoveryMinutes") ?? 0
+        placementRecoveryDeadline = recoveryMinutes > 0 ? uptime + min(60, max(1, recoveryMinutes)) * 60 : nil
         let interval = number("summarySeconds") ?? 300
         summaryInterval = min(3600, max(300, interval))
     }
@@ -36,8 +40,80 @@ struct DiagnosticConfiguration {
     }()
 }
 
+// Owned by the main queue. Placement lookups receive an immutable session.
+final class PlacementRecoveryCapture: ObservableObject {
+    struct Session: Equatable {
+        let deadline: TimeInterval
+        private let id = UUID()
+    }
+
+    @Published private(set) var session: Session?
+    private var expiration: DispatchWorkItem?
+
+    init(deadline: TimeInterval? = nil) {
+        if let deadline, deadline > ProcessInfo.processInfo.systemUptime {
+            begin(until: deadline)
+        }
+    }
+
+    deinit { expiration?.cancel() }
+
+    func activeSession(at uptime: TimeInterval) -> Session? {
+        guard let session, uptime < session.deadline else { return nil }
+        return session
+    }
+
+    func start() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard activeSession(at: now) == nil else { return }
+        begin(until: now + 15 * 60)
+    }
+
+    func stop() {
+        expiration?.cancel()
+        expiration = nil
+        session = nil
+    }
+
+    private func begin(until deadline: TimeInterval) {
+        let capture = Session(deadline: deadline)
+        session = capture
+        scheduleExpiration(of: capture)
+    }
+
+    private func scheduleExpiration(of capture: Session) {
+        expiration?.cancel()
+        let remaining = max(0, capture.deadline - ProcessInfo.processInfo.systemUptime)
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.session == capture else { return }
+            if self.activeSession(at: ProcessInfo.processInfo.systemUptime) == nil {
+                self.stop()
+            } else {
+                self.scheduleExpiration(of: capture)
+            }
+        }
+        expiration = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: item)
+    }
+}
+
+enum PlacementRejection: String, CaseIterable {
+    case axInterrupted = "ax-interrupted"
+    case editorMissing = "editor-missing"
+    case anchorMissing = "anchor-missing"
+    case pairMismatch = "pair-mismatch"
+    case modelHitUnavailable = "model-hit-unavailable"
+    case modelHitMismatch = "model-hit-mismatch"
+    case modelHitUnconfirmed = "model-hit-unconfirmed"
+    case noFreeGap = "no-free-gap"
+    case sidebarCovered = "sidebar-covered"
+    case menuCovered = "menu-covered"
+}
+
 // Strict public event vocabulary. Raw messages never enter default logs.
 enum PublicDiagnosticEvent {
+    private static let placementRejections = PlacementRejection.allCases.map(\.rawValue)
+
     static func from(_ message: String) -> [String: String]? {
         func value(_ key: String) -> String? {
             guard let range = message.range(of: key + "=") else { return nil }
@@ -60,31 +136,68 @@ enum PublicDiagnosticEvent {
         if message.hasPrefix("Accessibility authorization at launch: ") {
             return state("permission", String(message.dropFirst("Accessibility authorization at launch: ".count)), allowed: ["true", "false"])
         }
-        if message.hasPrefix("Quota connection started:") { return fields("quota-started") }
+        if message.hasPrefix("Overlay instance: ") {
+            return state("overlay-instance", String(message.dropFirst("Overlay instance: ".count)), allowed: ["duplicate-blocked", "lock-unavailable"])
+        }
+        if message.hasPrefix("Quota connection started:") {
+            return fields("quota-started", numbers: ["foreground_interval_s", "background_interval_s", "request_timeout_s"])
+        }
         if message.hasPrefix("Quota activity:") {
             return state("activity", value("active") ?? "unknown", allowed: ["true", "false"])
         }
         if message.hasPrefix("Quota updated:") { return state("quota-status", "available", allowed: ["available"]) }
         if message.hasPrefix("Quota refresh unavailable:") {
-            return state("quota-status", value("reason") ?? "unknown", allowed: ["timeout", "connection-failed", "connection-closed", "rpc-error", "transient-rpc-error", "auth-unavailable", "missing-windows", "invalid-response", "launch-failed", "cli-missing"])
+            return state("quota-status", value("reason") ?? "unknown", allowed: ["timeout", "connection-failed", "connection-closed", "rpc-error", "transient-rpc-error", "rate-limited", "auth-unavailable", "missing-windows", "invalid-response", "launch-failed", "cli-missing"])
+        }
+        if message.hasPrefix("Quota trace: event=retry-scheduled "), let outcome = value("outcome"),
+           ["timeout", "rate-limited"].contains(outcome) {
+            var record = fields("quota-backoff", numbers: ["backoff_ms"])
+            guard record["backoff_ms"] != nil else { return nil }
+            record["state"] = outcome
+            return record
         }
         if message.hasPrefix("Overlay placement: ") {
             return state("placement", String(message.dropFirst("Overlay placement: ".count)), allowed: ["aligned", "obstructed", "indicatorUnavailable", "mainIndicatorUnavailable", "waitingForPermission", "windowUnavailable", "permissionRequired", "notRunning"])
         }
         if message.hasPrefix("Overlay placement reason: ") {
             return state("placement-reason", String(message.dropFirst("Overlay placement reason: ".count)),
-                allowed: ["ax-interrupted", "editor-missing", "anchor-missing", "pair-mismatch",
-                          "model-hit-unavailable", "model-hit-mismatch", "model-hit-unconfirmed", "no-free-gap"])
+                allowed: placementRejections)
         }
         if message.hasPrefix("Main composer covered: ") {
-            return ["retained-position", "sidebar-at-model", "sidebar-only-search", "sidebar-at-overlay"]
+            return ["retained-position", "sidebar-at-model", "sidebar-only-search", "sidebar-at-overlay", "sidebar-at-question-card"]
                 .contains(String(message.dropFirst("Main composer covered: ".count)))
                 ? state("placement-reason", "sidebar-covered", allowed: ["sidebar-covered"]) : nil
         }
         if message.hasPrefix("Overlay presentation:") { return fields("presentation", flags: ["ordered", "on_screen"]) }
+        if message.hasPrefix("Placement recovery:") {
+            guard let phase = value("phase"), ["scheduled", "fired", "cancelled", "skipped", "stopped", "result"].contains(phase) else { return nil }
+            var event = fields("placement-recovery", numbers: ["episode", "attempt", "episode_ms", "delay_ms", "late_ms", "queue_ms", "read_ms", "handoff_ms", "count", "gap_points", "gap_hits", "menu_candidates", "menu_bounds"],
+                               flags: ["editor", "fresh_anchor", "interrupted", "sidebar", "searching", "ordered", "periodic", "menu_opened", "menu_closed"])
+            event["state"] = phase
+            if phase == "result" {
+                // Local correlation with WindowServer observations. These fields are omitted from exported reports.
+                let observation = fields("placement-recovery", numbers: ["lookup_at_ms", "result_at_ms", "window_generation"],
+                                         flags: ["sidebar_hit"])
+                for key in ["lookup_at_ms", "result_at_ms", "window_generation", "sidebar_hit"] { event[key] = observation[key] }
+            }
+            let allowed = [
+                "trigger": ["request", "ax", "periodic", "recovery", "position-watch", "reflow-watch", "probe32", "anchor-watch", "manual-placement"],
+                "menu_probe": ["toolbar", "content", "retained", "event"],
+                "anchor": ["native-ring", "model-button", "none"],
+                "question": ["controls-missing", "hit-missing", "hit-mismatch", "sidebar", "clearance",
+                             "confirmed-live", "confirmed-discovered", "confirmed-system"],
+                "outcome": ["aligned", "retained", "windowUnavailable", "indicatorUnavailable", "mainIndicatorUnavailable", "obstructed", "modelVisibilityUnconfirmed"],
+                "reason": ["new-request", "not-frontmost", "permission", "in-flight", "different-pid", "result-invalidated", "superseded", "deadline", "display-mode"] + placementRejections
+            ]
+            for (key, values) in allowed {
+                if let text = value(key), values.contains(text) { event[key] = text }
+            }
+            return event
+        }
         if message.hasPrefix("Overlay attachment:") {
             let mode = message.dropFirst("Overlay attachment: ".count).prefix(while: { $0 != "," })
-            return state("attachment", String(mode), allowed: ["native-ring", "model-button", "question-card"])
+            return state("attachment", String(mode),
+                         allowed: ["native-ring", "model-button", "question-card", "question-card-without-footer"])
         }
         if message.hasPrefix("Background visibility: state=") {
             return state("background", value("state") ?? "unknown", allowed: ["visible", "visible-screen-overlay-verified", "covered", "screen-overlay-unconfirmed", "fallback-layout-or-space-change", "fallback-exposure-budget", "fallback-query-budget", "fallback-anchor-unconfirmed", "fallback-no-foreground-lease", "fallback-stale-check", "fallback-ordering-unconfirmed", "fallback-screen-overlay-occluded", "fallback-offscreen", "fallback-windowMissing", "fallback-geometryChanged", "fallback-unavailable", "fallback-app-unavailable", "fallback-state-changed", "fallback-ambiguous", "fallback-ordering"])
@@ -144,7 +257,7 @@ final class DiagnosticLog {
         let key = kind + ":" + (kind == "placement-reason" ? state : event["kind"] ?? "")
         lock.lock()
         if let previous = repeats[key], previous.state == state, now - previous.at < configuration.summaryInterval,
-           !["routine-summary", "timeout-source", "timeout-recovered", "presentation", "permission", "diagnostics-dropped"].contains(event["event"]!) {
+           !["routine-summary", "timeout-source", "timeout-recovered", "quota-backoff", "presentation", "permission", "diagnostics-dropped", "placement-recovery"].contains(kind) {
             repeats[key] = (state, previous.at, previous.count + 1)
             lock.unlock()
             return

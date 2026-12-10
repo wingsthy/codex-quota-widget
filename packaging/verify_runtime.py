@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Packaging regression: code signatures, relocatability and environment isolation."""
+"""Verify the supported deployment target, signatures and private runtime isolation."""
+import argparse
 import json
 import os
 from pathlib import Path
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -10,19 +13,64 @@ import tempfile
 from sign_runtime import machos
 
 
-def verify(app):
+MINIMUM_MACOS = (13, 0, 0)
+
+
+def version_parts(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+){0,2}', value):
+        raise ValueError(f'Invalid macOS deployment version: {value!r}')
+    components = tuple(map(int, value.split('.')))
+    return components + (0,) * (3 - len(components))
+
+
+def verify_macho_target(binary):
+    architectures = subprocess.check_output(['/usr/bin/lipo', '-archs', str(binary)], text=True).split()
+    if 'arm64' not in architectures:
+        raise ValueError(f'{binary.name} does not contain an arm64 slice')
+    metadata = subprocess.check_output(['/usr/bin/xcrun', 'vtool', '-arch', 'arm64', '-show-build', str(binary)], text=True)
+    platform = re.search(r'^\s*platform[ \t]+(\w+)', metadata, re.MULTILINE)
+    minimum = re.search(r'^\s*minos[ \t]+([\d.]+)', metadata, re.MULTILINE)
+    if not platform or platform[1].upper() not in ('MACOS', '1') or not minimum:
+        raise ValueError(f'{binary.name} does not declare an arm64 macOS deployment target')
+    if version_parts(minimum[1]) > MINIMUM_MACOS:
+        raise ValueError(f'{binary.name} requires macOS {minimum[1]}, newer than the package target of macOS 13')
+    return minimum[1]
+
+
+def verify_macho_dependencies(binary):
+    dependencies = subprocess.check_output(['/usr/bin/otool', '-arch', 'arm64', '-L', str(binary)], text=True)
+    for line in dependencies.splitlines()[1:]:
+        dependency = line.strip().split(' (compatibility version ', 1)[0]
+        if dependency.startswith('/') and not dependency.startswith(('/usr/lib/', '/System/Library/')):
+            raise AssertionError(f'{binary.name} links to an external non-system dependency: {dependency}')
+
+
+def verify_bundle_target(bundle):
+    with (bundle / 'Contents/Info.plist').open('rb') as plist:
+        info = plistlib.load(plist)
+    if version_parts(info.get('LSMinimumSystemVersion')) != MINIMUM_MACOS:
+        raise ValueError(f'{bundle.name} must declare macOS 13 as its minimum in Info.plist')
+    executable = bundle / 'Contents/MacOS' / info['CFBundleExecutable']
+    minimum = verify_macho_target(executable)
+    verify_macho_dependencies(executable)
+    return executable.name, minimum
+
+
+def verify(app, installer=None):
     runtime = app / 'Contents/Resources/Python'
-    python = runtime / 'bin/python3'
     subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(app)], check=True)
+    application_executable, application_minimum = verify_bundle_target(app)
+    targets = {application_executable: application_minimum}
+    if installer is not None:
+        subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(installer)], check=True)
+        executable, minimum = verify_bundle_target(installer)
+        targets[executable] = minimum
     count = 0
     for binary in machos(runtime):
+        targets[str(binary.relative_to(runtime))] = verify_macho_target(binary)
         subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(binary)], check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        dependencies = subprocess.check_output(['/usr/bin/otool', '-L', str(binary)], text=True)
-        for line in dependencies.splitlines()[1:]:
-            dependency = line.strip().split()[0]
-            if dependency.startswith('/') and not dependency.startswith(('/usr/lib/', '/System/Library/')):
-                raise AssertionError('External non-system runtime dependency: ' + dependency)
+        verify_macho_dependencies(binary)
         count += 1
     assert count > 0
     assert not (runtime / 'lib/python3.12/ensurepip').exists()
@@ -68,10 +116,17 @@ print(json.dumps({'version':sys.version.split()[0], 'prefix':sys.prefix, 'paths'
         assert env['PYTHONHOME'] == str(poison)
         assert not list(moved.rglob('*.pyc')), 'Private runtime must not create bytecode caches'
         assert not any(p.startswith(('/opt/homebrew', '/Library/Developer/CommandLineTools')) for p in info['paths'])
-    print(json.dumps({'runtime_signatures_verified': count, 'version': info['version'],
+    print(json.dumps({'runtime_signatures_verified': count, 'version': info['version'], 'arm64_macos_targets': targets,
                       'relocated_with_spaces': True, 'host_python_not_used': True,
                       'user_hooks_not_executed': True, 'no_bytecode_writes': True}))
 
 
 if __name__ == '__main__':
-    verify(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('app', type=Path)
+    parser.add_argument('--installer', type=Path)
+    args = parser.parse_args()
+    try:
+        verify(args.app.resolve(), args.installer.resolve() if args.installer else None)
+    except ValueError as error:
+        sys.exit(str(error))

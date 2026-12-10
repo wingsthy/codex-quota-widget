@@ -585,6 +585,15 @@ enum ComposerPlacement {
         return .broadMainGroup
     }
 
+    static func questionVisibility(in bounds: CGRect, application: (CGPoint) -> ModelHit,
+                                   system: (CGPoint) -> ModelHit, stillCurrent: () -> Bool) -> ModelHit {
+        let initial = application(CGPoint(x: bounds.midX, y: bounds.midY))
+        guard initial != .visible, initial != .sidebar else { return initial }
+        let verified = modelVisibility(in: bounds, sample: system, pairStillCurrent: { true })
+        if verified == .visible && !stillCurrent() { return .unavailable }
+        return verified
+    }
+
     // Exact native strings from the installed composer's loading state.
     static func isModelLoadingLabel(_ label: String) -> Bool {
         let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -829,6 +838,16 @@ final class ComposerLocator {
         let pane: ComposerPlacement.Pane
     }
 
+    private struct QuestionControls {
+        let card: AXUIElement
+        let skip: AXUIElement
+        let submit: AXUIElement
+    }
+
+    private enum QuestionAction {
+        case skip, submit
+    }
+
     private struct Search {
         let windowFrame: CGRect
         var pending: [(element: AXUIElement, pane: ComposerPlacement.Pane)]
@@ -863,6 +882,7 @@ final class ComposerLocator {
     private var hasMainEditor = false
     private var alignment = ComposerPlacement.Alignment()
     private var sidebarCoverage = ComposerPlacement.SidebarCoverage()
+    private var passRejection: PlacementRejection?
     private var search: Search?
     private let log = DiagnosticLog(subsystem: "com.wingsthy.codex.quotaoverlay", category: "placement")
     private let diagnostics = PlacementDiagnostics()
@@ -877,10 +897,16 @@ final class ComposerLocator {
     private var recoveryStartedAt: TimeInterval?
     private var gapBlocks: [String] = []
     private var gapBlockRects: [CGRect] = []
+    private var gapTrace: (points: Int, hits: Int, menuProbe: String?)?
+    private var observedSidebarHit = false
+    private var openMenus: [AXUIElement] = []
+    private var menuFrames: [CGRect]?
     private var blockingInputs: [AXUIElement] = []
     private var blockingInputCache: [AXUIElement] = []
     private var lastGapSummary = ""
     private var alternativeSurface: AXUIElement?
+    private var cachedQuestionControls: QuestionControls?
+    private var questionTrace: String?
     private var attachmentMode = ""
     private var lastLayoutFailure = ""
     private var currentSizes: [CGSize] = []
@@ -965,16 +991,66 @@ final class ComposerLocator {
     }
 
     var needsRecovery: Bool {
-        search != nil || cachedIndicator == nil || cachedEditor == nil ||
+        if passPlacementValidated && cachedIndicator == nil { return false }
+        return search != nil || cachedIndicator == nil || cachedEditor == nil ||
             (readPass.interrupted && !passPlacementValidated)
     }
     var canRetryMissingControlsSoon: Bool {
         !readPass.interrupted && cachedWindowFromMain && windowSelection == "main" &&
             !sidebarCoverage.hidden
     }
+    var canWatchMissingAnchor: Bool {
+        canRetryMissingControlsSoon && passRejection == .anchorMissing && cachedEditor != nil
+    }
     var searchInProgress: Bool { search != nil && !sidebarCoverage.hidden }
 
-    func locate(pid: pid_t, sizes: [CGSize], checkKnownWindow: Bool = false, trigger: String = "request") -> Location {
+    // Called on the lookup queue from already collected data. No AX query.
+    func recoveryTraceFields(startedAt: TimeInterval) -> String {
+        let anchor = cachedIndicator.map { $0.kind == .nativeRing ? "native-ring" : "model-button" } ?? "none"
+        let freshAnchor = cachedIndicator.map { $0.readAt >= startedAt } ?? false
+        let rejection: PlacementRejection? = sidebarCoverage.hidden ? .sidebarCovered : passRejection
+        let reason = rejection.map { " reason=\($0.rawValue)" } ?? ""
+        let question = questionTrace.map { " question=\($0)" } ?? ""
+        let clearance = gapTrace.map { trace in
+            let probe = trace.menuProbe.map { " menu_probe=\($0)" } ?? ""
+            return " gap_points=\(trace.points) gap_hits=\(trace.hits) menu_candidates=\(openMenus.count) menu_bounds=\(menuFrames?.count ?? 0)\(probe)"
+        } ?? ""
+        return "anchor=\(anchor) fresh_anchor=\(freshAnchor) editor=\(cachedEditor != nil) interrupted=\(readPass.interrupted) sidebar=\(sidebarCoverage.hidden) sidebar_hit=\(observedSidebarHit) searching=\(searchInProgress)\(reason)\(question)\(clearance)"
+    }
+
+    // Used by the explicit re-locate action on the lookup queue. Retain the
+    // existing sidebar guard and learned routes, but discard stale handles
+    // and last-frame hints before reading the current window.
+    func invalidateLastPlacement() {
+        cachedWindow = nil
+        cachedWindowFromMain = false
+        cachedEditor = nil
+        cachedIndicator = nil
+        cachedMainComposer = nil
+        cachedMainPane = nil
+        cachedDivider = nil
+        blockingInputCache = []
+        alternativeSurface = nil
+        cachedQuestionControls = nil
+        alignment = .init()
+        lastWindowFrame = nil
+        lastAlignedWindow = nil
+        lastAlignedContentBounds = nil
+        lastAlignedOverlay = nil
+        lastAlignedComposer = nil
+        lastEditorFrame = nil
+        recoveryStartedAt = nil
+        search = nil
+    }
+
+    func locate(pid: pid_t, sizes: [CGSize], checkKnownWindow: Bool = false, trigger: String = "request",
+                openMenus: [AXUIElement] = [], collectClearance: Bool = false) -> Location {
+        passRejection = nil
+        gapTrace = collectClearance ? (0, 0, nil) : nil
+        observedSidebarHit = false
+        self.openMenus = openMenus
+        menuFrames = nil
+        questionTrace = nil
         metadataPass.reset()
         scopePass.reset()
         containerPass.reset()
@@ -1010,6 +1086,7 @@ final class ComposerLocator {
             cachedWindow = nil
             lastWindowFrame = nil
             alignment = .init()
+            cachedQuestionControls = nil
             sidebarCoverage.mainIsVisible()
             routes.reset()
             capturedRouteOrigin = nil
@@ -1051,8 +1128,13 @@ final class ComposerLocator {
         quotaActivity = false
         mayDeferRetainedMovement = false
         if recoveryStartedAt == nil { recoveryStartedAt = startedAt }
-        log.notice("Overlay placement reason: ax-interrupted")
+        noteRejection(.axInterrupted)
         return .indicatorUnavailable
+    }
+
+    private func noteRejection(_ rejection: PlacementRejection) {
+        passRejection = rejection
+        log.notice("Overlay placement reason: \(rejection.rawValue)")
     }
 
     private func checkMainWindow(_ window: AXUIElement) -> CGRect? {
@@ -1120,6 +1202,7 @@ final class ComposerLocator {
             cachedMainPane = nil
             cachedDivider = nil
             blockingInputCache = []
+            cachedQuestionControls = nil
             hasSecondaryPane = false
             hasMainEditor = false
             if !sameBounds { alignment = .init(); alternativeSurface = nil }
@@ -1256,11 +1339,71 @@ final class ComposerLocator {
         }
         guard !readPass.interrupted else { return .indicatorUnavailable }
         guard let indicatorFrame, let editor = cachedEditor else {
-            log.notice("Overlay placement reason: \(cachedEditor == nil ? "editor-missing" : "anchor-missing")")
+            if mainWindow != nil, let editor = cachedEditor {
+                beginPhase("question-card")
+                let revalidated = cachedQuestionControls.flatMap {
+                    validateQuestionCard($0, editor: editor, window: windowFrame)
+                }
+                let question = revalidated ?? questionCard(around: editor, in: windowFrame)
+                if let question {
+                    var usedSystemHit = false
+                    let visibility = ComposerPlacement.questionVisibility(in: question.actionFrame, application: {
+                        self.questionHit(app, point: $0, card: question.snapshot)
+                    }, system: {
+                        guard !self.readPass.interrupted else { return .unavailable }
+                        usedSystemHit = true
+                        return self.questionHit(AXUIElementCreateSystemWide(), point: $0, card: question.snapshot)
+                    }, stillCurrent: {
+                        guard let current = self.validateQuestionCard(question.controls, editor: editor, window: windowFrame)
+                        else { return false }
+                        return current.actionFrame == question.actionFrame && current.snapshot.bounds == question.snapshot.bounds &&
+                            self.frame(editor.element) == editor.frame
+                    })
+                    switch visibility {
+                    case .visible: break
+                    case .sidebar:
+                        questionTrace = "sidebar"
+                        noteCovered("sidebar-at-question-card")
+                        return .mainIndicatorUnavailable
+                    case .unavailable:
+                        questionTrace = "hit-missing"
+                        return .indicatorUnavailable
+                    case .broadMainGroup, .obstructed:
+                        questionTrace = "hit-mismatch"
+                        return .indicatorUnavailable
+                    }
+                    questionTrace = "clearance"
+                    currentComposer = question.snapshot
+                    blockingInputs = [editor.element]
+                    gapBlockRects = [editor.frame]
+                    if let alternative = alternativePlacement(app: app, pid: pid, windowFrame: windowFrame,
+                        editor: editor, sizes: sizes, allowRetainedPosition: false), !readPass.interrupted {
+                        passPlacementValidated = true
+                        questionTrace = usedSystemHit ? "confirmed-system" :
+                            (revalidated == nil ? "confirmed-discovered" : "confirmed-live")
+                        cachedQuestionControls = question.controls
+                        alternativeSurface = alternative.surface
+                        blockingInputCache = blockingInputs
+                        lastPlacedWidth = alternative.frame.width
+                        search = nil
+                        recoveryStartedAt = nil
+                        if attachmentMode != "question-card-without-footer" {
+                            attachmentMode = "question-card-without-footer"
+                            log.notice("Overlay attachment: question-card-without-footer")
+                        }
+                        return .aligned(alternative.frame)
+                    }
+                } else {
+                    questionTrace = "controls-missing"
+                    if !readPass.interrupted { cachedQuestionControls = nil }
+                }
+            }
+            noteRejection(cachedEditor == nil ? .editorMissing : .anchorMissing)
             return hasSecondaryPane ? .mainIndicatorUnavailable : .indicatorUnavailable
         }
+        cachedQuestionControls = nil
         guard ComposerPlacement.matchesComposer(indicator: indicatorFrame, editor: editor.frame) else {
-            log.notice("Overlay placement reason: pair-mismatch")
+            noteRejection(.pairMismatch)
             cachedIndicator = nil
             cachedEditor = nil
             return .mainIndicatorUnavailable
@@ -1274,13 +1417,13 @@ final class ComposerLocator {
                 noteCovered("sidebar-at-model")
                 return .mainIndicatorUnavailable
             case .unavailable:
-                if !readPass.interrupted { log.notice("Overlay placement reason: model-hit-unavailable") }
+                if !readPass.interrupted { noteRejection(.modelHitUnavailable) }
                 return .indicatorUnavailable
             case .obstructed:
-                if !readPass.interrupted { log.notice("Overlay placement reason: model-hit-mismatch") }
+                if !readPass.interrupted { noteRejection(.modelHitMismatch) }
                 return .obstructed
             case .broadMainGroup:
-                log.notice("Overlay placement reason: model-hit-unconfirmed")
+                noteRejection(.modelHitUnconfirmed)
                 return .modelVisibilityUnconfirmed
             }
         }
@@ -1315,15 +1458,17 @@ final class ComposerLocator {
         var proposed = normalFrames.first {
             ComposerPlacement.avoidsInputs($0, inputs: gapBlockRects) &&
                 (!isModelAnchor || contentBounds.contains($0)) &&
-                gapIsClear(app: app, pid: pid, frame: $0, avoidContent: isModelAnchor)
+                gapIsClear(app: app, pid: pid, frame: $0, checking: isModelAnchor ? .content : .toolbar)
         }
+        if passRejection == .menuCovered { return .obstructed }
         var alternative: (frame: CGRect, surface: AXUIElement, bounds: CGRect)?
         if proposed == nil, !blockingInputs.isEmpty {
             alternative = alternativePlacement(app: app, pid: pid, windowFrame: windowFrame,
-                editor: editor, indicator: indicatorFrame, sizes: sizes)
+                editor: editor, sizes: sizes)
             proposed = alternative?.frame
         }
         guard !readPass.interrupted else { return .indicatorUnavailable }
+        if passRejection == .menuCovered { return .obstructed }
         guard let proposed else {
             if isModelAnchor { fallbackReport("clearance", "reason=no-free-space blocks=\(gapBlocks.joined(separator: ";"))") }
             let summary = gapBlocks.joined(separator: "; ")
@@ -1336,10 +1481,11 @@ final class ComposerLocator {
                     grace: alternativeSurface == nil ? 0.4 : 2),
                let retained = retainedFrame(in: windowFrame, size: size, composer: editor.frame),
                ComposerPlacement.avoidsInputs(retained, inputs: gapBlockRects),
-               (alternativeSurface == nil || gapIsClear(app: app, pid: pid, frame: retained, avoidContent: true)) {
+               gapIsClear(app: app, pid: pid, frame: retained,
+                          checking: alternativeSurface == nil ? .retained : .content) {
                 return .retainingAlignment(retained)
             }
-            if !readPass.interrupted, !sidebarCoverage.hidden { log.notice("Overlay placement reason: no-free-gap") }
+            if !readPass.interrupted, !sidebarCoverage.hidden, passRejection != .menuCovered { noteRejection(.noFreeGap) }
             return .obstructed
         }
         passPlacementValidated = true
@@ -1437,8 +1583,108 @@ final class ComposerLocator {
         return nil
     }
 
+    // Recognize the current request form from its two adjacent fixed actions.
+    // Restrict discovery to small ancestors of the live editor and their
+    // footer bands. Do not inspect question or answer text.
+    private func questionCard(around editor: Editor, in window: CGRect)
+        -> (snapshot: ComposerSnapshot, actionFrame: CGRect, controls: QuestionControls)? {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.06
+        var ancestor = element(attribute(editor.element, kAXParentAttribute))
+        var visited = Set<ElementKey>()
+        var dismiss: [(AXUIElement, CGRect)] = []
+        var submit: [(AXUIElement, CGRect)] = []
+        for _ in 0..<6 {
+            guard !readPass.interrupted, ProcessInfo.processInfo.systemUptime < deadline,
+                  let card = ancestor, attribute(card, kAXRoleAttribute) as? String != kAXWindowRole,
+                  paneOf(card) != .secondary else { break }
+            ancestor = element(attribute(card, kAXParentAttribute))
+            guard let bounds = frame(card), window.contains(bounds), bounds.contains(editor.frame),
+                  bounds.height > editor.frame.height + 24, bounds.height <= 420 else { continue }
+            let footer = CGRect(x: bounds.minX, y: max(editor.frame.minY, bounds.maxY - 80),
+                                width: bounds.width, height: min(80, bounds.maxY - editor.frame.minY))
+            var nodes = attribute(card, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            while let node = nodes.popLast(), visited.count < 64 {
+                guard !readPass.interrupted, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                if CFEqual(node, editor.element) || paneOf(node) == .secondary ||
+                    attribute(node, "AXHidden") as? Bool == true { continue }
+                guard let nodeFrame = frame(node), footer.intersects(nodeFrame) else { continue }
+                if !visited.insert(ElementKey(element: node)).inserted { continue }
+                guard let role = attribute(node, kAXRoleAttribute) as? String else { continue }
+                if role == kAXButtonRole, bounds.contains(nodeFrame) {
+                    switch questionAction(node) {
+                    case .skip: dismiss.append((node, nodeFrame))
+                    case .submit: submit.append((node, nodeFrame))
+                    case nil: break
+                    }
+                } else if role == kAXGroupRole || role == "AXRadioGroup" {
+                    nodes.append(contentsOf: attribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? [])
+                }
+            }
+            for (submitButton, submitFrame) in submit {
+                if let (skipButton, _) = dismiss.first(where: { questionActionsShareRow($0.1, submitFrame) }),
+                   let result = validateQuestionCard(QuestionControls(card: card, skip: skipButton, submit: submitButton),
+                                                     editor: editor, window: window) {
+                    return result
+                }
+            }
+        }
+        return nil
+    }
+
+    private func questionAction(_ button: AXUIElement) -> QuestionAction? {
+        guard attribute(button, kAXRoleAttribute) as? String == kAXButtonRole else { return nil }
+        for key in [kAXTitleAttribute, kAXDescriptionAttribute] {
+            switch attribute(button, key) as? String {
+            case "Skip", "Dismiss", "跳过", "略過", "忽略": return .skip
+            case "Send", "Send update", "Submit", "Continue", "发送", "傳送", "提交", "繼續", "继续": return .submit
+            default: break
+            }
+        }
+        return nil
+    }
+
+    private func questionActionsShareRow(_ skip: CGRect, _ submit: CGRect) -> Bool {
+        let gap = submit.minX - skip.maxX
+        return gap >= 0 && gap <= 32 && abs(submit.midY - skip.midY) <= 8
+    }
+
+    private func questionHit(_ searchRoot: AXUIElement, point: CGPoint, card: ComposerSnapshot)
+        -> ComposerPlacement.ModelHit {
+        guard let hit = hitTest(searchRoot, at: point), !readPass.interrupted else { return .unavailable }
+        if isInSidebar(hit) { return .sidebar }
+        guard belongsToMainWindow(hit) else { return .obstructed }
+        if isDescendant(hit, of: card.element) {
+            return readPass.interrupted ? .unavailable : .visible
+        }
+        // Only an actual ancestor may receive a narrower follow-up probe.
+        // A nearby group, another window or interactive obstruction cannot.
+        let role = attribute(hit, kAXRoleAttribute) as? String
+        if [kAXWindowRole, kAXGroupRole, kAXScrollAreaRole, "AXWebArea"].contains(role ?? ""),
+           isDescendant(card.element, of: hit), frame(hit).map({ $0.contains(card.bounds) }) == true,
+           !readPass.interrupted {
+            return .broadMainGroup
+        }
+        return .obstructed
+    }
+
+    // Recheck AX identities and fresh bounds, including during periodic
+    // lookups. A cached handle is a search hint, not a previous position.
+    private func validateQuestionCard(_ controls: QuestionControls, editor: Editor, window: CGRect)
+        -> (snapshot: ComposerSnapshot, actionFrame: CGRect, controls: QuestionControls)? {
+        guard !readPass.interrupted, belongsToMainWindow(controls.card),
+              isDescendant(editor.element, of: controls.card), isDescendant(controls.skip, of: controls.card),
+              isDescendant(controls.submit, of: controls.card), belongsToMainWindow(controls.skip),
+              belongsToMainWindow(controls.submit), questionAction(controls.skip) == .skip,
+              questionAction(controls.submit) == .submit,
+              let card = frame(controls.card), window.contains(card), card.contains(editor.frame),
+              let skip = frame(controls.skip), let submit = frame(controls.submit),
+              card.contains(skip), card.contains(submit), questionActionsShareRow(skip, submit),
+              !readPass.interrupted else { return nil }
+        return (ComposerSnapshot(element: controls.card, bounds: card), submit, controls)
+    }
+
     private func alternativePlacement(app: AXUIElement, pid: pid_t, windowFrame: CGRect,
-                                      editor: Editor, indicator: CGRect, sizes: [CGSize])
+                                      editor: Editor, sizes: [CGSize], allowRetainedPosition: Bool = true)
         -> (frame: CGRect, surface: AXUIElement, bounds: CGRect)? {
         guard let snapshot = currentComposer else { return nil }
         let surface = snapshot.element
@@ -1480,7 +1726,7 @@ final class ComposerLocator {
         if !coversAbove {
             occupied.append(CGRect(x: card.minX, y: region.minY, width: card.width, height: card.minY - region.minY))
         }
-        let preferred = alternativeSurface.map { CFEqual($0, surface) } == true
+        let preferred = allowRetainedPosition && alternativeSurface.map { CFEqual($0, surface) } == true
             ? retainedFrame(in: windowFrame, size: sizes[0], composer: editor.frame) : nil
         for _ in 0..<4 {
             guard let candidate = ComposerPlacement.alternativeFrame(in: windowFrame, card: card,
@@ -1488,7 +1734,7 @@ final class ComposerLocator {
                 _ = layoutIncomplete("no blank rectangle (\(occupied.count) objects in \(card))")
                 return nil
             }
-            if gapIsClear(app: app, pid: pid, frame: candidate, avoidContent: true) {
+            if gapIsClear(app: app, pid: pid, frame: candidate, checking: .content) {
                 return (candidate, surface, card)
             }
             occupied.append(contentsOf: gapBlockRects)
@@ -1498,7 +1744,6 @@ final class ComposerLocator {
 
     private func modelHit(app: AXUIElement, anchor: Indicator, editor: Editor,
                           window: CGRect) -> ComposerPlacement.ModelHit {
-        var firstMismatch: AXUIElement?
         var probes = 0
         let result = ComposerPlacement.modelVisibility(in: anchor.frame, sample: { point in
             probes += 1
@@ -1508,20 +1753,16 @@ final class ComposerLocator {
                 confirmModelContainerHit(hit, anchor: anchor, editor: editor, window: window) {
                 return .visible
             }
-            if firstMismatch == nil { firstMismatch = hit }
             guard attribute(hit, kAXRoleAttribute) as? String == kAXGroupRole,
                   let bounds = frame(hit), bounds.contains(anchor.frame), bounds.contains(editor.frame),
                   bounds.width >= window.width * 0.9, bounds.height >= window.height * 0.75,
                   belongsToMainWindow(hit), !readPass.interrupted else { return .obstructed }
             return .broadMainGroup
         }, pairStillCurrent: { currentModelPairLabel(anchor: anchor, editor: editor) != nil })
-        if let firstMismatch {
-            if result == .visible {
-                fallbackReport("visibility", "reason=verified-alternate-point probe=\(probes)")
-            } else if result != .sidebar && !readPass.interrupted {
-                fallbackReport("visibility", "reason=\(result == .broadMainGroup ? "model-hit-unconfirmed" : "model-hit-mismatch")")
-                reportModelHitMismatch(firstMismatch, anchor: anchor, editor: editor)
-            }
+        if !readPass.interrupted, result != .visible || probes > 1 {
+            // Diagnostics must not issue extra AX calls. A timeout in the old
+            // ancestry dump could turn a completed hit test into an aborted pass.
+            fallbackReport("visibility", "result=\(result) probes=\(probes)")
         }
         return result
     }
@@ -1554,43 +1795,6 @@ final class ComposerLocator {
         // checks and sidebar exclusion still run before any placement is applied.
         fallbackReport("visibility", "reason=verified-composer-parent loading=\(ComposerPlacement.isModelLoadingLabel(label)) container=\(CFHash(hit)) anchor=\(CFHash(anchor.element))")
         return true
-    }
-
-    private var lastHitDiagnosticAt: TimeInterval = 0
-    private func reportModelHitMismatch(_ hit: AXUIElement, anchor: Indicator, editor: Editor) {
-        let now = ProcessInfo.processInfo.systemUptime
-        // Diagnostics only on a rejected model placement, never on the native
-        // ring fast path. Bound both frequency and ancestry depth.
-        guard now - lastHitDiagnosticAt >= 0.5, !readPass.interrupted else { return }
-        lastHitDiagnosticAt = now
-        let composer = composerSnapshot(for: editor, indicator: anchor.frame)
-        func id(_ node: AXUIElement?) -> String { node.map { String(CFHash($0)) } ?? "nil" }
-        func describe(_ node: AXUIElement) -> String {
-            let role = attribute(node, kAXRoleAttribute) as? String ?? "unknown"
-            let pane = paneOf(node)
-            let hidden = attribute(node, "AXHidden") as? Bool
-            let bounds = frame(node)
-            return "id=\(id(node)),role=\(role),pane=\(pane),hidden=\(String(describing: hidden)),frame=\(String(describing: bounds))"
-        }
-        let anchorParent = element(attribute(anchor.element, kAXParentAttribute))
-        let editorParent = element(attribute(editor.element, kAXParentAttribute))
-        let hitMain = belongsToMainWindow(hit)
-        let hitInsideComposer = composer.map { isDescendant(hit, of: $0.element) } ?? false
-        let anchorInsideHit = isDescendant(anchor.element, of: hit)
-        let hitModel = anchorLabel(hit, kind: .modelButton)
-        var ancestors: [String] = []
-        var node: AXUIElement? = hit
-        for _ in 0..<6 {
-            guard let current = node, !readPass.interrupted else { break }
-            ancestors.append(describe(current))
-            if cachedWindow.map({ CFEqual($0, current) }) == true { break }
-            node = element(attribute(current, kAXParentAttribute))
-        }
-        let detail = "hit_main=\(hitMain) hit_in_composer=\(hitInsideComposer) anchor_in_hit_within_24=\(anchorInsideHit) hit_is_model=\(hitModel != nil) hit_loading=\(hitModel.map(ComposerPlacement.isModelLoadingLabel) ?? false) anchor={\(describe(anchor.element))} sampled_anchor=\(anchor.frame) anchor_parent=\(id(anchorParent)) editor_id=\(id(editor.element)) editor_parent=\(id(editorParent)) composer_id=\(id(composer?.element)) composer_bounds=\(String(describing: composer?.bounds)) chain=[\(ancestors.joined(separator: " -> "))] interrupted=\(readPass.interrupted)"
-        if let chainStart = detail.range(of: " chain=[") {
-            fallbackReport("hit-detail", String(detail[..<chainStart.lowerBound]))
-            for (index, node) in ancestors.enumerated() { fallbackReport("hit-parent-\(index)", node) }
-        } else { fallbackReport("hit-detail", detail) }
     }
 
     private func isDescendant(_ element: AXUIElement, of ancestor: AXUIElement) -> Bool {
@@ -2177,45 +2381,99 @@ final class ComposerLocator {
     }
 
     private func noteCovered(_ reason: String) {
+        if gapTrace != nil && (reason == "sidebar-at-model" || reason == "sidebar-at-overlay") {
+            observedSidebarHit = true
+        }
         if !sidebarCoverage.hidden { log.notice("Main composer covered: \(reason)") }
         sidebarCoverage.noteSidebarHit()
     }
 
     private func isInSidebar(_ hit: AXUIElement) -> Bool {
-        var current: AXUIElement? = hit
-        for _ in 0..<40 {
-            guard let node = current, !scopePass.knownMain(ElementKey(element: node)) else { break }
-            if paneOf(node) == .secondary { return true }
-            if attribute(node, kAXRoleAttribute) as? String == kAXWindowRole { break }
-            current = element(attribute(node, kAXParentAttribute))
-        }
-        return false
+        ancestorObstruction(of: hit) == .sidebarCovered
     }
 
-    private func gapIsClear(app: AXUIElement, pid: pid_t, frame: CGRect, avoidContent: Bool = false) -> Bool {
+    private func ancestorObstruction(of hit: AXUIElement, menuAt point: CGPoint? = nil) -> PlacementRejection? {
+        var current: AXUIElement? = hit
+        for _ in 0..<40 {
+            guard let node = current, !readPass.interrupted else { break }
+            let knownMain = scopePass.knownMain(ElementKey(element: node))
+            if knownMain && point == nil { break }
+            if !knownMain && paneOf(node) == .secondary { return .sidebarCovered }
+            let role = attribute(node, kAXRoleAttribute) as? String
+            if role == kAXWindowRole { break }
+            // Menu rows can wrap their hit targets in several groups. Check
+            // the same ancestors already read for sidebar ownership.
+            if let point, role == kAXMenuRole || role == kAXMenuItemRole,
+               frame(node).map({ $0.contains(point) }) == true {
+                return .menuCovered
+            }
+            current = element(attribute(node, kAXParentAttribute))
+        }
+        return nil
+    }
+
+    private enum GapCheck: String { case toolbar, content, retained }
+
+    private func overlapsOpenMenu(_ area: CGRect, pid: pid_t) -> Bool {
+        guard !openMenus.isEmpty else { return false }
+        if menuFrames == nil {
+            menuFrames = openMenus.compactMap { node in
+                var owner: pid_t = 0
+                guard AXUIElementGetPid(node, &owner) == .success, owner == pid,
+                      attribute(node, kAXRoleAttribute) as? String == kAXMenuRole,
+                      attribute(node, "AXHidden") as? Bool != true else { return nil }
+                return frame(node)
+            }
+        }
+        return menuFrames?.contains(where: { $0.intersects(area) }) == true
+    }
+
+    private func gapIsClear(app: AXUIElement, pid: pid_t, frame: CGRect, checking: GapCheck) -> Bool {
+        guard passRejection != .menuCovered else { return false }
+        // A popup's own bounds can prove occlusion even when point lookup
+        // returns an underlying document or toolbar element.
+        if overlapsOpenMenu(frame, pid: pid) {
+            gapTrace?.menuProbe = "event"
+            noteRejection(.menuCovered)
+            return false
+        }
         var mainHit = false
         var interactiveRoles = [kAXButtonRole, "AXLink", kAXTextFieldRole, kAXTextAreaRole,
                                 kAXPopUpButtonRole, kAXMenuButtonRole, kAXCheckBoxRole]
-        if avoidContent { interactiveRoles += [kAXStaticTextRole, kAXImageRole, "AXHeading", kAXMenuItemRole] }
-        let ys = avoidContent ? [frame.minY + 4, frame.midY, frame.maxY - 4] : [frame.midY]
+        if checking == .content { interactiveRoles += [kAXStaticTextRole, kAXImageRole, "AXHeading"] }
+        let ys = checking == .content ? [frame.minY + 4, frame.midY, frame.maxY - 4] : [frame.midY]
         let points = ys.flatMap { y in [frame.minX + 4, frame.midX, frame.maxX - 4].map { CGPoint(x: $0, y: y) } }
         for point in points {
             guard !readPass.interrupted else { return false }
+            gapTrace?.points += 1
             guard var current = hitTest(app, at: point) else {
                 if readPass.interrupted { return false }
                 continue
             }
             var owner: pid_t = 0
             guard AXUIElementGetPid(current, &owner) == .success, owner == pid else { continue }
-            if isInSidebar(current) { noteCovered("sidebar-at-overlay"); return false }
+            gapTrace?.hits += 1
+            switch ancestorObstruction(of: current, menuAt: point) {
+            case .sidebarCovered: noteCovered("sidebar-at-overlay"); return false
+            case .menuCovered:
+                gapTrace?.menuProbe = checking.rawValue
+                noteRejection(.menuCovered)
+                return false
+            default: break
+            }
             if sidebarCoverage.hidden && !mainHit { mainHit = belongsToMainWindow(current) }
+            // A retained position may briefly overlap an ordinary toolbar
+            // control, but must never be held over a menu or the side chat.
+            if checking == .retained { continue }
             for _ in 0..<4 {
-                if let role = attribute(current, kAXRoleAttribute) as? String,
-                   interactiveRoles.contains(role),
+                let role = attribute(current, kAXRoleAttribute) as? String ?? ""
+                if interactiveRoles.contains(role),
                    let bounds = self.frame(current), bounds.contains(point) {
                     gapBlocks.append("role=\(role), bounds=\(bounds), overlay=\(frame)")
                     gapBlockRects.append(bounds)
-                    if role == kAXTextAreaRole || role == kAXTextFieldRole { blockingInputs.append(current) }
+                    if role == kAXTextAreaRole || role == kAXTextFieldRole {
+                        blockingInputs.append(current)
+                    }
                     return false
                 }
                 guard let parent = element(attribute(current, kAXParentAttribute)) else { break }

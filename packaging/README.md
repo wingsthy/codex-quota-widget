@@ -2,6 +2,8 @@
 
 `./package.sh` 生成 `build/distribution/Codex-Quota-<version>-macOS-arm64-self-signed-beta.dmg`。DMG 包含原生安装器、卸载命令、MIT 许可证和隐私说明。构建机器需要 Xcode Command Line Tools、Python 3.9+、OpenSSL 3；收件人使用预编译安装包时不需要这些构建依赖。
 
+生成 DMG 前，构建脚本检查安装器、圆环、私有 Python 及其原生扩展的 arm64 部署目标。任何组件要求高于 macOS 13 时，打包会停在签名载荷的校验阶段。`./verify-package.sh` 也执行这一检查。
+
 采用既有固定自签名，没有 Developer ID、没有 Apple 公证，按 Beta 分发。GitHub 发布不强制要求 Apple 签名；未公证包首次打开可能被 macOS 阻止，不能描述为普通用户免提示的正式下载。当前仅完成开发机器验证，干净 Mac 下载/首次安装仍待验证。构建产物中不包含签名私钥、钥匙串或密码。
 
 发布机应保留同一签名身份用于后续更新。CI 使用临时签名目录只做测试，不能把每轮新生成证书的包直接作为可连续升级的 Release。未来自动发布需安全导入固定身份，不能将私钥、钥匙串或密码提交到仓库。

@@ -3,26 +3,26 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 "$PROJECT_DIR/check-environment.sh" --build
 BUNDLE_PYTHON="${CODEX_QUOTA_BUNDLE_PYTHON:-0}"
+BUILD_DIR="${1:-$PROJECT_DIR/build}"
 if [[ "$BUNDLE_PYTHON" == 1 ]]; then
   source "$PROJECT_DIR/scripts/environment.sh"
   python_bin="$(quota_find_python)"
-  "$python_bin" "$PROJECT_DIR/packaging/prepare_runtime.py" "$PROJECT_DIR/build/private-python"
+  "$python_bin" "$PROJECT_DIR/packaging/prepare_runtime.py" "$BUILD_DIR/private-python"
 fi
 VERSION="$(cat "$PROJECT_DIR/VERSION")"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid VERSION file.\n' >&2; exit 1; }
-BUILD_DIR="$PROJECT_DIR/build"
 mkdir -p "$BUILD_DIR"
 BINARY="$BUILD_DIR/codex-quota-overlay"
-swiftc -O -target "$(uname -m)-apple-macosx13.0" -framework AppKit "$PROJECT_DIR/DiagnosticLog.swift" "$PROJECT_DIR/RoutineLogPolicy.swift" "$PROJECT_DIR/QuotaFormatter.swift" "$PROJECT_DIR/QuotaAppearance.swift" "$PROJECT_DIR/PythonRuntime.swift" "$PROJECT_DIR/QuotaFeed.swift" "$PROJECT_DIR/ComposerPlacement.swift" "$PROJECT_DIR/ComposerEvents.swift" "$PROJECT_DIR/MainActivity.swift" "$PROJECT_DIR/ForegroundIdentity.swift" "$PROJECT_DIR/PlacementTimer.swift" "$PROJECT_DIR/BackgroundVisibility.swift" "$PROJECT_DIR/QuotaSetup.swift" "$PROJECT_DIR/QuotaOverlay.swift" -o "$BINARY"
+swiftc -O -target "$(uname -m)-apple-macosx13.0" -framework AppKit "$PROJECT_DIR/DiagnosticLog.swift" "$PROJECT_DIR/RoutineLogPolicy.swift" "$PROJECT_DIR/QuotaLanguage.swift" "$PROJECT_DIR/QuotaFormatter.swift" "$PROJECT_DIR/QuotaAppearance.swift" "$PROJECT_DIR/QuotaAppearanceWindow.swift" "$PROJECT_DIR/PythonRuntime.swift" "$PROJECT_DIR/QuotaFeed.swift" "$PROJECT_DIR/ComposerPlacement.swift" "$PROJECT_DIR/ComposerEvents.swift" "$PROJECT_DIR/MainActivity.swift" "$PROJECT_DIR/ForegroundIdentity.swift" "$PROJECT_DIR/PlacementTimer.swift" "$PROJECT_DIR/BackgroundVisibility.swift" "$PROJECT_DIR/InstallLifecycle.swift" "$PROJECT_DIR/QuotaCLISource.swift" "$PROJECT_DIR/QuotaUsage.swift" "$PROJECT_DIR/QuotaUsageNotifications.swift" "$PROJECT_DIR/QuotaHistory.swift" "$PROJECT_DIR/QuotaTrendView.swift" "$PROJECT_DIR/QuotaPreferences.swift" "$PROJECT_DIR/QuotaPreferencesWindow.swift" "$PROJECT_DIR/QuotaDiagnosticsWindow.swift" "$PROJECT_DIR/QuotaUpdates.swift" "$PROJECT_DIR/QuotaSetup.swift" "$PROJECT_DIR/OverlayInstance.swift" "$PROJECT_DIR/QuotaOverlay.swift" -o "$BINARY"
 make_app() {
-  local APP_PATH="$1" BUNDLE_ID="$2" DISPLAY_NAME="$3"
+  local APP_PATH="$1" BUNDLE_ID="$2" DISPLAY_NAME="$3" ENGLISH_NAME="$4"
   rm -rf "$APP_PATH"
   mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
   cp "$BINARY" "$APP_PATH/Contents/MacOS/CodexQuotaOverlay"
   cp "$PROJECT_DIR/quota_reader.py" "$APP_PATH/Contents/Resources/quota_reader.py"
   cp "$PROJECT_DIR/export_diagnostics.py" "$APP_PATH/Contents/Resources/export_diagnostics.py"
   if [[ "$BUNDLE_PYTHON" == 1 ]]; then
-    /usr/bin/ditto "$PROJECT_DIR/build/private-python" "$APP_PATH/Contents/Resources/Python"
+    /usr/bin/ditto "$BUILD_DIR/private-python" "$APP_PATH/Contents/Resources/Python"
   fi
   cat > "$APP_PATH/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -30,6 +30,7 @@ make_app() {
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>CodexQuotaOverlay</string>
 <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleName</key><string>$DISPLAY_NAME</string>
 <key>CFBundleDisplayName</key><string>$DISPLAY_NAME</string>
 <key>CFBundlePackageType</key><string>APPL</string>
@@ -40,6 +41,9 @@ make_app() {
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+  mkdir -p "$APP_PATH/Contents/Resources/en.lproj" "$APP_PATH/Contents/Resources/zh-Hans.lproj"
+  printf '"CFBundleDisplayName" = "%s";\n' "$ENGLISH_NAME" > "$APP_PATH/Contents/Resources/en.lproj/InfoPlist.strings"
+  printf '"CFBundleDisplayName" = "%s";\n' "$DISPLAY_NAME" > "$APP_PATH/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
   if [[ "$BUNDLE_PYTHON" == 1 ]]; then
     /usr/libexec/PlistBuddy -c 'Add :QuotaBundledPython bool true' "$APP_PATH/Contents/Info.plist"
   fi
@@ -47,8 +51,8 @@ PLIST
   /usr/bin/codesign --verify --strict "$APP_PATH"
   /usr/bin/plutil -lint "$APP_PATH/Contents/Info.plist"
 }
-make_app "$BUILD_DIR/Codex Quota Overlay.app" "com.wingsthy.codex.quotaoverlay" "Codex 额度圆环"
+make_app "$BUILD_DIR/Codex Quota Overlay.app" "com.wingsthy.codex.quotaoverlay" "Codex 额度圆环" "Codex Quota Overlay"
 if [[ "$BUNDLE_PYTHON" != 1 ]]; then
-  make_app "$BUILD_DIR/Codex Quota Preview.app" "com.wingsthy.codex.quotaoverlay.preview" "Codex 额度圆环预览"
+  make_app "$BUILD_DIR/Codex Quota Preview.app" "com.wingsthy.codex.quotaoverlay.preview" "Codex 额度圆环预览" "Codex Quota Preview"
 fi
 printf 'Built: %s\n' "$BUILD_DIR/Codex Quota Overlay.app"

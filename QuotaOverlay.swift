@@ -6,69 +6,141 @@ import OSLog
 import Darwin
 
 private let targetBundleID = "com.openai.codex"
+private let quotaPreview = CommandLine.arguments.contains("--preview") || (Bundle.main.bundleIdentifier?.hasSuffix(".preview") ?? false)
 
 final class QuotaView: NSView {
     var entries: [QuotaDisplay] = [] { didSet { if entries != oldValue { needsDisplay = true } } }
     var fallbackText = "读取中…" { didSet { if fallbackText != oldValue { needsDisplay = true } } }
+    var showsPeriods = false { didSet { if showsPeriods != oldValue { needsDisplay = true } } }
+    var compactDates = false { didSet { if compactDates != oldValue { needsDisplay = true } } }
+    var language = QuotaLanguage.chinese {
+        didSet {
+            guard language != oldValue else { return }
+            if language.isChinese != oldValue.isChinese {
+                layout = QuotaAppearanceLayout(fontSize: quotaAppearance.fontSize, isChinese: language.isChinese)
+                needsDisplay = true
+            }
+            updateAccessibilityLabel()
+        }
+    }
+    var cachedReading = false { didSet { if cachedReading != oldValue { needsDisplay = true } } }
+    var quotaLabel = "Codex 额度圆环" {
+        didSet { if quotaLabel != oldValue { updateAccessibilityLabel() } }
+    }
+    var refreshFeedback: QuotaRefreshFeedback? {
+        didSet {
+            guard refreshFeedback != oldValue else { return }
+            needsDisplay = true
+            updateAccessibilityLabel()
+        }
+    }
     var quotaAppearance = QuotaAppearance.standard {
         didSet {
-            layout = QuotaAppearanceLayout(fontSize: quotaAppearance.fontSize)
-            needsDisplay = true
+            if quotaAppearance.fontSize != oldValue.fontSize {
+                layout = QuotaAppearanceLayout(fontSize: quotaAppearance.fontSize, isChinese: language.isChinese)
+            }
+            if quotaAppearance != oldValue { needsDisplay = true }
         }
     }
     private(set) var layout = QuotaAppearanceLayout(fontSize: QuotaAppearance.standard.fontSize)
+    var fittingSizes: [NSSize] {
+        if showsPeriods {
+            return layout.labeledSizes(dual: entries.count > 1, compact: compactDates,
+                                       primaryHasDate: entries.first?.dateText != nil)
+        }
+        return compactDates ? Array(layout.fittingSizes.dropFirst()) : layout.fittingSizes
+    }
     var onPositionChanged: ((NSPoint) -> Void)?
     weak var controller: QuotaController?
+    private var leftPress: (gesture: QuotaClickTracker, windowOrigin: NSPoint, movable: Bool)?
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        toolTip = "拖动调整位置；右键刷新或退出"
         setAccessibilityElement(true)
-        setAccessibilityRole(.group)
-        setAccessibilityLabel("Codex 额度圆环")
+        setAccessibilityRole(.button)
+        updateAccessibilityLabel()
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func mouseDown(with event: NSEvent) {
-        guard controller?.isAutomaticallyAligned != true, let window = window else { return }
-        window.performDrag(with: event)
-        onPositionChanged?(window.frame.origin)
+        guard let window else { return }
+        let origin = window.convertPoint(toScreen: event.locationInWindow)
+        leftPress = (QuotaClickTracker(origin: origin), window.frame.origin, controller?.isAutomaticallyAligned != true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard var press = leftPress, let window else { return }
+        let location = window.convertPoint(toScreen: event.locationInWindow)
+        press.gesture.update(to: location)
+        leftPress = press
+        if press.gesture.dragged, press.movable, controller?.isAutomaticallyAligned != true {
+            let origin = press.gesture.origin
+            window.setFrameOrigin(NSPoint(x: press.windowOrigin.x + location.x - origin.x,
+                                          y: press.windowOrigin.y + location.y - origin.y))
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard var press = leftPress, let window else { return }
+        leftPress = nil
+        press.gesture.update(to: window.convertPoint(toScreen: event.locationInWindow))
+        if press.gesture.dragged {
+            if press.movable, window.frame.origin != press.windowOrigin { onPositionChanged?(window.frame.origin) }
+        } else if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            controller?.toggleQuotaOverview(relativeTo: self)
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let controller else { return false }
+        controller.toggleQuotaOverview(relativeTo: self)
+        return true
     }
 
     override func rightMouseDown(with event: NSEvent) {
         guard let controller = controller else { return }
         let menu = NSMenu()
-        let refresh = NSMenuItem(title: "立即刷新", action: #selector(QuotaController.refreshNow), keyEquivalent: "")
+        let refreshTitle = refreshFeedback == .cooldown ? QuotaRefreshFeedback.cooldown.title(in: language) : language.text("立即刷新", "Refresh now")
+        let refresh = NSMenuItem(title: refreshTitle, action: #selector(QuotaController.refreshNow), keyEquivalent: "")
         refresh.target = controller
         menu.addItem(refresh)
-        let edit = NSMenuItem(title: "编辑样式配置…", action: #selector(QuotaController.openAppearanceConfig), keyEquivalent: "")
+        let edit = NSMenuItem(title: language.text("编辑样式…", "Edit appearance…"), action: #selector(QuotaController.openAppearanceEditor), keyEquivalent: "")
         edit.target = controller
         menu.addItem(edit)
+        let settings = NSMenuItem(title: language.text("偏好设置…", "Settings…"), action: #selector(QuotaController.openPreferences), keyEquivalent: "")
+        settings.target = controller
+        menu.addItem(settings)
         if !controller.automaticPlacementEnabled {
-            let enable = NSMenuItem(title: "启用自动定位…", action: #selector(QuotaController.requestPlacementPermission), keyEquivalent: "")
+            let enable = NSMenuItem(title: language.text("启用自动定位…", "Enable positioning…"), action: #selector(QuotaController.requestPlacementPermission), keyEquivalent: "")
             enable.target = controller
             menu.addItem(enable)
         }
-        let setup = NSMenuItem(title: "设置与显示状态…", action: #selector(QuotaController.showSetup), keyEquivalent: "")
+        let setup = NSMenuItem(title: language.text("显示状态", "Show status"), action: #selector(QuotaController.showSetup), keyEquivalent: "")
         setup.target = controller
         menu.addItem(setup)
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "退出额度圆环", action: #selector(QuotaController.quit), keyEquivalent: "")
+        let quit = NSMenuItem(title: language.text("退出额度圆环", "Quit quota indicator"), action: #selector(QuotaController.quit), keyEquivalent: "")
         quit.target = controller
         menu.addItem(quit)
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 
-    private func drawText(_ text: String, in rect: NSRect, weight: NSFont.Weight, color: NSColor) {
+    private func updateAccessibilityLabel() {
+        setAccessibilityLabel(refreshFeedback.map { $0.title(in: language) + language.text("，", ", ") + quotaLabel } ?? quotaLabel)
+    }
+
+    private func drawText(_ text: String, in rect: NSRect, weight: NSFont.Weight, color: NSColor,
+                          fontSize: CGFloat? = nil) {
         let style = NSMutableParagraphStyle()
         style.alignment = .left
         style.lineBreakMode = .byTruncatingTail
         let label = NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: quotaAppearance.fontSize, weight: weight),
+            .font: NSFont.systemFont(ofSize: fontSize ?? quotaAppearance.fontSize, weight: weight),
             .foregroundColor: color,
             .paragraphStyle: style,
         ])
@@ -114,19 +186,54 @@ final class QuotaView: NSView {
             }
             progress.stroke()
         }
+        if refreshFeedback != nil || cachedReading {
+            let feedback = refreshFeedback
+            let configuration = NSImage.SymbolConfiguration(pointSize: 8, weight: .semibold)
+                .applying(.init(paletteColors: [feedback?.tint ?? .secondaryLabelColor]))
+            NSImage(systemSymbolName: feedback?.symbol ?? "clock", accessibilityDescription: nil)?
+                .withSymbolConfiguration(configuration)?.draw(in: ring.insetBy(dx: 2, dy: 2))
+        }
         guard let item = item else {
             drawText(fallbackText, in: NSRect(x: 22, y: 0, width: bounds.width - 28, height: bounds.height), weight: .regular, color: .secondaryLabelColor)
+            return
+        }
+        if showsPeriods {
+            drawPeriods(item)
+            return
+        }
+        if item.percentText.isEmpty {
+            let width = bounds.width - 24
+            let label = width >= layout.resetWidth ? item.resetText : (item.compactResetText ?? item.resetText)
+            let fontSize = min(quotaAppearance.fontSize, width / CGFloat(max(1, label.count)))
+            drawText(label, in: NSRect(x: 21, y: 0, width: width, height: bounds.height),
+                     weight: .regular, color: .secondaryLabelColor, fontSize: fontSize)
             return
         }
         drawText(item.percentText, in: NSRect(x: 21, y: 0, width: layout.percentWidth, height: bounds.height),
                  weight: .medium, color: QuotaAppearance.color(quotaAppearance.percentTextColor) ?? .labelColor)
         let resetWidth = bounds.width - layout.resetX - 3
         if resetWidth >= layout.dateWidth {
-            let reset = resetWidth >= layout.resetWidth ? item.resetText :
-                String(item.resetText.split(separator: " ").first ?? Substring(item.resetText))
+            let reset = !compactDates && resetWidth >= layout.resetWidth ? item.resetText :
+                item.dateText ?? String(item.resetText.split(separator: " ").first ?? Substring(item.resetText))
             drawText(reset, in: NSRect(x: layout.resetX, y: 0, width: resetWidth, height: bounds.height),
                      weight: .regular, color: QuotaAppearance.color(quotaAppearance.resetTextColor) ?? .secondaryLabelColor)
         }
+    }
+
+    private func drawPeriods(_ primary: QuotaDisplay) {
+        let minimumDualWidth = primary.dateText == nil ? layout.dualWidth : layout.labeledDateWidth(dual: true)
+        let hasRoomForTwo = entries.count > 1 && bounds.width >= minimumDualWidth
+        let width = (hasRoomForTwo ? layout.dualWidth : layout.labeledWidth) - 24
+        let text = hasRoomForTwo ? primary.labeledPercent + "  " + entries[1].labeledPercent : primary.labeledPercent
+        let color = QuotaAppearance.color(quotaAppearance.percentTextColor) ?? .labelColor
+        drawText(text, in: NSRect(x: 21, y: 0, width: max(0, min(width, bounds.width - 24)), height: bounds.height),
+                 weight: .medium, color: color)
+        let dateX = width + 24
+        let remaining = bounds.width - dateX - 4
+        guard remaining >= layout.dateWidth, let day = primary.dateText else { return }
+        let date = !compactDates && remaining >= layout.resetWidth ? primary.resetText : day
+        drawText(date, in: NSRect(x: dateX, y: 0, width: remaining, height: bounds.height),
+                 weight: .regular, color: QuotaAppearance.color(quotaAppearance.resetTextColor) ?? .secondaryLabelColor)
     }
 }
 
@@ -140,35 +247,99 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     private var view: QuotaView!
     private var quotaReading = QuotaReading()
     private var displayCache = QuotaDisplayCache()
+    private var periodSelection = QuotaPeriodSelection()
+    private var preferences = QuotaPreferences()
+    private var preferencesWindow: QuotaPreferencesWindow?
+    private var diagnosticsWindow: QuotaDiagnosticsWindow?
+    private let updates = QuotaUpdates()
+    private let preferencesQueue = DispatchQueue(label: "com.wingsthy.codex.quotaoverlay.preferences", qos: .utility)
+    private var loginStartup: Bool?
     private var setupWindow: QuotaSetupWindow?
+    private let overviewPresentation = QuotaSetupPresentation()
+    private var overviewPopover: QuotaOverviewPopover?
+    private var displayMode = QuotaDisplayMode.load(from: .standard)
+    private var displayPause = QuotaDisplayPause.load(from: .standard)
+    private var pauseTimer: Timer?
+    private var composerTrackingEnabled: Bool { displayMode.showsComposer && displayPause == .none }
+    private var statusItem: NSStatusItem?
+    private var statusItemSpokenReading: String?
+    private var manualRelocation = QuotaManualRelocation()
+    private struct RelocationVisibility {
+        let request: UUID
+        let pid: pid_t
+        let generation: Int
+        let frame: NSRect
+        let anchorSampledAt: TimeInterval?
+    }
+    private var pendingRelocationVisibility: RelocationVisibility?
+    private var suppressPlacementQuotaHints = false
+    private var repairingSource = false
+    private lazy var installedForSourceRepair = PythonRuntime.isInstalled(Bundle.main.bundleURL)
+    private var sourceRepairMessage: String?
+    private let installLaunch = QuotaLaunchStatus.token(in: CommandLine.arguments)
+    private lazy var launchStatusPublisher: QuotaLaunchStatusPublisher = {
+        let support = QuotaAppearance.url.deletingLastPathComponent()
+        return QuotaLaunchStatusPublisher(write: { try $0.write(in: support) }, onWriteFailure: {
+            DiagnosticLog(subsystem: "com.wingsthy.codex.quotaoverlay", category: "startup").error("无法写入启动确认")
+        })
+    }()
+    private var requestedLaunchStatus: QuotaLaunchStatus?
+    private var launchReportingUntil: TimeInterval = 0
     private var setupCodexIsActive = false
-    private var setupQuotaUnavailable = false
+    private var refreshFeedback: QuotaRefreshFeedback?
+    private var showRefreshOnPill = false
+    private var dismissRefreshFeedback: DispatchWorkItem?
     private var lastRefresh = Date.distantPast
+    private let quotaAlerts = QuotaUsageNotifications()
+    private let quotaHistory = QuotaHistoryStore()
+    private var quotaAlertSalt: String?
+    private var quotaHistorySalt: String?
     private lazy var quotaFeed = QuotaFeed { [weak self] value in
         guard let self else { return }
+        if !self.preview { self.quotaHistory.maintain(at: Date().timeIntervalSince1970) }
+        if case .accountChanged = value { self.periodSelection.reset() }
+        if case .snapshot(let snapshot) = value {
+            self.sourceRepairMessage = nil
+            self.overviewPresentation.showSourceRepair(nil, busy: false)
+            self.overviewPresentation.retainTrends(for: snapshot, now: Date())
+        } else if !self.preview {
+            self.overviewPresentation.showTrends([:])
+            if self.preferences.alerts.enabled { self.quotaAlerts.invalidateObservation() }
+            if self.preferences.historyEnabled { self.quotaHistory.invalidateObservation() }
+        }
         self.lastRefresh = Date()
         self.quotaReading.update(value, uptime: ProcessInfo.processInfo.systemUptime)
         self.render()
+        self.scheduleQuotaPresentationChange()
+        self.publishLaunchStatus()
     }
     private var timer: Timer?
+    private var quotaPresentationTimer: Timer?
     private var positionTimer: Timer?
     private var appearanceTimer: Timer?
     private var backgroundVisibility: BackgroundQuotaVisibility?
     private var appearanceData: Data?
-    private let appearanceQueue = DispatchQueue(label: "com.wingsthy.codex.quotaoverlay.appearance-read", qos: .utility)
+    private let appearanceQueue = DispatchQueue(label: "com.wingsthy.codex.quotaoverlay.appearance", qos: .utility)
     private var appearanceReadInFlight = false
     private let appearanceLog = DiagnosticLog(subsystem: "com.wingsthy.codex.quotaoverlay", category: "appearance")
+    private var appearanceWindow: QuotaAppearanceWindow?
     private let placementQueue = DispatchQueue(label: "com.wingsthy.codex.quotaoverlay.placement", qos: .userInitiated)
-    private let composerLocator = ComposerLocator()
-    private lazy var composerEvents = ComposerEvents(queue: placementQueue) { [weak self] name, at in
+    private lazy var composerLocator = ComposerLocator()
+    private lazy var composerEvents = ComposerEvents(queue: placementQueue) { [weak self] name, at, element in
         guard let self else { return }
         // One fresh foreground check for this synchronous callback; later
         // lookup and result application still independently revalidate.
         self.requestPlacement(beforeSchedule: {
+            self.suppressPlacementQuotaHints = false
             self.placementSignals.record(name, at: at)
             switch name {
+            case kAXMenuOpenedNotification: self.openMenus.opened(element)
+            case kAXMenuClosedNotification: self.openMenus.closed(element)
             case kAXMainWindowChangedNotification, kAXFocusedWindowChangedNotification, kAXWindowCreatedNotification,
                  kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification:
+                if name == kAXMainWindowChangedNotification || name == kAXWindowMiniaturizedNotification {
+                    self.openMenus.reset()
+                }
                 self.windowGeneration &+= 1
                 self.horizontalTracking.cancel()
                 self.requireApplicationWindow = true
@@ -177,6 +348,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         }, invalidatesBackground: true)
     }
     private var placementSignals = ComposerEventBatch()
+    private var openMenus = ComposerMenuState()
     private var requireApplicationWindow = true
     private var windowGeneration = 0
     private let placementLog = DiagnosticLog(subsystem: "com.wingsthy.codex.quotaoverlay", category: "placement")
@@ -214,7 +386,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
     private var placementStatus: PlacementStatus?
     private var placementInFlight = false
-    private var placementPending = false
+    private var placementRequests = PlacementRequestBatch()
     private var placementWork: PrecisePlacementTimer?
     private struct PlacementSchedule {
         let created: TimeInterval
@@ -227,26 +399,150 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     private var provisionalPlacement: DispatchWorkItem?
     private var provisionalFrame = ComposerPlacement.ProvisionalFrame()
     private var provisionalEpoch = UUID()
-    private var recoveryDeadline: TimeInterval = 0
+    private var recoverySchedule = PlacementRecoverySchedule()
     private var lastPresentation = ""
-    private var recoveryDelay: TimeInterval = 0.03
-    private let preview = CommandLine.arguments.contains("--preview") || (Bundle.main.bundleIdentifier?.hasSuffix(".preview") ?? false)
+    private let recoveryCapture = PlacementRecoveryCapture(deadline: DiagnosticConfiguration.current.placementRecoveryDeadline)
+    private var recoveryTraceSession: PlacementRecoveryCapture.Session?
+    private var recoveryTraceStart: TimeInterval?
+    private var recoveryTraceEpisode = 0
+    private var recoveryTraceRound = 0
+    private var recoveryTracePending: Int?
+    private let preview = quotaPreview
     private let positionXKey = "overlayPositionX"
     private let positionYKey = "overlayPositionY"
     private let anchorRightKey = "composerAnchorRight"
     private let anchorBottomKey = "composerAnchorBottom"
 
-    var automaticPlacementEnabled: Bool { !preview && AXIsProcessTrusted() }
+    var automaticPlacementEnabled: Bool { !preview && composerTrackingEnabled && AXIsProcessTrusted() }
     var isAutomaticallyAligned: Bool { placementStatus == .aligned }
+    private var confirmedComposerVisible: Bool {
+        isAutomaticallyAligned &&
+            (setupCodexIsActive || backgroundVisibility?.hasVerifiedAnchor == true) &&
+            panel.isVisible && panel.occlusionState.contains(.visible)
+    }
 
     @objc func requestPlacementPermission() {
+        guard !preview, composerTrackingEnabled else { return }
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    @objc func openAppearanceConfig() {
-        prepareAppearanceFile()
-        NSWorkspace.shared.open(QuotaAppearance.url)
+    @objc func openAppearanceEditor() {
+        overviewPopover?.close()
+        if appearanceWindow == nil {
+            appearanceWindow = QuotaAppearanceWindow(appearance: view.quotaAppearance, language: preferences.language) { [weak self] appearance, completion in
+                guard let self else { return }
+                self.appearanceQueue.async {
+                    let result = Result { try appearance.save(to: QuotaAppearance.url) }
+                    DispatchQueue.main.async {
+                        switch result {
+                        case .success(let data): self.applyAppearanceData(data)
+                        case .failure: self.appearanceLog.error("Could not save appearance configuration")
+                        }
+                        completion(result.map { _ in () })
+                    }
+                }
+            }
+            appearanceWindow?.onClose = { [weak self] in self?.appearanceWindow = nil }
+        }
+        appearanceWindow?.present(relativeTo: panel)
+    }
+
+    @objc func openPreferences() {
+        overviewPopover?.close()
+        if preferencesWindow == nil {
+            let settings = QuotaPreferencesWindow(preferences: preferences, mode: displayMode, updates: updates, save: { [weak self] in
+                self?.updatePreferences($0)
+            }, changeMode: { [weak self] in
+                self?.changeDisplayMode($0)
+            }, changeStartup: { [weak self] in
+                self?.updateLoginStartup($0)
+            }, appearance: { [weak self] in
+                self?.openAppearanceEditor()
+            }, status: { [weak self] in
+                self?.showSetup()
+            }, pause: { [weak self] in self?.setDisplayPause($0) }, diagnostics: { [weak self] in
+                self?.openDiagnostics()
+            }, clearHistory: { [weak self] in
+                guard let self, !self.preview else { return }
+                self.overviewPresentation.showTrends([:])
+                self.quotaHistory.clear()
+            })
+            settings.onClose = { [weak self] in self?.preferencesWindow = nil }
+            preferencesWindow = settings
+            settings.showPause(displayPause)
+            if !preview {
+                settings.showAlerts(quotaAlerts.status)
+                settings.showHistory(quotaHistory.status)
+                quotaAlerts.updatePermission()
+            }
+            settings.window?.center()
+            updateLoginStartup(nil)
+        }
+        preferencesWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func openDiagnostics() {
+        if diagnosticsWindow == nil {
+            diagnosticsWindow = QuotaDiagnosticsWindow(language: preferences.language, capture: recoveryCapture)
+            diagnosticsWindow?.window?.center()
+        }
+        diagnosticsWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func updatePreferences(_ requested: QuotaPreferences) {
+        var updated = requested
+        guard updated != preferences else { return }
+        let previousSizes = view.fittingSizes
+        let beginAutomaticUpdates = updated.autoCheckUpdates && !preferences.autoCheckUpdates
+        let changeAlerts = updated.alerts != preferences.alerts
+        let enableAlerts = updated.alerts.enabled && !preferences.alerts.enabled
+        let changeHistory = updated.historyEnabled != preferences.historyEnabled
+        if enableAlerts { updated.alertActivation = Date() }
+        if preferences.policy != updated.policy { periodSelection.reset() }
+        if preferences.language != updated.language {
+            appearanceWindow?.updateLanguage(updated.language)
+            diagnosticsWindow?.updateLanguage(updated.language)
+        }
+        preferences = updated
+        preferences.save()
+        view.showsPeriods = updated.policy.needsPeriodLabel
+        view.compactDates = updated.compactDates
+        view.language = updated.language
+        preferencesWindow?.update(preferences: updated, mode: displayMode)
+        if beginAutomaticUpdates && !preview { updates.check(ifDue: true) }
+        if changeAlerts && !preview {
+            quotaAlerts.configure(updated.alerts, activatedAt: updated.alertActivation, requestPermission: enableAlerts)
+        }
+        if changeHistory && !preview {
+            overviewPresentation.showTrends([:])
+            quotaHistory.configure(enabled: updated.historyEnabled)
+        }
+        render()
+        if view.fittingSizes != previousSizes { refreshPresentationLayout() }
+    }
+
+    private func updateLoginStartup(_ enabled: Bool?) {
+        let settings = preferencesWindow
+        settings?.showLoginStartup(loginStartup, busy: enabled != nil)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let app = Bundle.main.bundleURL
+        preferencesQueue.async { [weak self, weak settings] in
+            let result = Result {
+                if let enabled { try QuotaLoginStartup.set(enabled, home: home, app: app) }
+                return try QuotaLoginStartup.read(home: home, app: app)
+            }
+            DispatchQueue.main.async {
+                guard let self, let settings, self.preferencesWindow === settings else { return }
+                switch result {
+                case .success(let value):
+                    self.loginStartup = value
+                    settings.showLoginStartup(value)
+                case .failure:
+                    settings.showLoginStartup(self.loginStartup, error: enabled != nil)
+                }
+            }
+        }
     }
 
     private func prepareAppearanceFile() {
@@ -294,7 +590,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             guard view.quotaAppearance != appearance else { return }
             let oldFrame = panel.frame
             view.quotaAppearance = appearance
-            let size = view.layout.panelSize
+            let size = view.fittingSizes.first ?? view.layout.panelSize
             panel.setFrame(NSRect(x: oldFrame.maxX - size.width, y: oldFrame.midY - size.height / 2,
                                   width: size.width, height: size.height), display: true)
             appearanceLog.notice("Appearance updated, font size: \(Double(appearance.fontSize))")
@@ -318,15 +614,23 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         panel.isMovable = true
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        backgroundVisibility = BackgroundQuotaVisibility(panel: panel)
+        backgroundVisibility = BackgroundQuotaVisibility(panel: panel) { [weak self] in
+            self?.updateSetup()
+            self?.publishLaunchStatus()
+        }
         view = QuotaView(frame: frame)
         view.controller = self
+        view.compactDates = preferences.compactDates
+        view.language = preferences.language
+        view.showsPeriods = preferences.policy.needsPeriodLabel
         view.onPositionChanged = { [weak self] point in self?.savePosition(point) }
         panel.contentView = view
         NotificationCenter.default.addObserver(self, selector: #selector(panelVisibilityChanged),
             name: NSWindow.didChangeOcclusionStateNotification, object: panel)
         NotificationCenter.default.addObserver(self, selector: #selector(screenParametersChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(quotaClockChanged),
+            name: .NSSystemClockDidChange, object: nil)
         prepareAppearanceFile()
         reloadAppearance()
         panel.setFrameOrigin(initialPosition())
@@ -338,27 +642,63 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         let appearanceTracking = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.requestAppearanceReload() }
         appearanceTracking.tolerance = 0.3
         appearanceTimer = appearanceTracking
-        if !preview {
-            // Recovery for missed/unsupported AX notifications and permission changes.
-            let tracking = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-                self?.requireApplicationWindow = true
-                self?.requestPlacement()
-            }
-            tracking.tolerance = 0.5
-            positionTimer = tracking
+        updateStatusItem()
+        startComposerTracking()
+        schedulePauseEnd()
+        if composerTrackingEnabled && !preview {
+            placementLog.notice("Accessibility authorization at launch: \(self.automaticPlacementEnabled)")
         }
-        placementLog.notice("Accessibility authorization at launch: \(AXIsProcessTrusted())")
-        if automaticPlacementEnabled,
-           let target = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID).first {
-            let events = composerEvents
-            let pid = target.processIdentifier
-            placementQueue.async { events.observe(pid: pid, elements: []) }
+        if !preview {
+            quotaAlerts.onStatus = { [weak self] status in self?.preferencesWindow?.showAlerts(status) }
+            quotaHistory.onStatus = { [weak self] status in self?.preferencesWindow?.showHistory(status) }
+            quotaAlerts.onIdentitySalt = { [weak self] salt in
+                guard let self else { return }
+                self.quotaAlertSalt = salt
+                self.quotaFeed.setUsageSalt(self.quotaHistorySalt ?? salt)
+            }
+            quotaHistory.onIdentitySalt = { [weak self] salt in
+                guard let self else { return }
+                self.quotaHistorySalt = salt
+                self.quotaFeed.setUsageSalt(salt ?? self.quotaAlertSalt)
+            }
+            quotaHistory.onTrends = { [weak self] requestID, trends in
+                guard let self, self.preferences.historyEnabled,
+                      let snapshot = self.quotaReading.snapshot, snapshot.usage_request_id == requestID,
+                      let account = snapshot.verifiedUsageAccount else { return }
+                self.overviewPresentation.showTrends(trends, account: account)
+            }
+            quotaFeed.onUsageIdentity = { [weak self] requestID, account in
+                guard let self, let snapshot = self.quotaReading.snapshot,
+                      snapshot.usage_request_id == requestID, snapshot.verifiedUsageAccount == account else { return }
+                let now = Date().timeIntervalSince1970
+                self.quotaAlerts.accept(snapshot: snapshot, account: account, language: self.preferences.language, now: now)
+                self.quotaHistory.accept(snapshot: snapshot, account: account, now: now)
+            }
+            quotaAlerts.configure(preferences.alerts, activatedAt: preferences.alertActivation)
+            quotaHistory.configure(enabled: preferences.historyEnabled)
+            quotaHistory.maintain(at: Date().timeIntervalSince1970)
         }
         quotaFeed.start(active: targetIsFrontmost())
         foregroundChanged()
-        if !preview, CommandLine.arguments.contains("--show-setup") ||
-            QuotaSetupInvitation.consume(arguments: CommandLine.arguments, defaults: .standard) {
-            showSetup()
+        DispatchQueue.main.async { [weak self] in
+            self?.launchReportingUntil = ProcessInfo.processInfo.systemUptime + 10
+            self?.publishLaunchStatus()
+        }
+        presentStartupWindow()
+    }
+
+    private func presentStartupWindow() {
+        let openEvent = NSAppleEventManager.shared().currentAppleEvent
+        let service = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"]
+        let legacyLaunchAgent = service != nil && service == Bundle.main.bundleIdentifier
+        let automaticLaunch = legacyLaunchAgent ||
+            openEvent?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem)) != nil ||
+            openEvent?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsServiceItem)) != nil
+        switch QuotaSetupInvitation.presentation(arguments: CommandLine.arguments, defaults: .standard,
+                                                  preview: preview, automaticLaunch: automaticLaunch) {
+        case .silent: break
+        case .firstRun: presentSetup(firstRun: true)
+        case .status: showSetup()
         }
     }
 
@@ -368,12 +708,16 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     @objc func showSetup() {
+        presentSetup(firstRun: false)
+    }
+
+    private func presentSetup(firstRun: Bool) {
         guard !preview else { return }
+        overviewPopover?.close()
         if setupWindow == nil {
-            let setup = QuotaSetupWindow()
-            setup.requestPermission = { [weak self] in self?.requestPlacementPermission() }
-            setup.openCodex = { [weak self] in self?.openCodexForSetup() }
-            setup.refreshQuota = { [weak self] in self?.refreshNow() }
+            let setup = QuotaSetupWindow(presentation: overviewPresentation, firstRun: firstRun) { [weak self] in
+                self?.performOverviewAction($0)
+            }
             setup.onClose = { [weak self] in self?.setupWindow = nil }
             setupWindow = setup
         }
@@ -382,28 +726,283 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         if !setupCodexIsActive, !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
     }
 
-    private func openCodexForSetup() {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: targetBundleID) else {
-            setupWindow?.showOpenError()
-            return
-        }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
-            if error != nil { DispatchQueue.main.async { self?.setupWindow?.showOpenError() } }
+    private func performOverviewAction(_ action: QuotaSetupAction) {
+        switch action {
+        case .refresh: startManualRefresh(showOnPill: false)
+        case .authorize: requestPlacementPermission()
+        case .openAccessibilitySettings: openAccessibilitySettings()
+        case .openCodex: openCodexForSetup()
+        case .preferences: openPreferences()
+        case .repairSource:
+            if overviewPopover?.isShown == true { showSetup() }
+            chooseQuotaSource()
+        case .relocate: relocateComposer()
+        case .showStatus: showSetup()
+        case .displayMode(let mode): changeDisplayMode(mode)
+        case .resume: setDisplayPause(.none)
         }
     }
 
-    private func updateSetup(showing: Bool = false) {
-        guard let setupWindow, let window = setupWindow.window else { return }
-        if !showing, !window.isKeyWindow, !NSApp.isActive, !setupCodexIsActive {
-            if window.isVisible { window.orderOut(nil) }
+    func toggleQuotaOverview(relativeTo anchor: NSView) {
+        guard anchor.window != nil else { return }
+        if overviewPopover?.isShown == true, overviewPopover?.anchorView === anchor {
+            overviewPopover?.close()
             return
         }
-        setupWindow.update(QuotaSetupStatus(
+        if overviewPopover == nil {
+            overviewPopover = QuotaOverviewPopover(presentation: overviewPresentation) { [weak self] in
+                self?.performOverviewAction($0)
+            }
+        }
+        updateSetup(showing: true)
+        let above = anchor === view
+        let edge: NSRectEdge = above == anchor.isFlipped ? .minY : .maxY
+        overviewPopover?.show(relativeTo: anchor, preferredEdge: edge,
+                              windowCount: overviewPresentation.overview.windows.count)
+    }
+
+    @objc private func openMenuBarOverview(_ sender: NSStatusBarButton) {
+        toggleQuotaOverview(relativeTo: sender)
+    }
+
+    private func updateStatusItem() {
+        if displayMode.showsMenuBar {
+            if statusItem == nil {
+                let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                let button = item.button
+                button?.image = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: nil)
+                button?.imagePosition = .imageLeading
+                button?.target = self
+                button?.action = #selector(openMenuBarOverview(_:))
+                button?.setAccessibilityLabel(preferences.language.text("Codex 额度", "Codex quota"))
+                statusItem = item
+            }
+            updateMenuBarReading()
+        } else if let item = statusItem {
+            if overviewPopover?.anchorView === item.button { overviewPopover?.close() }
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+            statusItemSpokenReading = nil
+        }
+    }
+
+    private func updateMenuBarReading() {
+        guard let button = statusItem?.button else { return }
+        let entries = view.entries.prefix(preferences.policy == .dual ? 2 : 1)
+        let reading = entries.map {
+            preferences.policy.needsPeriodLabel ? $0.labeledPercent : ($0.percentText.isEmpty ? $0.resetText : $0.percentText)
+        }.joined(separator: "  ")
+        let title = reading.isEmpty ? "—" : reading
+        if button.title != title { button.title = title }
+        if statusItemSpokenReading != view.quotaLabel {
+            statusItemSpokenReading = view.quotaLabel
+            button.setAccessibilityValue(view.quotaLabel)
+        }
+    }
+
+    private func startComposerTracking() {
+        guard composerTrackingEnabled, !preview, positionTimer == nil else { return }
+        // Keep the recovery cadence used for missing AX notifications.
+        positionTimer = PlacementRecoverySchedule.scheduleFallback { [weak self] in
+            guard let self else { return }
+            let hasPlacementWork = self.placementRetry != nil || self.placementInFlight
+            guard !self.recoverySchedule.coversFallback(hasPlacementWork: hasPlacementWork) else { return }
+            self.suppressPlacementQuotaHints = false
+            self.requireApplicationWindow = true
+            self.requestPlacement(periodic: true)
+        }
+        if automaticPlacementEnabled,
+           let target = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID).first {
+            let events = composerEvents
+            let pid = target.processIdentifier
+            placementQueue.async { events.observe(pid: pid, elements: []) }
+        }
+    }
+
+    private func changeDisplayMode(_ mode: QuotaDisplayMode) {
+        guard mode != displayMode else { return }
+        let previouslyEnabled = composerTrackingEnabled
+        displayMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: QuotaDisplayMode.preferenceKey)
+        updateStatusItem()
+        preferencesWindow?.update(preferences: preferences, mode: mode)
+        updateComposerTracking(previouslyEnabled: previouslyEnabled)
+    }
+
+    private func setDisplayPause(_ pause: QuotaDisplayPause) {
+        guard pause != displayPause else { return }
+        let previouslyEnabled = composerTrackingEnabled
+        displayPause = pause
+        displayPause.save(to: .standard)
+        schedulePauseEnd()
+        preferencesWindow?.showPause(pause)
+        updateComposerTracking(previouslyEnabled: previouslyEnabled)
+    }
+
+    private func schedulePauseEnd() {
+        pauseTimer?.invalidate()
+        pauseTimer = nil
+        guard case .until(let date) = displayPause else { return }
+        let timer = Timer(fire: date, interval: 0, repeats: false) { [weak self] _ in
+            self?.setDisplayPause(.none)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pauseTimer = timer
+    }
+
+    private func updateComposerTracking(previouslyEnabled: Bool) {
+        if previouslyEnabled != composerTrackingEnabled {
+            windowGeneration &+= 1
+            suppressPlacementQuotaHints = false
+            requireApplicationWindow = true
+            placementSignals = ComposerEventBatch()
+            openMenus.reset()
+            horizontalTracking.cancel()
+            cancelProvisionalPlacement()
+            cancelPlacementRetry(traceReason: "display-mode")
+            placementStatus = nil
+            manualRelocation.reset()
+            pendingRelocationVisibility = nil
+            overviewPresentation.relocation = nil
+            if composerTrackingEnabled {
+                startComposerTracking()
+                requestPlacement()
+            } else {
+                positionTimer?.invalidate()
+                positionTimer = nil
+                placementWork?.cancel()
+                placementWork = nil
+                placementRequests = PlacementRequestBatch()
+                backgroundVisibility?.enterForeground()
+                backgroundVisibility?.remember(nil)
+                if overviewPopover?.anchorView === view { overviewPopover?.close() }
+                panel.orderOut(nil)
+                let events = composerEvents
+                placementQueue.async { events.suspend() }
+            }
+        }
+        render()
+        publishLaunchStatus()
+    }
+
+    private func openCodexForSetup() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: targetBundleID) else {
+            overviewPresentation.openError = true
+            return
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            if error != nil { DispatchQueue.main.async { self?.overviewPresentation.openError = true } }
+        }
+    }
+
+    private func openAccessibilitySettings() {
+        guard composerTrackingEnabled, !preview, !automaticPlacementEnabled else { return }
+        let workspace = NSWorkspace.shared
+        if !workspace.open(QuotaAccessibilitySettings.paneURL),
+           let settings = workspace.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
+            workspace.open(settings)
+        }
+    }
+
+    private func chooseQuotaSource() {
+        guard !repairingSource, let window = setupWindow?.window else { return }
+        let app = Bundle.main.bundleURL
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let panel = NSOpenPanel()
+        panel.message = preferences.language.text("选择使用 ChatGPT 登录的 Codex CLI。将沿用当前账号目录，并先验证新来源可以读取额度。",
+                                                  "Select a Codex CLI signed in with ChatGPT. The indicator will verify that it can read quota using the current account directory.")
+        panel.prompt = preferences.language.text("验证并保存", "Verify and save")
+        panel.canChooseDirectories = false
+        panel.showsHiddenFiles = true
+        let saved = PythonRuntime.installedReaderEnvironment([:], bundle: app, home: home)
+        if let path = saved["CODEX_QUOTA_CODEX"] {
+            let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                panel.directoryURL = directory
+            }
+        }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let self, let executable = panel.url?.path else { return }
+            self.repairingSource = true
+            self.sourceRepairMessage = self.preferences.language.text("正在验证登录和额度…", "Verifying sign-in and quota…")
+            self.overviewPresentation.showSourceRepair(self.sourceRepairMessage, busy: true)
+            self.dismissRefreshFeedback?.cancel()
+            self.showRefreshFeedback(nil)
+            self.quotaFeed.withReaderStopped { [weak self] in
+                let result = Result { try CodexCLIConfiguration.repair(executable: executable, app: app, home: home) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.repairingSource = false
+                    let repaired: Bool
+                    switch result {
+                    case .success:
+                        repaired = true
+                        self.sourceRepairMessage = self.preferences.language.text("额度来源已更新。", "Quota source updated.")
+                        self.quotaAlerts.invalidateObservation()
+                        self.quotaHistory.invalidateObservation()
+                        self.overviewPresentation.showTrends([:])
+                        self.quotaReading.update(.accountChanged(loggedOut: false), uptime: ProcessInfo.processInfo.systemUptime)
+                        self.render()
+                    case .failure(let error):
+                        repaired = false
+                        self.sourceRepairMessage = self.preferences.language.message(for: error)
+                    }
+                    self.overviewPresentation.showSourceRepair(self.sourceRepairMessage, busy: false)
+                    self.quotaFeed.start(active: self.setupCodexIsActive, afterSourceRepair: repaired)
+                }
+            }
+        }
+    }
+
+    private func updateSetup(showing: Bool = false, reading: QuotaReading.Display? = nil, renderedAt: Date? = nil) {
+        if overviewPopover?.anchorView === view, !panel.isVisible { overviewPopover?.close() }
+        let window = setupWindow?.window
+        let popoverShown = overviewPopover?.isShown == true
+        guard showing || window != nil || popoverShown else { return }
+        if !showing, let window, !window.isKeyWindow, !NSApp.isActive, !setupCodexIsActive {
+            if window.isVisible { window.orderOut(nil) }
+            if !popoverShown { return }
+        }
+        let now = renderedAt ?? Date()
+        let current = reading ?? quotaReading.display(now: now.timeIntervalSince1970,
+                                                      uptime: ProcessInfo.processInfo.systemUptime)
+        let language = preferences.language
+        let snapshot: QuotaSnapshot?
+        let cached: Bool
+        let failure: String?
+        var checkingAccount = false
+        switch current {
+        case .available(let data, let usesCache):
+            snapshot = data
+            cached = usesCache
+            failure = usesCache ? quotaReading.failure?.presentation(in: language)?.detail : nil
+        case .waiting, .checkingAccount:
+            snapshot = nil
+            cached = false
+            failure = nil
+            if case .checkingAccount = current { checkingAccount = true }
+        case .unavailable:
+            snapshot = nil
+            cached = false
+            failure = quotaReading.failure?.presentation(in: language)?.detail ?? language.text("请检查 ChatGPT 登录状态和网络，再刷新额度。", "Check your ChatGPT sign-in and network connection, then try again.")
+        }
+        let overview = QuotaSetupOverview(
             trusted: automaticPlacementEnabled, codexActive: setupCodexIsActive,
-            aligned: isAutomaticallyAligned, visible: panel.isVisible && panel.occlusionState.contains(.visible),
-            obstructed: placementStatus == .obstructed, hasQuota: view.entries.first?.remainingPercent != nil,
-            quotaUnavailable: setupQuotaUnavailable || !view.entries.isEmpty))
-        if !showing, !window.isVisible { window.orderFrontRegardless() }
+            aligned: confirmedComposerVisible,
+            obstructed: placementStatus == .obstructed, snapshot: snapshot, cached: cached,
+            quotaFailure: failure,
+            canRepairSource: installedForSourceRepair &&
+                (quotaReading.failure == .cliMissing || quotaReading.failure == .cliLaunch),
+            appearance: view.quotaAppearance, mode: displayMode, now: now,
+            retryAt: quotaReading.estimatedRetry(at: now, uptime: ProcessInfo.processInfo.systemUptime),
+            paused: displayPause != .none, language: language, quotaSource: quotaFeed.source.label(in: language),
+            historyEnabled: preferences.historyEnabled, checkingAccount: checkingAccount)
+        overviewPresentation.update(overview)
+        setupWindow?.layout(for: overview, on: panel.screen)
+        if popoverShown { overviewPopover?.layout(windowCount: overview.windows.count) }
+        if !showing, let window, !window.isVisible,
+           window.isKeyWindow || NSApp.isActive || setupCodexIsActive { window.orderFrontRegardless() }
     }
 
     private func initialPosition() -> NSPoint {
@@ -490,46 +1089,130 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         preview || frontmostTarget("target-check") != nil
     }
 
-    private func requestPlacement(beforeSchedule: (() -> Void)? = nil, invalidatesBackground: Bool = false) {
-        guard panel != nil else { return }
+    private func relocateComposer() {
+        guard automaticPlacementEnabled, manualRelocation.begin() else { return }
+        overviewPresentation.relocation = manualRelocation.feedback
+        guard targetIsFrontmost() else {
+            finishRelocation(.interrupted)
+            return
+        }
+        suppressPlacementQuotaHints = true
+        windowGeneration &+= 1
+        requireApplicationWindow = true
+        horizontalTracking.cancel()
+        cancelProvisionalPlacement()
+        requestPlacement()
+    }
+
+    private func finishRelocation(_ result: QuotaManualRelocation.Feedback, matching request: UUID? = nil) {
+        guard manualRelocation.finish(result, matching: request) else { return }
+        pendingRelocationVisibility = nil
+        overviewPresentation.relocation = manualRelocation.feedback
+    }
+
+    private func confirmRelocationVisibility(matching request: UUID, pid: pid_t, generation: Int,
+                                             anchorSampledAt: TimeInterval?, frameChanged: Bool) {
+        let visible = !frameChanged && confirmedComposerVisible
+        if let feedback = QuotaManualRelocation.alignmentFeedback(ordered: panel.isVisible, visible: visible) {
+            finishRelocation(feedback, matching: request)
+            return
+        }
+        pendingRelocationVisibility = RelocationVisibility(request: request, pid: pid, generation: generation,
+                                                           frame: panel.frame, anchorSampledAt: anchorSampledAt)
+        // The compositor can report exposure after orderFront returns.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+            self?.resolveRelocationVisibility(matching: request, timedOut: true)
+        }
+    }
+
+    private func resolveRelocationVisibility(matching request: UUID? = nil, timedOut: Bool = false) {
+        guard let pending = pendingRelocationVisibility, request == nil || request == pending.request else { return }
+        guard windowGeneration == pending.generation, panel.frame == pending.frame, automaticPlacementEnabled,
+              frontmostTarget("manual-visibility")?.processIdentifier == pending.pid,
+              pending.anchorSampledAt.map({ placementSignals.supersedes(sampledAt: $0) }) != true else {
+            finishRelocation(.interrupted, matching: pending.request)
+            return
+        }
+        let feedback = placementStatus == .obstructed ? QuotaManualRelocation.Feedback.obstructed :
+            QuotaManualRelocation.alignmentFeedback(ordered: panel.isVisible, visible: confirmedComposerVisible, timedOut: timedOut)
+        if let feedback { finishRelocation(feedback, matching: pending.request) }
+    }
+
+    private func requestPlacement(beforeSchedule: (() -> Void)? = nil, invalidatesBackground: Bool = false,
+                                  periodic: Bool = false) {
+        guard panel != nil, composerTrackingEnabled else { return }
         if invalidatesBackground { backgroundVisibility?.invalidate() }
         guard targetIsFrontmost() else {
             return
         }
         beforeSchedule?()
-        placementRetry?.cancel()
-        placementRetry = nil
-        recoveryDeadline = ProcessInfo.processInfo.systemUptime + 2
-        recoveryDelay = 0.03
-        if placementInFlight {
-            placementPending = true
-            return
-        }
-        guard placementWork == nil else { return }
+        cancelPlacementRetry(traceReason: "new-request")
+        recoverySchedule.reset(at: ProcessInfo.processInfo.systemUptime)
+        placementRequests.add(periodic: periodic)
+        guard !placementInFlight, placementWork == nil else { return }
         let scheduledAt = ProcessInfo.processInfo.systemUptime
         placementWork = PrecisePlacementTimer(after: 0.008) { [weak self] in
-            self?.placementWork = nil
-            self?.updatePlacement(schedule: PlacementSchedule(created: scheduledAt, due: scheduledAt + 0.008,
-                fired: ProcessInfo.processInfo.systemUptime))
+            guard let self else { return }
+            self.placementWork = nil
+            let fallbackRequested = self.placementRequests.takePeriodic()
+            self.updatePlacement(schedule: PlacementSchedule(created: scheduledAt, due: scheduledAt + 0.008,
+                fired: ProcessInfo.processInfo.systemUptime), periodic: fallbackRequested)
         }
     }
 
+    private func traceRecovery(_ phase: String, _ fields: @autoclosure () -> String) {
+        guard let start = recoveryTraceStart, let session = recoveryTraceSession else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard recoveryCapture.activeSession(at: now) == session else { return }
+        composerLocator.recordTrace("Placement recovery: phase=\(phase) episode=\(recoveryTraceEpisode) episode_ms=\(Int((now - start) * 1000)) \(fields())", routine: false)
+    }
+
+    private func cancelPlacementRetry(traceReason: String) {
+        placementRetry?.cancel()
+        placementRetry = nil
+        if let attempt = recoveryTracePending {
+            traceRecovery("cancelled", "attempt=\(attempt) reason=\(traceReason)")
+            recoveryTracePending = nil
+        }
+    }
+
+    private func traceRecoveryFiring(_ attempt: Int?, dueAt: TimeInterval, firedAt: TimeInterval) -> Int? {
+        guard let attempt, let session = recoveryTraceSession, recoveryTracePending == attempt,
+              recoveryCapture.activeSession(at: firedAt) == session else { return nil }
+        recoveryTracePending = nil
+        traceRecovery("fired", "attempt=\(attempt) late_ms=\(Int(max(0, firedAt - dueAt) * 1000))")
+        return attempt
+    }
+
     private func recoverPlacementIfNeeded(_ needed: Bool, searching: Bool, modelHitUnconfirmed: Bool,
-                                          modelFollowUpAt: TimeInterval?, controlsMissing: Bool) {
-        guard needed, targetIsFrontmost() else { return }
+                                          modelFollowUpAt: TimeInterval?, controlsMissing: Bool, waitForMissingAnchor: Bool) {
+        guard needed else { return }
+        guard targetIsFrontmost() else {
+            traceRecovery("stopped", "reason=not-frontmost")
+            return
+        }
         let scheduledAt = ProcessInfo.processInfo.systemUptime
-        guard searching || scheduledAt < recoveryDeadline else { return }
-        let delay = recoveryDelay
-        let modelRetry = modelHitUnconfirmed
-            ? ModelVisibilityRetry.plan(backoff: delay, now: scheduledAt, followUpAt: modelFollowUpAt) : nil
-        let retryDelay = modelRetry?.delay ?? delay
-        // Rebinding replaced controls uses the same backoff and one pending
-        // lookup, without timer coalescing on the first short retries.
-        if modelRetry != nil || (controlsMissing && delay <= 0.12) {
-            placementRetry = PrecisePlacementTimer(after: retryDelay) { [weak self] in
-                guard let self else { return }
-                self.placementRetry = nil
+        guard let retry = recoverySchedule.next(at: scheduledAt, searching: searching, controlsMissing: controlsMissing,
+                                                modelHitUnconfirmed: modelHitUnconfirmed, modelFollowUpAt: modelFollowUpAt,
+                                                waitForMissingAnchor: waitForMissingAnchor) else {
+            traceRecovery("stopped", "reason=deadline searching=\(searching)")
+            return
+        }
+        let retryDelay = retry.delay
+        let modelRetry = retry.modelRetry
+        let attempt: Int?
+        if recoveryTraceStart != nil, let session = recoveryTraceSession,
+           recoveryCapture.activeSession(at: scheduledAt) == session {
+            recoveryTraceRound += 1
+            attempt = recoveryTraceRound
+            recoveryTracePending = attempt
+        } else { attempt = nil }
+        placementRetry = retry.schedule { [weak self] in
+            guard let self else { return }
+            self.placementRetry = nil
+            if retry.precise {
                 let firedAt = ProcessInfo.processInfo.systemUptime
+                let tracedAttempt = self.traceRecoveryFiring(attempt, dueAt: scheduledAt + retryDelay, firedAt: firedAt)
                 if let modelRetry {
                     let phase = modelRetry.followUpAt != nil ? "midpoint" : (modelFollowUpAt != nil ? "follow-up" : "short")
                     self.placementLog.notice("Model visibility retry: delay_ms=\(Int(retryDelay * 1000)) fired_ms=\(Int((firedAt - scheduledAt) * 1000)) at=\(Int(firedAt * 1000)) phase=\(phase)")
@@ -537,17 +1220,16 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                     self.placementLog.notice("Composer controls retry: delay_ms=\(Int(retryDelay * 1000)) fired_ms=\(Int((firedAt - scheduledAt) * 1000)) at=\(Int(firedAt * 1000))")
                 }
                 self.updatePlacement(reason: "recovery", schedule: PlacementSchedule(created: scheduledAt,
-                    due: scheduledAt + retryDelay, fired: firedAt), modelFollowUpAt: modelRetry?.followUpAt)
+                    due: scheduledAt + retryDelay, fired: firedAt), modelFollowUpAt: modelRetry?.followUpAt,
+                    traceAttempt: tracedAttempt)
+            } else {
+                let tracedAttempt = attempt.flatMap {
+                    self.traceRecoveryFiring($0, dueAt: scheduledAt + retryDelay, firedAt: ProcessInfo.processInfo.systemUptime)
+                }
+                self.updatePlacement(reason: retry.anchorWatch ? "anchor-watch" : "recovery", traceAttempt: tracedAttempt)
             }
-        } else {
-            let retry = DispatchWorkItem { [weak self] in
-                self?.placementRetry = nil
-                self?.updatePlacement(reason: "recovery")
-            }
-            placementRetry = retry
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
         }
-        recoveryDelay = min(0.25, delay * 2)
+        if let attempt { traceRecovery("scheduled", "attempt=\(attempt) delay_ms=\(Int(retryDelay * 1000)) searching=\(searching)") }
     }
 
     private func scheduleRingCheck(pid: pid_t, after delay: TimeInterval, reason: String) {
@@ -573,45 +1255,68 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     private func updatePlacement(probePID: pid_t? = nil, reason: String = "request", schedule: PlacementSchedule? = nil,
-                                 modelFollowUpAt: TimeInterval? = nil) {
+                                 modelFollowUpAt: TimeInterval? = nil, traceAttempt: Int? = nil, periodic: Bool = false) {
+        guard composerTrackingEnabled else { return }
         if preview {
             if !panel.isVisible { panel.orderFrontRegardless() }
             return
         }
         guard let app = frontmostTarget("lookup-entry") else {
+            finishRelocation(.interrupted)
+            if let traceAttempt { traceRecovery("skipped", "attempt=\(traceAttempt) reason=not-frontmost") }
             horizontalTracking.cancel()
             if panel.isVisible { panel.orderOut(nil) }
             return
         }
         guard automaticPlacementEnabled else {
+            finishRelocation(.interrupted)
+            if let traceAttempt { traceRecovery("skipped", "attempt=\(traceAttempt) reason=permission") }
             showManualPlacement(status: .waitingForPermission)
             return
         }
-        guard !placementInFlight else { return }
+        guard !placementInFlight else {
+            if let traceAttempt { traceRecovery("skipped", "attempt=\(traceAttempt) reason=in-flight") }
+            return
+        }
         let pid = foregroundPID(app, context: "lookup-entry")
-        if let probePID, probePID != pid { return }
+        if let probePID, probePID != pid {
+            if let traceAttempt { traceRecovery("skipped", "attempt=\(traceAttempt) reason=different-pid") }
+            return
+        }
+        let manualRequest = manualRelocation.take()
+        let manual = manualRequest != nil
         placementInFlight = true
-        let sizes = view.layout.fittingSizes
+        let sizes = view.fittingSizes
         let locator = composerLocator
         let events = composerEvents
         let signals = placementSignals
+        let menus = openMenus.elements
+        let allowQuotaHint = !manual && !suppressPlacementQuotaHints
         placementSignals = ComposerEventBatch()
         let generation = windowGeneration
-        let checkKnownWindow = ComposerPlacement.shouldCheckKnownWindow(
+        let checkKnownWindow = !manual && ComposerPlacement.shouldCheckKnownWindow(
             requiresApplication: requireApplicationWindow, hasLayoutEvents: signals.count > 0,
             hasPositionProbe: probePID != nil, isRecovery: reason == "recovery")
         requireApplicationWindow = false
-        let trigger = signals.count > 0 ? "ax" : reason
+        let trigger = manual ? "manual-placement" : (signals.count > 0 ? "ax" : reason)
         let isWatch = reason == "position-watch"
         let queuedAt = ProcessInfo.processInfo.systemUptime
+        let capture = recoveryCapture.activeSession(at: queuedAt)
         let submission = MainDeliveryStamp()
         let submitAt = ProcessInfo.processInfo.systemUptime
         placementQueue.async { [weak self] in
             let beganAt = ProcessInfo.processInfo.systemUptime
             defer { events.recordQueueWork("lookup-total", start: beganAt, end: ProcessInfo.processInfo.systemUptime) }
-            let probe = probePID.map { locator.probeRing(pid: $0) }
+            if manual { locator.invalidateLastPlacement() }
+            let probe = manual ? nil : probePID.map { locator.probeRing(pid: $0) }
             let runLookup = probe == nil || probe?.state == .moved || probe?.state == .detached || probe?.state == .revalidate
-            let location = runLookup ? locator.locate(pid: pid, sizes: sizes, checkKnownWindow: checkKnownWindow, trigger: trigger) : nil
+            let lookup = runLookup ? locator.locate(pid: pid, sizes: sizes, checkKnownWindow: checkKnownWindow, trigger: trigger,
+                                                   openMenus: menus,
+                                                   collectClearance: capture != nil) : nil
+            let location: ComposerLocator.Location?
+            if manual, case .retainingAlignment? = lookup { location = .mainIndicatorUnavailable }
+            else { location = lookup }
+            let recoveryFields = capture != nil && runLookup ? locator.recoveryTraceFields(startedAt: beganAt) : nil
             let nativeAnchor = locator.hasVisibleTrackingAnchor
             let windowSource = runLookup ? locator.windowReadSource : "none"
             let ring = runLookup ? locator.ringSample.flatMap { $0.at >= beganAt ? $0 : nil } : nil
@@ -629,7 +1334,8 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             if case .indicatorUnavailable? = location { controlsMissing = locator.canRetryMissingControlsSoon }
             else { controlsMissing = false }
             let searchInProgress = locator.searchInProgress
-            let quotaActivity = !isWatch && reason != "reflow-watch" && runLookup && locator.quotaActivity
+            let waitForMissingAnchor = runLookup && locator.canWatchMissingAnchor
+            let quotaActivity = allowQuotaHint && !isWatch && reason != "reflow-watch" && reason != "anchor-watch" && runLookup && locator.quotaActivity
             let mayDeferRetainedMovement = locator.mayDeferRetainedMovement
             let completedAt = ProcessInfo.processInfo.systemUptime
             let priorWork = beganAt - queuedAt >= 0.016
@@ -690,29 +1396,37 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                     }
                 }
                 guard self.measureMainStep("validate-access", { self.automaticPlacementEnabled }),
-                      self.view.layout.fittingSizes == sizes,
+                      self.view.fittingSizes == sizes,
                       self.windowGeneration == generation,
                       self.measureMainStep("validate-frontmost", {
                           self.frontmostApplication("apply-check").map { self.foregroundPID($0, context: "apply-check") } == pid
                       }) else {
+                    if let manualRequest { self.finishRelocation(.interrupted, matching: manualRequest) }
+                    if let traceAttempt, let capture, self.recoveryCapture.activeSession(at: deliveredAt) == capture {
+                        self.traceRecovery("skipped", "attempt=\(traceAttempt) reason=result-invalidated")
+                    }
                     self.horizontalTracking.cancel()
-                    self.placementPending = false
-                    self.requestPlacement()
+                    let fallbackRequested = self.placementRequests.takePeriodic()
+                    self.requestPlacement(periodic: fallbackRequested)
                     return
                 }
                 if let location, case .aligned = location, let anchorSampledAt,
                    self.placementSignals.supersedes(sampledAt: anchorSampledAt) {
+                    if let manualRequest { self.finishRelocation(.interrupted, matching: manualRequest) }
                     // An in-window layout event does not change windowGeneration.
                     // Do not show its superseded sample for one frame before
                     // processing the pending layout. Hidden/obstructed results
                     // bypass this gate and continue to take effect immediately.
                     outcome = "superseded"
+                    if let traceAttempt, let capture, self.recoveryCapture.activeSession(at: deliveredAt) == capture {
+                        self.traceRecovery("skipped", "attempt=\(traceAttempt) reason=superseded")
+                    }
                     self.cancelProvisionalPlacement()
                     self.horizontalTracking.cancel()
-                    self.placementPending = false
+                    let fallbackRequested = self.placementRequests.takePeriodic()
                     let latest = self.placementSignals.latestLayoutAt ?? anchorSampledAt
                     self.placementLog.notice("Placement superseded: sample_at=\(Int(anchorSampledAt * 1000)) latest_layout=\(Int(latest * 1000)) age_ms=\(Int((deliveredAt - anchorSampledAt) * 1000)); requesting current validated placement")
-                    self.requestPlacement()
+                    self.requestPlacement(periodic: fallbackRequested)
                     return
                 }
                 if let location {
@@ -730,7 +1444,40 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                     if let previous, case .aligned = location, self.panel.frame != previous {
                         self.placementLog.notice("Sidebar reflow follow-up moved the validated panel")
                     }
+                    if let manualRequest {
+                        switch location {
+                        case .aligned:
+                            self.confirmRelocationVisibility(matching: manualRequest, pid: pid, generation: generation,
+                                                             anchorSampledAt: anchorSampledAt, frameChanged: self.panel.frame != oldFrame)
+                        case .obstructed, .modelVisibilityUnconfirmed: self.finishRelocation(.obstructed, matching: manualRequest)
+                        default: self.finishRelocation(.notFound, matching: manualRequest)
+                        }
+                    }
                 } else { outcome = probe?.sample == nil ? "probe-unavailable" : "probe-unchanged" }
+                if let capture, let recoveryFields, self.recoveryCapture.activeSession(at: deliveredAt) == capture {
+                    if self.recoveryTraceSession != capture {
+                        self.recoveryTraceSession = capture
+                        self.recoveryTraceStart = nil
+                        self.recoveryTracePending = nil
+                    }
+                    if self.recoveryTraceStart == nil, outcome != "aligned", outcome != "retained" {
+                        self.recoveryTraceStart = deliveredAt
+                        self.recoveryTraceEpisode += 1
+                        self.recoveryTraceRound = 0
+                    }
+                    let recovering = self.recoveryTraceStart != nil
+                    if recovering || signals.count > 0 || periodic {
+                        let source = periodic && trigger == "request" ? "periodic" : trigger
+                        let resultAt = Int((ProcessInfo.processInfo.systemUptime * 1000).rounded(.up))
+                        let fields = "trigger=\(source) outcome=\(outcome) ordered=\(self.panel.isVisible) queue_ms=\(queueWait) read_ms=\(Int((completedAt - beganAt) * 1000)) handoff_ms=\(mainWait) \(recoveryFields) periodic=\(periodic) count=\(signals.count) menu_opened=\(signals.menuOpened) menu_closed=\(signals.menuClosed) lookup_at_ms=\(Int(beganAt * 1000)) result_at_ms=\(resultAt) window_generation=\(generation)"
+                        if recovering {
+                            self.traceRecovery("result", "attempt=\(traceAttempt ?? 0) \(fields)")
+                            if outcome == "aligned" { self.recoveryTraceStart = nil }
+                        } else {
+                            self.composerLocator.recordTrace("Placement recovery: phase=result \(fields)", routine: false)
+                        }
+                    }
+                }
                 if quotaActivity, Date().timeIntervalSince(self.lastRefresh) >= 2 {
                     self.lastRefresh = Date()
                     self.measureMainStep("quota-refresh", { self.quotaFeed.refresh() })
@@ -749,15 +1496,16 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                     } else if probe?.state != .stationary {
                         self.horizontalTracking.cancel()
                     }
-                    if self.placementPending {
-                        self.placementPending = false
-                        self.requestPlacement()
+                    if self.placementRequests.hasRequest {
+                        let fallbackRequested = self.placementRequests.takePeriodic()
+                        self.requestPlacement(periodic: fallbackRequested)
                     } else if let location {
                         let unsettled: Bool
                         switch location {
                         case .aligned: unsettled = needsRecovery
                         default: unsettled = true
                         }
+                        if !unsettled { self.recoverySchedule.stopAnchorWatch() }
                         if !unsettled && checkReflow && deliveredAt - queuedAt < 0.032 {
                             self.scheduleRingCheck(pid: pid, after: 0.032, reason: "probe32")
                         } else if !unsettled && nativeAnchor && self.panel.isVisible && trackingIsQuick,
@@ -767,15 +1515,14 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                             self.scheduleRingCheck(pid: pid, after: 0.2, reason: "position-watch")
                         } else {
                             if unsettled && isWatch {
-                                self.recoveryDeadline = deliveredAt + 2
-                                self.recoveryDelay = 0.03
+                                self.recoverySchedule.reset(at: deliveredAt)
                             }
                             let modelHitUnconfirmed: Bool
                             if case .modelVisibilityUnconfirmed = location { modelHitUnconfirmed = true }
                             else { modelHitUnconfirmed = false }
                             self.recoverPlacementIfNeeded(unsettled, searching: searchInProgress,
                                 modelHitUnconfirmed: modelHitUnconfirmed, modelFollowUpAt: modelFollowUpAt,
-                                controlsMissing: controlsMissing)
+                                controlsMissing: controlsMissing, waitForMissingAnchor: waitForMissingAnchor)
                         }
                     } else if nativeAnchor && self.panel.isVisible {
                         // AX can omit every notification for a sidebar drag. An unchanged
@@ -890,11 +1637,28 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         placementStatus = status
         placementLog.notice("Overlay placement: \(status.rawValue)")
         measureMainStep("render.total", { render() })
+        publishLaunchStatus()
     }
 
     @objc private func panelVisibilityChanged(_ notification: Notification) {
+        resolveRelocationVisibility()
         logPresentation()
         updateSetup()
+        publishLaunchStatus()
+    }
+
+    private func publishLaunchStatus() {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard let token = installLaunch, uptime < launchReportingUntil,
+              let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
+        let placement = QuotaLaunchStatus.Placement(showsComposer: displayMode.showsComposer, paused: displayPause != .none,
+                                                   trusted: automaticPlacementEnabled, codexActive: setupCodexIsActive,
+                                                   confirmedVisible: confirmedComposerVisible, obstructed: placementStatus == .obstructed)
+        let reading = quotaReading.launchReading(at: Date(), uptime: uptime)
+        let report = QuotaLaunchStatus(token: token, version: version, pid: getpid(), reading: reading, placement: placement)
+        guard requestedLaunchStatus != report else { return }
+        requestedLaunchStatus = report
+        launchStatusPublisher.publish(report, until: launchReportingUntil)
     }
 
     private func logPresentation() {
@@ -912,6 +1676,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func screenParametersChanged() {
+        guard composerTrackingEnabled else { return }
         backgroundVisibility?.invalidate()
         primaryScreenMaxY = nil
         windowGeneration &+= 1
@@ -922,42 +1687,124 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func foregroundChanged() {
+        defer {
+            updateSetup()
+            publishLaunchStatus()
+        }
+        if preferences.autoCheckUpdates && !preview { updates.check(ifDue: true) }
+        if case .until(let date) = displayPause, date <= Date() { setDisplayPause(.none) }
+        guard composerTrackingEnabled else {
+            setupCodexIsActive = targetIsFrontmost()
+            quotaFeed.setActive(setupCodexIsActive)
+            return
+        }
         primaryScreenMaxY = nil
+        suppressPlacementQuotaHints = false
         windowGeneration &+= 1
         horizontalTracking.cancel()
         requireApplicationWindow = true
         placementSignals = ComposerEventBatch()
+        openMenus.reset()
         defer { logPresentation() }
         cancelProvisionalPlacement()
         let active = targetIsFrontmost()
         setupCodexIsActive = active
-        defer { updateSetup() }
         quotaFeed.setActive(active)
         if active {
             backgroundVisibility?.enterForeground()
             requestPlacement()
             render()
         } else {
-            placementRetry?.cancel()
-            placementRetry = nil
+            finishRelocation(.interrupted)
+            cancelPlacementRetry(traceReason: "not-frontmost")
+            traceRecovery("stopped", "reason=not-frontmost")
+            recoveryTraceStart = nil
             if preview { panel.orderOut(nil) }
             else { backgroundVisibility?.enterBackground() }
         }
     }
 
     @objc private func backgroundSpaceChanged() {
+        guard composerTrackingEnabled else { return }
         backgroundVisibility?.invalidate()
         if targetIsFrontmost() { requestPlacement() }
     }
 
     private func tick() {
-        guard targetIsFrontmost() || backgroundVisibility?.isShowing == true else { return }
+        guard overviewPopover?.isShown == true ||
+            (composerTrackingEnabled && (targetIsFrontmost() || backgroundVisibility?.isShowing == true)) else { return }
         render()
     }
 
-    @objc func refreshNow() {
-        if quotaReading.snapshot == nil { view.fallbackText = "读取中…" }
-        quotaFeed.refresh(forceReconnect: true)
+    @objc private func quotaClockChanged() {
+        DispatchQueue.main.async { [weak self] in
+            self?.render()
+            self?.scheduleQuotaPresentationChange()
+        }
+    }
+
+    private func scheduleQuotaPresentationChange() {
+        let next = quotaReading.nextPresentationChange(at: Date(), uptime: ProcessInfo.processInfo.systemUptime)
+        if quotaPresentationTimer?.fireDate == next { return }
+        quotaPresentationTimer?.invalidate()
+        quotaPresentationTimer = nil
+        guard let next else { return }
+        let timer = Timer(fire: next, interval: 0, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.quotaPresentationTimer = nil
+            self.render()
+            self.scheduleQuotaPresentationChange()
+        }
+        quotaPresentationTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc func refreshNow() { startManualRefresh(showOnPill: true) }
+
+    private func startManualRefresh(showOnPill: Bool) {
+        guard !repairingSource else { return }
+        if refreshFeedback == .refreshing {
+            if showOnPill {
+                showRefreshOnPill = true
+                view.refreshFeedback = .refreshing
+            }
+            return
+        }
+        dismissRefreshFeedback?.cancel()
+        showRefreshOnPill = showOnPill
+        showRefreshFeedback(.refreshing)
+        quotaFeed.refreshManually { [weak self] result in
+            guard let self else { return }
+            let feedback: QuotaRefreshFeedback
+            let duration: TimeInterval
+            switch result {
+            case .updated:
+                feedback = .updated
+                duration = 2
+            case .cooldown:
+                feedback = .cooldown
+                duration = 2
+            case .deferred:
+                feedback = .attention(self.preferences.language.text("等待自动重试", "Waiting to retry"))
+                duration = 4
+            case .failed(let reason):
+                feedback = .attention(reason.presentation(in: self.preferences.language)?.label ?? self.preferences.language.text("刷新失败", "Refresh failed"))
+                duration = 4
+            }
+            self.showRefreshFeedback(feedback)
+            let dismiss = DispatchWorkItem { [weak self] in
+                self?.dismissRefreshFeedback = nil
+                self?.showRefreshFeedback(nil)
+            }
+            self.dismissRefreshFeedback = dismiss
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: dismiss)
+        }
+    }
+
+    private func showRefreshFeedback(_ feedback: QuotaRefreshFeedback?) {
+        refreshFeedback = feedback
+        view.refreshFeedback = showRefreshOnPill ? feedback : nil
+        overviewPresentation.showRefreshFeedback(feedback)
     }
 
     private func render() {
@@ -966,42 +1813,77 @@ final class QuotaController: NSObject, NSApplicationDelegate {
 
     private func renderContents() {
         guard let view = view else { return }
+        let previousSizes = view.fittingSizes
+        let language = preferences.language
         let help: String
         switch placementStatus {
-        case .aligned: help = "随输入框移动；右键刷新或退出"
-        case .windowUnavailable, .indicatorUnavailable: help = "暂未找到输入框旁的圆环；可拖动调整位置"
-        default: help = "可拖动调整位置；右键启用自动定位、刷新或退出"
+        case .aligned: help = language.text("随输入框移动。点击查看额度概览，右键打开快捷菜单。", "Follows the composer. Click for the quota overview or right-click for the menu.")
+        case .windowUnavailable, .indicatorUnavailable: help = language.text("暂未找到输入框旁的圆环，可以拖动调整位置。", "The composer ring wasn’t found. Drag to move the indicator.")
+        default: help = language.text("点击查看额度概览。可以拖动调整位置，或右键打开快捷菜单。", "Click for the quota overview, drag to move, or right-click for the menu.")
         }
         let now = Date()
         let reading = quotaReading.display(now: now.timeIntervalSince1970, uptime: ProcessInfo.processInfo.systemUptime)
-        if case .unavailable = reading { setupQuotaUnavailable = true }
-        else { setupQuotaUnavailable = false }
         if case .available(let data, let cached) = reading {
-            let display = measureMainStep("render.format", { displayCache.entries(data, now: now) })
+            let display = measureMainStep("render.format", {
+                displayCache.entries(data, now: now, dateStyle: preferences.dateStyle, language: language)
+            })
+            let indices = periodSelection.indices(for: data.windows, policy: preferences.policy, now: now)
             measureMainStep(display.reused ? "render.assign.cached-format" : "render.assign.new-format", {
-                view.entries = display.entries
+                view.entries = indices.map { display.entries[$0] }
+                view.cachedReading = cached
+                if indices.isEmpty { view.fallbackText = language.text("等待更新…", "Awaiting update…") }
             })
             measureMainStep("render.ax-label", {
-                let label = display.entries.map(\.titleText).joined(separator: " | ")
-                view.setAccessibilityLabel(cached ? "上次读取的额度，正在重试：" + label : label)
+                let label = indices.isEmpty ? language.text("等待更新…", "Awaiting update…") : indices.map { display.entries[$0].titleText }.joined(separator: " | ")
+                view.quotaLabel = cached ? language.text("上次读取的额度，正在重试。", "Last quota reading. Retrying. ") + label : label
             })
             let updated = measureMainStep("render.date", {
                 let clock = DateFormatter()
                 clock.dateFormat = "HH:mm:ss"
                 return clock.string(from: Date(timeIntervalSince1970: data.fetched_at))
             })
-            measureMainStep("render.tooltip", {
-                let status = cached ? "上次成功 " + updated + " · 正在重试" : "更新于 " + updated
-                view.toolTip = view.entries.map(\.titleText).joined(separator: "\n") + "\n" + status + "\n" + help
+            measureMainStep("render.ax-help", {
+                let status = cached ? language.text("上次成功 ", "Last successful read ") + updated + language.text(" · 正在重试", " · Retrying") : language.text("更新于 ", "Updated ") + updated
+                view.setAccessibilityHelp(status + language.text("。", ". ") + help)
             })
         } else {
             measureMainStep("render.entries", { view.entries = [] })
-            if case .unavailable = reading { view.fallbackText = "额度不可用" }
-            else { view.fallbackText = quotaReading.snapshot != nil ? "等待更新…" : "读取中…" }
-            measureMainStep("render.ax-label", { view.setAccessibilityLabel("Codex 额度\(view.fallbackText)") })
-            measureMainStep("render.tooltip", { view.toolTip = help })
+            view.cachedReading = false
+            if quotaReading.snapshot == nil { periodSelection.reset() }
+            let detail: String?
+            if case .unavailable = reading {
+                let failure = quotaReading.failure?.presentation(in: language)
+                view.fallbackText = failure?.label ?? language.text("额度不可用", "Quota unavailable")
+                detail = failure?.detail
+            } else if case .checkingAccount = reading {
+                view.fallbackText = language.text("同步中…", "Syncing…")
+                detail = language.text("等待所选 Codex CLI 的账号额度。", "Waiting for the selected Codex CLI’s account quota.")
+            } else {
+                view.fallbackText = quotaReading.snapshot != nil ? language.text("等待更新…", "Awaiting update…") : language.text("读取中…", "Reading…")
+                detail = nil
+            }
+            measureMainStep("render.ax-label", {
+                if case .checkingAccount = reading {
+                    view.quotaLabel = language.text("Codex 额度等待账号同步", "Codex quota is waiting for account sync")
+                } else {
+                    view.quotaLabel = "Codex " + view.fallbackText
+                }
+            })
+            measureMainStep("render.ax-help", { view.setAccessibilityHelp(detail.map { $0 + "\n" + help } ?? help) })
         }
-        updateSetup()
+        updateMenuBarReading()
+        updateSetup(reading: reading, renderedAt: now)
+        if previousSizes != view.fittingSizes { refreshPresentationLayout() }
+    }
+
+    private func refreshPresentationLayout() {
+        if !isAutomaticallyAligned, let size = view.fittingSizes.first, size != panel.frame.size {
+            let frame = panel.frame
+            panel.setFrame(NSRect(x: frame.maxX - size.width, y: frame.midY - size.height / 2,
+                                  width: size.width, height: size.height), display: true)
+        }
+        suppressPlacementQuotaHints = true
+        requestPlacement()
     }
 
     func applicationWillTerminate(_ notification: Notification) { quotaFeed.stop() }
@@ -1012,10 +1894,25 @@ final class QuotaController: NSObject, NSApplicationDelegate {
 @main
 struct QuotaOverlayApp {
     static func main() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        if QuotaFirstOpen.acknowledgeIfRequested(in: QuotaAppearance.url.deletingLastPathComponent(), at: Bundle.main.bundleURL,
+                                                installedApp: home.appendingPathComponent("Applications/Codex Quota Overlay.app"),
+                                                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                                                arguments: CommandLine.arguments) { return }
+        let instance: OverlayInstance?
+        do {
+            instance = quotaPreview ? nil : try OverlayInstance(in: QuotaAppearance.url.deletingLastPathComponent())
+        } catch OverlayInstance.Status.alreadyRunning {
+            DiagnosticLog(subsystem: "com.wingsthy.codex.quotaoverlay", category: "startup").notice("Overlay instance: duplicate-blocked")
+            return
+        } catch {
+            DiagnosticLog(subsystem: "com.wingsthy.codex.quotaoverlay", category: "startup").error("Overlay instance: lock-unavailable")
+            exit(EXIT_FAILURE)
+        }
         let app = NSApplication.shared
         let controller = QuotaController()
         app.delegate = controller
         app.run()
-        withExtendedLifetime(controller) {}
+        withExtendedLifetime((controller, instance)) {}
     }
 }

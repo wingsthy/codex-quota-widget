@@ -3,39 +3,66 @@ import AppKit
 @main
 struct QuotaInstaller {
     static func main() {
+        let language = QuotaLanguage.system
         let payload = Bundle.main.resourceURL!.appendingPathComponent("Payload/Codex Quota Overlay.app")
         let installation = UserInstallation(home: FileManager.default.homeDirectoryForCurrentUser, manageService: true)
         let arguments = CommandLine.arguments
-        var selectedCLI: String?
+        if arguments.contains("--uninstall") {
+            guard arguments.count == 2 else { exit(2) }
+            do { try installation.uninstall(); print(language.text("额度圆环及其登录启动项已移除。", "Removed the quota indicator and its login entry.")) }
+            catch { fputs(language.message(for: error) + "\n", stderr); exit(1) }
+            return
+        }
+        let modeFlags = ["--codex", "--standalone-cli", "--desktop-cli"].filter { arguments.contains($0) }
+        guard modeFlags.count <= 1 else {
+            fputs(language.text("请只指定一种 CLI 来源。\n", "Specify only one CLI source.\n"), stderr)
+            exit(2)
+        }
+        let selection: CodexCLISelection
         if let index = arguments.firstIndex(of: "--codex") {
             guard arguments.indices.contains(index + 1), arguments[index + 1].hasPrefix("/") else {
-                fputs("请为 --codex 提供 codex 可执行文件的绝对路径。\n", stderr)
+                fputs(language.text("请为 --codex 提供 codex 可执行文件的绝对路径。\n", "Provide an absolute path to the codex executable for --codex.\n"), stderr)
                 exit(2)
             }
-            selectedCLI = arguments[index + 1]
+            selection = .custom(arguments[index + 1])
+        } else if modeFlags.first == "--desktop-cli" {
+            selection = .desktop
+        } else if modeFlags.first == "--standalone-cli" {
+            selection = .standalone
+        } else {
+            selection = .automatic
         }
         if arguments.contains("--verify") {
-            do { try UserInstallation.verify(payload, against: FileManager.default.fileExists(atPath: installation.app.path) ? installation.app : nil); print("安装内容和更新签名验证通过") }
-            catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
+            do { try UserInstallation.verify(payload, against: FileManager.default.fileExists(atPath: installation.app.path) ? installation.app : nil); print(language.text("安装内容和更新签名验证通过", "Installer payload and update signature verified.")) }
+            catch { fputs("\(language.message(for: error))\n", stderr); exit(1) }
+            return
+        }
+        if arguments.contains("--recover") {
+            do {
+                print(try installation.recoverInterrupted(payload: payload).message(in: language))
+            } catch { fputs("\(language.message(for: error))\n", stderr); exit(1) }
             return
         }
         if arguments.contains("--check-cli") {
             do {
-                try installation.checkCLI(selectedCLI: selectedCLI)
-                print("Codex CLI 和 ChatGPT 登录检查通过")
-            } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
+                let source = try installation.checkCLI(selection: selection)
+                print(source.label(in: language) + language.text(" · ChatGPT 已登录", " · Signed in with ChatGPT"))
+            } catch { fputs("\(language.message(for: error))\n", stderr); exit(1) }
             return
         }
         if arguments.contains("--install") {
             do {
-                let backup = try installation.install(payload: payload, selectedCLI: selectedCLI)
+                let result = try installation.install(payload: payload, selection: selection)
                 print("Installed: \(installation.app.path)")
-                if let backup { print("Previous app retained: \(backup.path)") }
-            } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
+                if let backup = result.backup { print("Previous app retained: \(backup.path)") }
+                print(result.source.label(in: language) + language.text(" · ChatGPT 已登录", " · Signed in with ChatGPT"))
+                if let status = result.status { print(status.message(in: language)) }
+                if let warning = result.maintenanceWarning { print(warning.displayed(in: language)) }
+            } catch { fputs("\(language.message(for: error))\n", stderr); exit(1) }
             return
         }
         let app = NSApplication.shared
-        let delegate = InstallerDelegate(payload: payload, installation: installation, selectedCLI: selectedCLI)
+        let delegate = InstallerDelegate(payload: payload, installation: installation, initialSelection: selection, language: language)
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         withExtendedLifetime(delegate) { app.run() }
@@ -46,42 +73,84 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     let payload: URL
     let installation: UserInstallation
     var window: NSWindow!
-    var installing = false
-    var selectedCLI: String?
-    let status = NSTextField(wrappingLabelWithString: "")
-    let selection = NSTextField(labelWithString: "自动查找 Codex CLI")
-    let choose = NSButton(title: "选择 Codex CLI…", target: nil, action: nil)
-    let cliHelp = NSButton(title: "CLI 安装帮助", target: nil, action: nil)
-    let install = NSButton(title: "检查并安装", target: nil, action: nil)
+    private var busy = false
+    private let initialSelection: CodexCLISelection
+    private let language: QuotaLanguage
+    private var customCLI: String?
+    private let status = NSTextView()
+    let sourceMenu = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let choose = NSButton()
+    private let check = NSButton()
+    private let cliHelp = NSButton()
+    private let install = NSButton()
+    private let openIndicator = NSButton()
+    private let cancelInstall = NSButton()
+    private var firstOpenRequest: (app: URL, token: UUID, cancel: DispatchSemaphore)?
 
-    init(payload: URL, installation: UserInstallation, selectedCLI: String?) {
-        self.payload = payload; self.installation = installation
-        self.selectedCLI = selectedCLI
+    init(payload: URL, installation: UserInstallation, initialSelection: CodexCLISelection, language: QuotaLanguage) {
+        self.payload = payload
+        self.installation = installation
+        self.initialSelection = initialSelection
+        self.language = language
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 390), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "安装 Codex 额度圆环"
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 400), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = language.text("安装 Codex 额度圆环", "Install Codex Quota Overlay")
         window.isReleasedWhenClosed = false
-        let title = NSTextField(labelWithString: "Codex 额度圆环")
+        let title = NSTextField(labelWithString: language.text("Codex 额度圆环", "Codex Quota Overlay"))
         title.font = .systemFont(ofSize: 24, weight: .semibold)
-        let detail = NSTextField(wrappingLabelWithString: "自签名 Beta · Apple 芯片 · macOS 13+ · 未公证\n\n安装到 ~/Applications，并设置当前用户登录启动。\n内置私有 Python，首次使用需允许辅助功能。\n支持独立 CLI 或桌面 App 自带的 Codex，安装前检查 ChatGPT 登录。")
+        let detail = NSTextField(wrappingLabelWithString: language.text("自签名 Beta · Apple 芯片 · macOS 13+ · 未公证\n\n安装到 ~/Applications，并设置当前用户登录启动。\n内置私有 Python。要在输入框旁显示圆环，请允许辅助功能。\n安装器会检查所选 Codex CLI 的 ChatGPT 登录状态。", "Self-signed Beta · Apple silicon · macOS 13+ · Not notarized\n\nInstalls in ~/Applications and starts at login. Python is included.\nAllow Accessibility access to place the indicator next to the Codex composer.\nThe installer checks ChatGPT sign-in for the selected Codex CLI."))
         detail.font = .systemFont(ofSize: 13)
         detail.textColor = .secondaryLabelColor
+        install.title = language.text("检查并安装", "Check and install")
+        check.title = language.text("检查登录", "Check sign-in")
+        choose.title = language.text("选择 Codex CLI…", "Select Codex CLI…")
+        cliHelp.title = language.text("CLI 安装帮助", "CLI help")
         install.target = self; install.action = #selector(performInstall)
         install.bezelStyle = .rounded; install.keyEquivalent = "\r"
         choose.target = self; choose.action = #selector(chooseCLI)
         choose.bezelStyle = .rounded
+        check.target = self; check.action = #selector(checkLogin)
+        check.bezelStyle = .rounded
         cliHelp.target = self; cliHelp.action = #selector(openCLIHelp)
         cliHelp.bezelStyle = .rounded
-        selection.lineBreakMode = .byTruncatingMiddle
-        selection.font = .systemFont(ofSize: 12)
-        updateCLISelection()
+        sourceMenu.addItems(withTitles: [language.text("自动选择（优先沿用上次配置）", "Automatic (reuse previous settings)"), language.text("独立 CLI（默认账号目录）", "Standalone CLI (default account directory)"), language.text("客户端内置 CLI（默认账号目录）", "Bundled CLI (default account directory)")])
+        sourceMenu.target = self
+        sourceMenu.action = #selector(sourceChanged)
+        switch initialSelection {
+        case .automatic: sourceMenu.selectItem(at: 0)
+        case .standalone: sourceMenu.selectItem(at: 1)
+        case .desktop: sourceMenu.selectItem(at: 2)
+        case .custom(let path): selectCustomCLI(path)
+        }
+        let sourceLabel = NSTextField(labelWithString: language.text("CLI 来源", "CLI source"))
+        let sources = NSStackView(views: [sourceLabel, sourceMenu])
+        sources.alignment = .centerY
+        sources.spacing = 8
         status.font = .systemFont(ofSize: 12)
-        status.maximumNumberOfLines = 4
-        let actions = NSStackView(views: [install, choose, cliHelp])
+        status.isEditable = false
+        status.isSelectable = true
+        status.drawsBackground = false
+        status.isVerticallyResizable = true
+        status.autoresizingMask = [.width]
+        status.textContainer?.widthTracksTextView = true
+        let statusScroll = NSScrollView()
+        statusScroll.drawsBackground = false
+        statusScroll.hasVerticalScroller = true
+        statusScroll.documentView = status
+        openIndicator.title = language.text("打开额度圆环", "Open quota indicator")
+        openIndicator.bezelStyle = .rounded
+        openIndicator.target = self
+        openIndicator.action = #selector(openForApproval)
+        cancelInstall.title = language.text("取消安装", "Cancel installation")
+        cancelInstall.bezelStyle = .rounded
+        cancelInstall.target = self
+        cancelInstall.action = #selector(cancelFirstOpen)
+        let actions = NSStackView(views: [install, check, choose, cliHelp, openIndicator, cancelInstall])
         actions.spacing = 8
-        let stack = NSStackView(views: [title, detail, selection, actions, status])
+        showFirstOpenActions(false)
+        let stack = NSStackView(views: [title, detail, sources, actions, statusScroll])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 18
         stack.translatesAutoresizingMaskIntoConstraints = false
         window.contentView!.addSubview(stack)
@@ -90,16 +159,71 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
             stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -28),
             stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 28),
             detail.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            selection.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            status.widthAnchor.constraint(equalTo: stack.widthAnchor)
+            stack.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor, constant: -24),
+            statusScroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            statusScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 72)
         ])
         window.center(); window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        recoverInterruptedInstallation()
     }
 
-    private func updateCLISelection() {
-        selection.stringValue = selectedCLI ?? "自动查找 Codex CLI"
-        selection.toolTip = selectedCLI
+    private func recoverInterruptedInstallation() {
+        guard installation.hasInterruptedInstallation else { return }
+        setBusy(true)
+        showStatus(language.text("正在恢复上次中断的安装…", "Recovering the interrupted installation…"))
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let result = Result { try installation.recoverInterrupted(payload: payload) }
+            DispatchQueue.main.async { [self] in
+                setBusy(false)
+                switch result {
+                case .success(.none): showStatus("")
+                case .success(let recovery): showStatus(recovery.message(in: language))
+                case .failure(let error): showStatus(language.message(for: error))
+                }
+            }
+        }
+    }
+
+    private var selectedSource: CodexCLISelection {
+        switch sourceMenu.indexOfSelectedItem {
+        case 1: return .standalone
+        case 2: return .desktop
+        case 3: return customCLI.map(CodexCLISelection.custom) ?? .automatic
+        default: return .automatic
+        }
+    }
+
+    private func selectCustomCLI(_ path: String) {
+        customCLI = path
+        if sourceMenu.numberOfItems == 3 { sourceMenu.addItem(withTitle: language.text("自选 CLI", "Selected CLI")) }
+        sourceMenu.selectItem(at: 3)
+        sourceChanged()
+    }
+
+    @objc private func sourceChanged() {
+        sourceMenu.toolTip = sourceMenu.indexOfSelectedItem == 3 ? customCLI : nil
+        showStatus("")
+    }
+
+    private func showStatus(_ message: String) {
+        status.string = message
+        status.scrollRangeToVisible(NSRange(location: 0, length: 0))
+    }
+
+    private func setBusy(_ value: Bool) {
+        busy = value
+        window.standardWindowButton(.closeButton)?.isEnabled = !value
+        install.isEnabled = !value
+        check.isEnabled = !value
+        choose.isEnabled = !value
+        sourceMenu.isEnabled = !value
+    }
+
+    private func showFirstOpenActions(_ visible: Bool) {
+        for control in [install, check, choose, cliHelp] { control.isHidden = visible }
+        openIndicator.isHidden = !visible
+        cancelInstall.isHidden = !visible
     }
 
     @objc func openCLIHelp() {
@@ -108,50 +232,108 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
 
     @objc func chooseCLI() {
         let panel = NSOpenPanel()
-        panel.message = "选择 codex 可执行文件。可在终端运行 command -v codex 查看路径。"
-        panel.prompt = "选择"
+        panel.message = language.text("选择 codex 可执行文件。可在终端运行 command -v codex 查看路径。", "Choose the codex executable. To locate it, run command -v codex in Terminal.")
+        panel.prompt = language.text("选择", "Select")
         panel.canChooseDirectories = false
         panel.showsHiddenFiles = true
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let self, let url = panel.url else { return }
-            self.selectedCLI = url.path
-            self.updateCLISelection()
-            self.status.stringValue = ""
-            self.status.toolTip = nil
+            self.selectCustomCLI(url.path)
+        }
+    }
+
+    @objc private func checkLogin() {
+        guard !busy else { return }
+        let selection = selectedSource
+        setBusy(true)
+        showStatus(language.text("正在检查 Codex CLI 和登录…", "Checking the Codex CLI and sign-in…"))
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let result = Result { try installation.checkCLI(selection: selection) }
+            DispatchQueue.main.async { [self] in
+                setBusy(false)
+                switch result {
+                case .success(let source): showStatus(source.label(in: language) + language.text(" · ChatGPT 已登录", " · Signed in with ChatGPT"))
+                case .failure(let error): showStatus(language.message(for: error))
+                }
+            }
         }
     }
 
     @objc func performInstall() {
-        installing = true
-        window.standardWindowButton(.closeButton)?.isEnabled = false
-        install.isEnabled = false
-        choose.isEnabled = false
-        status.stringValue = "正在检查 Codex CLI、登录和应用签名…"
-        status.toolTip = nil
-        let selectedCLI = self.selectedCLI
+        guard !busy else { return }
+        let selection = selectedSource
+        setBusy(true)
+        showStatus(language.text("正在检查 Codex CLI、登录和应用签名…", "Checking the Codex CLI, sign-in, and app signature…"))
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let result = Result { try installation.install(payload: payload, selectedCLI: selectedCLI) }
+            let result = Result { try installation.install(payload: payload, selection: selection, firstOpen: awaitFirstOpen) }
             DispatchQueue.main.async { [self] in
-                installing = false
-                window.standardWindowButton(.closeButton)?.isEnabled = true
+                firstOpenRequest = nil
+                showFirstOpenActions(false)
+                setBusy(false)
                 switch result {
-                case .success(let backup):
-                    if backup == nil {
-                        status.stringValue = "安装完成。请在「Codex 额度圆环设置」中完成授权并确认圆环已显示。"
-                        install.title = "打开设置窗口"
-                        install.action = #selector(openSetup)
-                        install.isEnabled = true
-                    } else {
-                        status.stringValue = "更新完成。打开 Codex 主会话即可查看额度圆环。"
-                        install.title = "已安装"
-                    }
+                case .success(let installed):
+                    check.isEnabled = false
+                    choose.isEnabled = false
+                    sourceMenu.isEnabled = false
+                    let source = language.text("额度来源 ", "Quota source ") + installed.source.label(in: language)
+                    let result = installed.status?.message(in: language) ?? language.text("组件已完成安装。", "The indicator was installed.")
+                    showStatus([source, result, installed.status?.detail(in: language), installed.maintenanceWarning?.displayed(in: language)].compactMap { $0 }.joined(separator: "\n"))
+                    install.title = language.text("查看显示状态", "Show status")
+                    install.action = #selector(openSetup)
                 case .failure(let error):
-                    status.stringValue = error.localizedDescription; status.toolTip = error.localizedDescription
-                    install.isEnabled = true
-                    choose.isEnabled = true
+                    showStatus(language.message(for: error))
                 }
             }
         }
+    }
+
+    private func awaitFirstOpen(at app: URL, token: UUID, confirmed: () throws -> Bool) throws {
+        let cancel = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async { [self] in
+            firstOpenRequest = (app, token, cancel)
+            showFirstOpenActions(true)
+            openIndicator.isEnabled = true
+            openForApproval()
+        }
+        let deadline = DispatchTime.now() + .seconds(180)
+        while DispatchTime.now() < deadline {
+            if try confirmed() {
+                DispatchQueue.main.async { [self] in
+                    firstOpenRequest = nil
+                    showFirstOpenActions(false)
+                    showStatus(language.text("已确认首次打开，正在验证组件启动…", "First open confirmed. Verifying indicator startup…"))
+                }
+                return
+            }
+            if cancel.wait(timeout: min(deadline, .now() + .milliseconds(250))) == .success {
+                throw InstallFailure("已取消首次打开。", "First open was cancelled.")
+            }
+        }
+        throw InstallFailure("等待首次打开超时。请再次选择「检查并安装」。", "First open timed out. Choose Check and install to try again.")
+    }
+
+    @objc private func openForApproval() {
+        guard let request = firstOpenRequest, openIndicator.isEnabled else { return }
+        openIndicator.isEnabled = false
+        showStatus(language.text("等待 macOS 确认首次打开。若系统提示无法验证，在核对来源后打开「系统设置 → 隐私与安全性」，查看是否有「仍要打开」。确认后可回到此处再点「打开额度圆环」。如系统提示已损坏或有害，请取消安装。",
+                                 "Waiting for macOS to confirm the first open. If macOS can’t verify the app, confirm its source, then check System Settings → Privacy & Security for Open Anyway. After confirming, return here and select Open quota indicator again. Cancel the installation if macOS says the app is damaged or harmful."))
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.arguments = [QuotaFirstOpen.argument(for: request.token)]
+        configuration.addsToRecentItems = false
+        configuration.allowsRunningApplicationSubstitution = false
+        NSWorkspace.shared.openApplication(at: request.app, configuration: configuration)
+        // Launch Services may defer its callback until the system prompt closes.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
+            guard let self, self.firstOpenRequest?.cancel === request.cancel else { return }
+            self.openIndicator.isEnabled = true
+        }
+    }
+
+    @objc private func cancelFirstOpen() {
+        firstOpenRequest?.cancel.signal()
+        firstOpenRequest = nil
+        showFirstOpenActions(false)
+        showStatus(language.text("正在撤销本次安装…", "Rolling back the installation…"))
     }
 
     @objc private func openSetup() {
@@ -160,13 +342,14 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.openApplication(at: installation.app, configuration: configuration) { [weak self] _, error in
             if error != nil {
                 DispatchQueue.main.async {
-                    self?.status.stringValue = "无法打开设置窗口。请从 ~/Applications 打开「Codex 额度圆环」，并查看系统是否提示允许打开。"
+                    guard let self else { return }
+                    self.showStatus(self.language.text("无法打开显示状态。请从 ~/Applications 打开「Codex 额度圆环」，并查看系统是否提示允许打开。", "Could not open the status window. Open Codex Quota Overlay from ~/Applications and follow any macOS prompts."))
                 }
             }
         }
     }
 
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { installing ? .terminateCancel : .terminateNow }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { busy ? .terminateCancel : .terminateNow }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

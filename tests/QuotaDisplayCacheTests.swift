@@ -23,7 +23,7 @@ struct QuotaDisplayCacheTests {
         let zero = get(snapshot(0), now: 6)
         precondition(!zero.reused && zero.entries[0].percentText == "0%")
         let missing = get(snapshot(nil), now: 6)
-        precondition(!missing.reused && missing.entries[0].percentText == "--%")
+        precondition(!missing.reused && missing.entries[0].percentText == "未知")
         let atReset = get(snapshot(nil), now: 100)
         precondition(!atReset.reused && atReset.entries[0].resetText == "待刷新")
         precondition(get(snapshot(nil), now: 101).reused)
