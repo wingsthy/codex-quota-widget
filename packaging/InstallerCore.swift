@@ -297,6 +297,13 @@ struct UserInstallation {
         previousAgent(data)?["EnvironmentVariables"] as? [String: String] ?? [:]
     }
 
+    var packagedDefaultSelection: CodexCLISelection {
+        if fm.fileExists(atPath: app.path) || fm.fileExists(atPath: agent.path) || hasInterruptedInstallation {
+            return .automatic
+        }
+        return .desktop
+    }
+
     private func checkedCLI(selection: CodexCLISelection, previous: [String: String], firstInstall: Bool) throws -> CodexCLIConfiguration {
         var saved = previous
         if let account = source?.accountDirectory { saved["CODEX_HOME"] = account }
@@ -326,10 +333,10 @@ struct UserInstallation {
     }
 
     @discardableResult
-    func checkCLI(selection: CodexCLISelection = .automatic) throws -> CodexCLIConfiguration.Source {
+    func checkCLI(selection: CodexCLISelection? = nil) throws -> CodexCLIConfiguration.Source {
         let previous = try readInstalledFile(agent, limit: 64 * 1024)
         let fresh = !fm.fileExists(atPath: app.path)
-        return try checkedCLI(selection: selection, previous: readerEnvironment(in: previous?.data), firstInstall: fresh).source
+        return try checkedCLI(selection: selection ?? packagedDefaultSelection, previous: readerEnvironment(in: previous?.data), firstInstall: fresh).source
     }
 
     private func agentData(environment: [String: String], firstInstall: Bool, token: UUID, loginStartup: Bool) throws -> Data {
@@ -801,7 +808,7 @@ struct UserInstallation {
 
     /// All verification and staging finish before stopping the current component.
     /// Settings, credentials, Signing and TCC are never changed.
-    func install(payload: URL, selection: CodexCLISelection = .automatic, serviceOverride: InstallationService? = nil,
+    func install(payload: URL, selection: CodexCLISelection? = nil, serviceOverride: InstallationService? = nil,
                  startupTimeout: TimeInterval = 8, firstOpen: ((URL, UUID, () throws -> Bool) throws -> Void)? = nil,
                  fault: ((InstallationStage) throws -> Void)? = nil) throws -> InstallationResult {
         let lock = try QuotaInstallLock(in: support)
@@ -814,7 +821,7 @@ struct UserInstallation {
         let oldAppDirectory = oldApp == nil ? nil : BackupDirectory(at: app)
         let oldAgent = try readInstalledFile(agent, limit: 64 * 1024)
         let previousEnvironment = readerEnvironment(in: oldAgent?.data)
-        let cli = try checkedCLI(selection: selection, previous: previousEnvironment, firstInstall: oldApp == nil)
+        let cli = try checkedCLI(selection: selection ?? packagedDefaultSelection, previous: previousEnvironment, firstInstall: oldApp == nil)
         var environment = cli.environment
         if let source {
             let savedPython = previousEnvironment["CODEX_QUOTA_PYTHON"]
@@ -858,8 +865,8 @@ struct UserInstallation {
             needsFirstOpen = false
         }
         if needsFirstOpen && firstOpen == nil {
-            throw InstallFailure("此安装包需要 macOS 首次打开确认。请打开图形安装器，选择「检查并安装」。",
-                                 "This copy requires macOS first-open approval. Open the graphical installer and choose Check and install.")
+            throw InstallFailure("此安装包需要 macOS 首次打开确认。请打开图形安装器并点击安装按钮。",
+                                 "This copy requires macOS first-open approval. Open the graphical installer and click the install button.")
         }
 
         let plistBackup = savedAgent(token)

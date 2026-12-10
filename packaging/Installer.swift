@@ -18,7 +18,7 @@ struct QuotaInstaller {
             fputs(language.text("请只指定一种 CLI 来源。\n", "Specify only one CLI source.\n"), stderr)
             exit(2)
         }
-        let selection: CodexCLISelection
+        let selection: CodexCLISelection?
         if let index = arguments.firstIndex(of: "--codex") {
             guard arguments.indices.contains(index + 1), arguments[index + 1].hasPrefix("/") else {
                 fputs(language.text("请为 --codex 提供 codex 可执行文件的绝对路径。\n", "Provide an absolute path to the codex executable for --codex.\n"), stderr)
@@ -30,7 +30,7 @@ struct QuotaInstaller {
         } else if modeFlags.first == "--standalone-cli" {
             selection = .standalone
         } else {
-            selection = .automatic
+            selection = nil
         }
         if arguments.contains("--verify") {
             do { try UserInstallation.verify(payload, against: FileManager.default.fileExists(atPath: installation.app.path) ? installation.app : nil); print(language.text("安装内容和更新签名验证通过", "Installer payload and update signature verified.")) }
@@ -74,11 +74,13 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     let installation: UserInstallation
     var window: NSWindow!
     private var busy = false
-    private let initialSelection: CodexCLISelection
+    private let initialSelection: CodexCLISelection?
     private let language: QuotaLanguage
     private var customCLI: String?
     private let status = NSTextView()
     let sourceMenu = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let options = NSButton()
+    private let sourceOptions = NSStackView()
     private let choose = NSButton()
     private let check = NSButton()
     private let cliHelp = NSButton()
@@ -87,7 +89,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     private let cancelInstall = NSButton()
     private var firstOpenRequest: (app: URL, token: UUID, cancel: DispatchSemaphore)?
 
-    init(payload: URL, installation: UserInstallation, initialSelection: CodexCLISelection, language: QuotaLanguage) {
+    init(payload: URL, installation: UserInstallation, initialSelection: CodexCLISelection?, language: QuotaLanguage) {
         self.payload = payload
         self.installation = installation
         self.initialSelection = initialSelection
@@ -95,15 +97,19 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 400), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 430), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = language.text("安装 Codex 额度圆环", "Install Codex Quota Overlay")
         window.isReleasedWhenClosed = false
         let title = NSTextField(labelWithString: language.text("Codex 额度圆环", "Codex Quota Overlay"))
         title.font = .systemFont(ofSize: 24, weight: .semibold)
-        let detail = NSTextField(wrappingLabelWithString: language.text("自签名 Beta · Apple 芯片 · macOS 13+ · 未公证\n\n安装到 ~/Applications，并设置当前用户登录启动。\n内置私有 Python。要在输入框旁显示圆环，请允许辅助功能。\n安装器会检查所选 Codex CLI 的登录状态。", "Self-signed Beta · Apple silicon · macOS 13+ · Not notarized\n\nInstalls in ~/Applications and starts at login. Python is included.\nAllow Accessibility access to place the indicator next to the Codex composer.\nThe installer checks sign-in for the selected Codex CLI."))
+        let detail = NSTextField(wrappingLabelWithString: language.text("自签名 Beta · Apple 芯片 · macOS 13+ · 未公证\n\n安装到 ~/Applications，并设置当前用户登录启动。\n内置私有 Python。要在输入框旁显示圆环，请允许辅助功能。\n安装时会自动检查 Codex 登录状态。", "Self-signed Beta · Apple silicon · macOS 13+ · Not notarized\n\nInstalls in ~/Applications and starts at login. Python is included.\nAllow Accessibility access to place the indicator next to the Codex composer.\nSign-in is checked during installation."))
         detail.font = .systemFont(ofSize: 13)
         detail.textColor = .secondaryLabelColor
-        install.title = language.text("检查并安装", "Check and install")
+        options.title = language.text("其他安装方式", "Other installation options")
+        options.bezelStyle = .rounded
+        options.setButtonType(.pushOnPushOff)
+        options.target = self
+        options.action = #selector(toggleOptions)
         check.title = language.text("检查登录", "Check sign-in")
         choose.title = language.text("选择 Codex CLI…", "Select Codex CLI…")
         cliHelp.title = language.text("CLI 安装帮助", "CLI help")
@@ -118,7 +124,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         sourceMenu.addItems(withTitles: [language.text("自动选择（优先沿用上次配置）", "Automatic (reuse previous settings)"), language.text("独立 CLI（默认账号目录）", "Standalone CLI (default account directory)"), language.text("客户端内置 CLI（默认账号目录）", "Bundled CLI (default account directory)")])
         sourceMenu.target = self
         sourceMenu.action = #selector(sourceChanged)
-        switch initialSelection {
+        switch initialSelection ?? installation.packagedDefaultSelection {
         case .automatic: sourceMenu.selectItem(at: 0)
         case .standalone: sourceMenu.selectItem(at: 1)
         case .desktop: sourceMenu.selectItem(at: 2)
@@ -147,10 +153,17 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         cancelInstall.bezelStyle = .rounded
         cancelInstall.target = self
         cancelInstall.action = #selector(cancelFirstOpen)
-        let actions = NSStackView(views: [install, check, choose, cliHelp, openIndicator, cancelInstall])
+        let advancedActions = NSStackView(views: [check, choose, cliHelp])
+        sourceOptions.orientation = .vertical
+        sourceOptions.alignment = .leading
+        sourceOptions.addArrangedSubview(sources)
+        sourceOptions.addArrangedSubview(advancedActions)
+        options.state = initialSelection == nil ? .off : .on
+        updateSourceControls()
+        let actions = NSStackView(views: [install, options, openIndicator, cancelInstall])
         actions.spacing = 8
         showFirstOpenActions(false)
-        let stack = NSStackView(views: [title, detail, sources, actions, statusScroll])
+        let stack = NSStackView(views: [title, detail, actions, sourceOptions, statusScroll])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 18
         stack.translatesAutoresizingMaskIntoConstraints = false
         window.contentView!.addSubview(stack)
@@ -178,14 +191,31 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
                 setBusy(false)
                 switch result {
                 case .success(.none): showStatus("")
-                case .success(let recovery): showStatus(recovery.message(in: language))
+                case .success(let recovery): updateSourceControls(); showStatus(recovery.message(in: language))
                 case .failure(let error): showStatus(language.message(for: error))
                 }
             }
         }
     }
 
-    private var selectedSource: CodexCLISelection {
+    @objc private func toggleOptions() {
+        updateSourceControls()
+        showStatus("")
+    }
+
+    private func updateSourceControls() {
+        sourceOptions.isHidden = options.state == .off
+        if options.state == .off {
+            install.title = installation.packagedDefaultSelection == .desktop
+                ? language.text("使用 Codex 桌面版安装", "Install with Codex Desktop")
+                : language.text("沿用现有配置升级", "Update using existing settings")
+        } else {
+            install.title = language.text("检查并安装", "Check and install")
+        }
+    }
+
+    private var selectedSource: CodexCLISelection? {
+        guard options.state == .on else { return nil }
         switch sourceMenu.indexOfSelectedItem {
         case 1: return .standalone
         case 2: return .desktop
@@ -214,6 +244,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     private func setBusy(_ value: Bool) {
         busy = value
         window.standardWindowButton(.closeButton)?.isEnabled = !value
+        options.isEnabled = !value
         install.isEnabled = !value
         check.isEnabled = !value
         choose.isEnabled = !value
@@ -221,7 +252,9 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showFirstOpenActions(_ visible: Bool) {
-        for control in [install, check, choose, cliHelp] { control.isHidden = visible }
+        install.isHidden = visible
+        options.isHidden = visible
+        sourceOptions.isHidden = visible || options.state == .off
         openIndicator.isHidden = !visible
         cancelInstall.isHidden = !visible
     }
@@ -272,6 +305,8 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
                 setBusy(false)
                 switch result {
                 case .success(let installed):
+                    options.isHidden = true
+                    sourceOptions.isHidden = true
                     check.isEnabled = false
                     choose.isEnabled = false
                     sourceMenu.isEnabled = false
@@ -309,7 +344,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
                 throw InstallFailure("已取消首次打开。", "First open was cancelled.")
             }
         }
-        throw InstallFailure("等待首次打开超时。请再次选择「检查并安装」。", "First open timed out. Choose Check and install to try again.")
+        throw InstallFailure("等待首次打开超时。请再次点击安装按钮。", "First open timed out. Click the install button to try again.")
     }
 
     @objc private func openForApproval() {

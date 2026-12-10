@@ -13,12 +13,12 @@ macOS 上的独立额度覆盖组件：在 Codex 主会话输入框旁显示当�
 在 [GitHub Releases](https://github.com/wingsthy/codex-quota-widget/releases) 下载 Apple 芯片自签名 Beta DMG 和同名 `.sha256` 文件。在下载目录用 `shasum -a 256 -c <校验文件名>` 核对安装包。
 
 1. **首次打开安装器。** 打开 DMG 并运行 **Install Codex Quota.app**。如果 macOS 提示无法验证开发者或无法检查软件，先确认下载来源和校验值，再到「系统设置 → 隐私与安全性」查看是否有「仍要打开」。若提示 App 已损坏、含恶意软件，或系统未提供「仍要打开」，请停止打开。 [Apple 的首次打开步骤](https://support.apple.com/zh-cn/102445)
-2. **检查登录并安装。** 如果已在 Codex 桌面客户端登录，选择「客户端内置 CLI」。如果使用已登录 ChatGPT 的独立 Codex CLI，选择「独立 CLI」或通过「选择 Codex CLI…」指定可执行文件。点击「检查登录」，通过后再点「检查并安装」。组件装到 `~/Applications/Codex Quota Overlay.app`。如果安装器等待组件首次打开，请保留安装窗口，对组件完成系统确认后回到安装器点击「打开额度圆环」。
+2. **安装。** 首次打开直接点击「使用 Codex 桌面版安装」，安装器会检查桌面版登录。升级时点击「沿用现有配置升级」。需要独立 CLI 或自选路径时，展开「其他安装方式」。组件装到 `~/Applications/Codex Quota Overlay.app`。如果安装器等待组件首次打开，请保留安装窗口，对组件完成系统确认后回到安装器点击「打开额度圆环」。
 3. **选择显示方式。** 首次打开「圆环显示状态」时，可以选择「仅输入框」「仅菜单栏」或「输入框与菜单栏」。选择输入框显示时，点击「启用辅助功能…」或「打开系统设置…」。在「隐私与安全性」下找到「辅助功能」（macOS 27 起为「设备控制和数据访问」），允许「Codex 额度圆环」，再切回 Codex 主会话。仅菜单栏可直接查看额度。关掉窗口后，可在安装器中点击「查看显示状态」。
 
 - 包内提供私有 CPython。**使用安装包无需额外安装 Python、OpenSSL 3 或 Xcode Command Line Tools**。已登录 Codex 桌面客户端时，可用「客户端内置 CLI」检查登录，无需另装独立 CLI。也可以使用已登录 ChatGPT 的独立 Codex CLI。
 - 「检查登录」会按当前来源选择检查登录。点击「检查并安装」后，安装器会再次运行 `codex --version` 和 `codex login status`，确认通过后才安装。
-- 默认沿用已有 CLI 路径，支持 Codex 确认的 API Key 登录。首次安装先查找独立 CLI，路径包括 `~/.local/bin/codex`、`/opt/homebrew/bin/codex`、`/usr/local/bin/codex`。独立 CLI 缺失、未登录或使用 API Key 时，「自动选择」会查找并验证桌面客户端内置 CLI。独立 CLI 使用 API Key 且没有可读套餐的桌面来源时，可继续使用 API Key 模式。也可直接选择「客户端内置 CLI」并检查登录。
+- 首次安装默认使用桌面版。以下顺序适用于在「其他安装方式」里显式选择「自动选择」：先查找独立 CLI，路径包括 `~/.local/bin/codex`、`/opt/homebrew/bin/codex`、`/usr/local/bin/codex`。独立 CLI 缺失、未登录或使用 API Key 时，「自动选择」会查找并验证桌面客户端内置 CLI。独立 CLI 使用 API Key 且没有可读套餐的桌面来源时，可继续使用 API Key 模式。也可直接选择「客户端内置 CLI」并检查登录。
 - 通过 npm 安装的独立 CLI 需要 Node。1.6.59 起，安装器和额度组件都可查找 Homebrew 或 `/usr/local/bin` 中的 Node，即使独立 CLI 安装在 `~/.local/bin`。
 - 显式选择独立或内置 CLI 时使用默认账号目录。用自定义目录安装 CLI 时，可在终端运行 `command -v codex`，再点击「选择 Codex CLI…」指定可执行文件。两处都找不到时，点击「CLI 安装帮助」。
 - 私有 Python 通过 App 内绝对路径和 `-I -S -B` 启动，与用户的 Python、Conda、venv 和 shell 环境隔离。CLI 路径仅写入组件自己的启动配置。

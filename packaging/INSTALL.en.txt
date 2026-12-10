@@ -12,12 +12,11 @@ separate first-open prompts.
    reports damage or malware, or Open Anyway is unavailable, stop opening the app.
    Keep system-wide security checks enabled.
    See Apple’s guidance at https://support.apple.com/en-us/102445.
-2. Choose a Codex CLI and click Check sign-in. Use a CLI signed in with ChatGPT.
-   You can select the Codex CLI bundled with the desktop app, a standalone CLI,
-   or choose the executable yourself. On a first install, Automatic checks the
-   verified bundled CLI if the standalone CLI is missing, signed out, or using
-   an API key. The installer reuses saved settings during upgrades.
-3. Click Check and install. The indicator is installed in ~/Applications and
+2. Sign in to the Codex desktop app and click Install with Codex Desktop.
+   The installer checks sign-in for you. For an upgrade, click Update using
+   existing settings. To use a standalone CLI or a custom executable, expand
+   Other installation options.
+3. The indicator is installed in ~/Applications and
    registered to start at login. The package includes a private Python runtime.
    If the installer waits for first open, leave its window open. If macOS blocks
    the indicator, verify its source and check Privacy & Security for Open Anyway

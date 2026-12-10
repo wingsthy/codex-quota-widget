@@ -178,7 +178,7 @@ struct InstallerCoreTests {
         try FileManager.default.removeItem(at: movedDesktop)
 
         try executable(at: defaultCLI, script: loggedIn)
-        let initialSource = try backend.checkCLI()
+        let initialSource = try backend.checkCLI(selection: .automatic)
         precondition(initialSource == .standalone)
         let standaloneOnly = CodexCLIConfiguration(selection: .automatic, previous: [:],
                                                     standalone: { defaultCLI.path }, desktop: { preconditionFailure("No alternate source needed") })
@@ -383,6 +383,21 @@ struct InstallerCoreTests {
         try executable(at: standalone, script: fixture)
         try executable(at: desktop, script: fixture.replacingOccurrences(of: "echo 'Not logged in' >&2; exit 1",
                                                                           with: "echo 'Logged in using ChatGPT' >&2"))
+        let installation = UserInstallation(home: directory, manageService: false)
+        precondition(installation.packagedDefaultSelection == .desktop)
+        let selected = try CodexCLIConfiguration.checked(selection: installation.packagedDefaultSelection, previous: [:],
+            allowBundledFallback: true, standalone: { preconditionFailure("Desktop install must not probe standalone") },
+            desktop: { desktop.path })
+        precondition(selected.source == .desktop)
+        let desktopSignedOut = standalone.path
+        expectFailure("请在 Codex 桌面客户端登录") {
+            _ = try CodexCLIConfiguration.checked(selection: installation.packagedDefaultSelection, previous: [:],
+                allowBundledFallback: true, standalone: { preconditionFailure("Do not switch logins on a desktop error") },
+                desktop: { desktopSignedOut })
+        }
+        try FileManager.default.createDirectory(at: installation.agent.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: installation.agent)
+        precondition(installation.packagedDefaultSelection == .automatic)
         let account = directory.appendingPathComponent("explicit-account").path
         let choice = CodexCLIConfiguration(selection: .standalone, previous: [:], standaloneAccount: account,
                                           standalone: { standalone.path }, desktop: { nil })

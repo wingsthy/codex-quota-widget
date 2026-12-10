@@ -14,15 +14,9 @@ shasum -a 256 -c，并传入校验文件名。
 请保持 macOS 的系统安全检查开启。
 Apple 打开软件的说明：https://support.apple.com/zh-cn/102445
 
-安装：打开 Install Codex Quota.app，选择额度来源。点击“检查登录”，
-通过后点击“检查并安装”。
-应用安装至 ~/Applications/Codex Quota Overlay.app，自动设置用户登录启动。
-已在 Codex 桌面客户端登录时，可选择“客户端内置 CLI”，无需另装独立 CLI。
-使用独立 Codex CLI 时，请用 ChatGPT 账号登录，再选择“独立 CLI”。
-首次安装时选择“自动选择”，如果独立 CLI 缺失、未登录或使用 API Key，
-安装器会验证并检查桌面版自带的 CLI。安装前可点击“检查登录”查看结果。
-显式选择独立或内置 CLI 时使用默认账号目录。
-CLI 安装在自定义目录时，可点击“选择 Codex CLI…”。
+安装：先在 Codex 桌面版登录，然后点击“使用 Codex 桌面版安装”。
+安装器会自动检查桌面版登录，安装至 ~/Applications 并设置当前用户登录启动。
+升级时点击“沿用现有配置升级”。需要独立 CLI 或自选路径时展开“其他安装方式”。
 两种 CLI 都找不到时，可点击“CLI 安装帮助”。
 升级默认沿用原 CLI 和 CODEX_HOME。安装过程不复制登录凭据。
 额度以所选 CLI 的登录为准。若桌面客户端和 CLI 分开登录，显示的额度可能属于不同账号。
