@@ -8,6 +8,14 @@ struct QuotaWindow: Decodable, Equatable {
     let resets_at: TimeInterval?
     private var observedReset = false
 
+    init(bucket: String, label: String?, window_minutes: Int?, remaining_percent: Int?, resets_at: TimeInterval?) {
+        self.bucket = bucket
+        self.label = label
+        self.window_minutes = window_minutes
+        self.remaining_percent = remaining_percent
+        self.resets_at = resets_at
+    }
+
     private enum CodingKeys: String, CodingKey {
         case bucket, label, window_minutes, remaining_percent, resets_at
     }
