@@ -67,7 +67,10 @@ struct FormatterTests {
         precondition(selection.indices(for: plus.windows, policy: .automatic, now: time) == [0])
         precondition(selection.indices(for: plus.windows, policy: .fiveHour, now: time) == [0],
                      "A fixed expired period must retain its identity")
-        precondition(selection.indices(for: [weekly], policy: .fiveHour, now: time) == [0])
+        precondition(selection.indices(for: [weekly], policy: .fiveHour, now: time).isEmpty)
+        precondition(selection.indices(for: [weekly, other], policy: .fiveHour, now: time).isEmpty)
+        precondition(selection.indices(for: [weekly, fiveHour], policy: .fiveHour, now: time) == [1])
+        precondition(QuotaFormatter.missingFiveHour(in: .chinese).labeledPercent == "5h —")
         precondition(selection.indices(for: [weekly, fiveHour], policy: .dual, now: time) == [1, 0])
         precondition(selection.indices(for: [fiveHour, weekly, other], policy: .lowest, now: time) == [1])
         let tied = QuotaWindow(bucket: weekly.bucket, label: nil, window_minutes: 300, remaining_percent: 64, resets_at: 200000)

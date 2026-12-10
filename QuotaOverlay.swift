@@ -1009,7 +1009,16 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         var checkingAccount = false
         switch current {
         case .available(let data, let usesCache):
-            snapshot = data
+            if preferences.policy == .fiveHour,
+               let first = data.windows.first, let index = data.windows.firstIndex(where: {
+                   $0.bucket == first.bucket && $0.window_minutes == 300
+               }), index != 0 {
+                var ordered = data.windows
+                ordered.insert(ordered.remove(at: index), at: 0)
+                snapshot = data.replacingWindows(ordered)
+            } else {
+                snapshot = data
+            }
             cached = usesCache
             failure = usesCache ? quotaReading.failure?.presentation(in: language)?.detail : nil
         case .waiting, .checkingAccount:
@@ -1871,13 +1880,15 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                 displayCache.entries(data, now: now, dateStyle: preferences.dateStyle, language: language)
             })
             let indices = periodSelection.indices(for: data.windows, policy: preferences.policy, now: now)
+            let selected = indices.isEmpty && preferences.policy == .fiveHour
+                ? [QuotaFormatter.missingFiveHour(in: language)] : indices.map { display.entries[$0] }
             measureMainStep(display.reused ? "render.assign.cached-format" : "render.assign.new-format", {
-                view.entries = indices.map { display.entries[$0] }
+                view.entries = selected
                 view.cachedReading = cached
-                if indices.isEmpty { view.fallbackText = language.text("等待更新…", "Awaiting update…") }
+                if selected.isEmpty { view.fallbackText = language.text("等待更新…", "Awaiting update…") }
             })
             measureMainStep("render.ax-label", {
-                let label = indices.isEmpty ? language.text("等待更新…", "Awaiting update…") : indices.map { display.entries[$0].titleText }.joined(separator: " | ")
+                let label = selected.isEmpty ? language.text("等待更新…", "Awaiting update…") : selected.map(\.titleText).joined(separator: " | ")
                 view.quotaLabel = cached ? language.text("上次读取的额度，正在重试。", "Last quota reading. Retrying. ") + label : label
             })
             let updated = measureMainStep("render.date", {

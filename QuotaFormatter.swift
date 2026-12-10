@@ -203,7 +203,7 @@ struct QuotaPeriodSelection {
         let indices: [Int]
         switch policy {
         case .automatic: indices = [0]
-        case .fiveHour: indices = [fiveHour ?? 0]
+        case .fiveHour: indices = fiveHour.map { [$0] } ?? []
         case .weekly: indices = [weekly ?? 0]
         case .dual:
             if let fiveHour, let weekly { indices = [fiveHour, weekly] }
@@ -262,6 +262,12 @@ enum QuotaFormatter {
         image?.isTemplate = false
         return image
     }()
+
+    static func missingFiveHour(in language: QuotaLanguage) -> QuotaDisplay {
+        let detail = language.text("本次读取未返回 5 小时额度", "5-hour quota was not returned")
+        return QuotaDisplay(percentText: "—", resetText: "", detailText: detail, titleText: detail,
+                            remainingPercent: nil, periodText: "5h")
+    }
 
     static func menuBarIcon(_ entries: [QuotaDisplay]) -> NSImage? {
         entries.contains(where: \.isLowInMenuBar) ? lowMenuBarGauge : menuBarGauge

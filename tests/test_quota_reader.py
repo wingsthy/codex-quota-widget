@@ -114,6 +114,22 @@ class QuotaNormalizationTests(unittest.TestCase):
         self.assertEqual([(w['bucket'], w['window_minutes'], w['remaining_percent'], w['resets_at']) for w in snapshot['windows']], [
             ('codex', 10080, 54, 1794382539), ('codex', 300, 0, None), ('codex_other', 300, 79, 1794000000)])
 
+    def test_plus_same_bucket_partial_map_keeps_reported_five_hour_window(self):
+        week = {'windowDurationMins': 10080, 'usedPercent': 80}
+        short = {'windowDurationMins': 300, 'usedPercent': 12}
+        named = {'codex': {'planType': 'plus', 'primary': week}}
+        legacy = {'limitId': 'codex', 'primary': short, 'secondary': week}
+        result = {'rateLimitsByLimitId': named, 'rateLimits': legacy}
+        def periods():
+            return [(w['window_minutes'], w['remaining_percent'])
+                    for w in reader.normalize_limits(result, 1)['windows']]
+        self.assertEqual(periods(), [(10080, 20), (300, 88)])
+        named['codex']['secondary'] = dict(short, usedPercent=18)
+        self.assertEqual(periods(), [(10080, 20), (300, 82)])
+        del named['codex']['secondary']
+        legacy['limitId'] = 'another-model'
+        self.assertEqual(periods(), [(10080, 20)])
+
     def test_missing_percent_and_reset_are_unknown_not_zero(self):
         result = {'rateLimitsByLimitId': {'codex': {'primary': {'usedPercent': None, 'windowDurationMins': None, 'resetsAt': None}}}}
         window = reader.normalize_limits(result, 1)['windows'][0]

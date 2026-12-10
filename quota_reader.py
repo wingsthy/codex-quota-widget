@@ -214,15 +214,25 @@ def normalize_limits(result, fetched_at):
             raise QuotaUnavailable('额度数据不可用')
         legacy_id = legacy.get('limitId')
         buckets = {legacy_id if isinstance(legacy_id, str) and legacy_id else 'codex': legacy}
+    elif isinstance(legacy, dict) and legacy.get('limitId') == 'codex' and 'codex' not in buckets:
+        buckets = dict(buckets, codex=legacy)
     windows = []
     for bucket_id in sorted(buckets, key=lambda key: (key != 'codex', str(key))):
         bucket = buckets[bucket_id]
         if not isinstance(bucket, dict):
             continue
-        for field in ('primary', 'secondary'):
-            window = bucket.get(field)
-            if not isinstance(window, dict):
-                continue
+        reported = [w for w in (bucket.get('primary'), bucket.get('secondary')) if isinstance(w, dict)]
+        # The same read can contain a partial named bucket and a fuller default
+        # snapshot. Only borrow its missing 5h period when both describe Codex.
+        if (bucket_id == 'codex' and bucket is not legacy and isinstance(legacy, dict)
+                and legacy.get('limitId') in (None, 'codex') and bucket.get('limitId') in (None, 'codex')
+                and not any(w.get('windowDurationMins') == 300 for w in reported)):
+            for field in ('primary', 'secondary'):
+                extra = legacy.get(field)
+                if isinstance(extra, dict) and extra.get('windowDurationMins') == 300:
+                    reported.append(extra)
+                    break
+        for window in reported:
             used = window.get('usedPercent')
             duration = window.get('windowDurationMins')
             reset = window.get('resetsAt')
