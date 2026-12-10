@@ -899,8 +899,10 @@ struct InstallerCoreTests {
                                     firstOpen: { _, _, _ in throw InstallFailure("取消首次打开", "Cancelled first open") })
         }
         precondition((try? Data(contentsOf: backend.agent)) == leftover && !backend.hasInterruptedInstallation)
+        // Exercise the real startup-confirmation window on the successful path.
+        // A loaded runner can miss a second PID sample within a 300 ms fixture deadline.
         let result = try backend.install(payload: downloaded, selection: .custom(cli.path), serviceOverride: service,
-                                         startupTimeout: 0.3, firstOpen: { app, token, confirmed in
+                                         firstOpen: { app, token, confirmed in
             func acknowledge(_ launched: URL, _ arguments: [String], version launchedVersion: String? = nil,
                              hash launchedHash: String? = nil) -> Bool {
                 QuotaFirstOpen.acknowledgeIfRequested(in: backend.support, at: launched, installedApp: backend.app,
