@@ -1,5 +1,6 @@
 """Render the production view offscreen; no Codex UI or AX calls are used."""
 import pathlib
+import platform
 import shutil
 import subprocess
 import sys
@@ -13,12 +14,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 HARNESS = r'''
 final class QuotaController: NSObject {
     var isAutomaticallyAligned: Bool { true }
-    var automaticPlacementEnabled: Bool { true }
+    var automaticPlacementEnabled = true
     func toggleQuotaOverview(relativeTo anchor: NSView) {}
     @objc func refreshNow() {}
     @objc func openAppearanceEditor() {}
     @objc func openPreferences() {}
-    @objc func requestPlacementPermission() {}
+    @objc func openAccessibilitySettings() {}
     @objc func showSetup() {}
     @objc func quit() {}
     func recordDraw(startedAt: TimeInterval, cpuStart: UInt64) {}
@@ -27,6 +28,11 @@ final class QuotaController: NSObject {
     static func main() {
         _ = NSApplication.shared
         let view = QuotaView(frame: NSRect(x: 0, y: 0, width: 144, height: 28))
+        let controls = QuotaController()
+        let openSettings = #selector(QuotaController.openAccessibilitySettings)
+        precondition(view.shortcutMenu(for: controls).items.allSatisfy { $0.action != openSettings })
+        controls.automaticPlacementEnabled = false
+        precondition(view.shortcutMenu(for: controls).items.contains { $0.action == openSettings && $0.target === controls })
         func bitmap() -> NSBitmapImageRep {
             let width = Int(ceil(view.bounds.width)), height = Int(ceil(view.bounds.height))
             let result = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
@@ -242,7 +248,7 @@ class QuotaDrawingTests(unittest.TestCase):
             binary = directory / "drawing-tests"
             swift.write_text(view_source + HARNESS)
             build = subprocess.run([
-                "swiftc", "-parse-as-library", "-framework", "AppKit",
+                "swiftc", "-target", platform.machine() + "-apple-macosx13.0", "-parse-as-library", "-framework", "AppKit",
                 str(ROOT / "QuotaLanguage.swift"), str(ROOT / "QuotaFormatter.swift"), str(ROOT / "QuotaAppearance.swift"),
                 str(ROOT / "QuotaUsage.swift"), str(ROOT / "QuotaHistory.swift"), str(ROOT / "QuotaTrendView.swift"),
                 str(ROOT / "InstallLifecycle.swift"), str(ROOT / "QuotaSetup.swift"), str(swift), "-o", str(binary),

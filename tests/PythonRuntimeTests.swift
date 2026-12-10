@@ -53,6 +53,15 @@ struct PythonRuntimeTests {
                      == "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin")
         precondition(PythonRuntime.cliSearchPath(executable: "/private/bin/codex", source: "desktop")
                      == "/private/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        let fm = FileManager.default
+        let versionBin = root.appendingPathComponent("versions/bin", isDirectory: true)
+        try fm.createDirectory(at: versionBin, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: versionBin.appendingPathComponent("node"), withDestinationURL: URL(fileURLWithPath: "/bin/sh"))
+        let shim = root.appendingPathComponent("codex")
+        try fm.createSymbolicLink(atPath: shim.path, withDestinationPath: "versions/bin/codex")
+        try fm.createSymbolicLink(atPath: versionBin.appendingPathComponent("codex").path, withDestinationPath: "../../package/bin/codex.js")
+        precondition(PythonRuntime.cliSearchPath(executable: shim.path, source: "standalone").split(separator: ":").map(String.init).contains(versionBin.standardizedFileURL.path))
+        precondition(!PythonRuntime.cliSearchPath(executable: shim.path, source: "desktop").contains(versionBin.path))
         let reopened = try PythonRuntime.resolve(resources: root, bundled: false, environment: saved)
         precondition(reopened.executable == sourcePython)
         let explicitPython = PythonRuntime.installedReaderEnvironment(["CODEX_QUOTA_PYTHON": "/chosen/python"],

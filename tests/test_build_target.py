@@ -1,3 +1,4 @@
+import json
 import pathlib
 import plistlib
 import re
@@ -8,6 +9,23 @@ import unittest
 from unittest.mock import patch
 
 class BuildTargetTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires the macOS workflow toolchain')
+    def test_ci_keeps_both_architectures_and_only_supersedes_pr_updates(self):
+        workflow = pathlib.Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml'
+        config = json.loads(subprocess.check_output(
+            ['/usr/bin/ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.load_file(ARGV.fetch(0)))', str(workflow)]))
+        # The system Ruby may interpret the unquoted "on" as YAML 1.1 boolean true.
+        triggers = config.get('on', config.get('true'))
+        self.assertEqual(triggers, {'push': {'branches': ['main']}, 'pull_request': None, 'workflow_dispatch': None})
+        self.assertEqual(config['concurrency']['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}")
+        self.assertIn('github.event.pull_request.number || github.run_id', config['concurrency']['group'])
+        job = config['jobs']['test']
+        self.assertEqual({(row['runner'], row['arch']) for row in job['strategy']['matrix']['include']},
+                         {('macos-15', 'arm64'), ('macos-15-intel', 'x86_64')})
+        commands = [step.get('run') for step in job['steps']]
+        self.assertIn('./test.sh --unit', commands)
+        self.assertIn('./test.sh --launchd', commands)
+
     def test_built_source_app_matches_the_host_architecture_and_macos_version(self):
         binary = pathlib.Path(__file__).resolve().parents[1] / 'build/Codex Quota Overlay.app/Contents/MacOS/CodexQuotaOverlay'
         if not binary.exists():

@@ -3,16 +3,19 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$PROJECT_DIR"
 mode="${1:---unit}"
-[[ "$mode" == --unit || "$mode" == --gui ]] || { printf 'Usage: ./test.sh [--unit|--gui]\n' >&2; exit 2; }
+[[ "$mode" == --unit || "$mode" == --gui || "$mode" == --launchd ]] || { printf 'Usage: ./test.sh [--unit|--gui|--launchd]\n' >&2; exit 2; }
 "$PROJECT_DIR/check-environment.sh" --test
 source "$PROJECT_DIR/scripts/environment.sh"
 python_bin="$(quota_find_python)"
 if [[ "$mode" == --unit ]]; then CODEX_QUOTA_BUNDLE_PYTHON=0 "$PROJECT_DIR/build.sh"; fi
 "$python_bin" - "$PROJECT_DIR" "$mode" <<'PY'
-import pathlib, plistlib, shutil, subprocess, sys, tempfile, uuid
+import os, pathlib, platform, plistlib, shutil, subprocess, sys, tempfile, uuid
 root = pathlib.Path(sys.argv[1]); mode = sys.argv[2]
 base = ['DiagnosticLog.swift', 'RoutineLogPolicy.swift']
 placement = base + ['ComposerPlacement.swift']
+installer_core = ['InstallLifecycle.swift', 'QuotaCLISource.swift', 'PythonRuntime.swift', 'packaging/InstallerCore.swift']
+swiftc = ['swiftc', '-target', platform.machine() + '-apple-macosx13.0', 'QuotaLanguage.swift']
+payload = root / 'build/Codex Quota Overlay.app'
 setup = ['InstallLifecycle.swift', 'QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift',
          'QuotaHistory.swift', 'QuotaTrendView.swift', 'QuotaSetup.swift']
 suites = {
@@ -28,7 +31,8 @@ suites = {
     'QuotaHistory': ['QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift', 'QuotaHistory.swift'],
     'OverlayInstance': ['OverlayInstance.swift'],
     'PythonRuntime': ['PythonRuntime.swift'],
-    'SourceInstaller': ['InstallLifecycle.swift', 'QuotaCLISource.swift', 'PythonRuntime.swift', 'packaging/InstallerCore.swift'],
+    'SourceInstaller': installer_core,
+    'InstallerCore': installer_core,
     'QuotaFeed': base + ['InstallLifecycle.swift', 'QuotaCLISource.swift', 'PythonRuntime.swift', 'QuotaFormatter.swift', 'QuotaFeed.swift'],
     'QuotaDiagnosticLog': base + ['InstallLifecycle.swift', 'QuotaCLISource.swift', 'PythonRuntime.swift', 'QuotaFormatter.swift', 'QuotaFeed.swift'],
     'ComposerPlacement': placement,
@@ -50,10 +54,29 @@ if mode == '--gui':
                                        'QuotaUsageNotifications.swift', 'QuotaUpdates.swift', 'QuotaDiagnosticsWindow.swift'],
     }
 with tempfile.TemporaryDirectory(prefix='codex-quota-tests-') as directory:
+    if mode == '--unit':
+        subprocess.run(swiftc + installer_core + ['packaging/Installer.swift', '-o', directory + '/QuotaInstaller'], check=True)
+    if mode == '--launchd':
+        suites = {'LaunchdRecovery': installer_core}
     for name, sources in suites.items():
         binary = str(pathlib.Path(directory) / name)
         print('Testing ' + name, flush=True)
-        subprocess.run(['swiftc', 'QuotaLanguage.swift'] + sources + ['tests/' + name + 'Tests.swift', '-o', binary], cwd=root, check=True)
+        subprocess.run(swiftc + sources + ['tests/' + name + 'Tests.swift', '-o', binary], cwd=root, check=True)
+        if name == 'InstallerCore':
+            for case in ('--first-install-sources-only', '--saved-desktop-trust-only', '--first-open-only'):
+                subprocess.run([binary, payload, case], env=dict(os.environ, QUOTA_TEST_SOURCE_PAYLOAD='1'), check=True, timeout=90)
+            continue
+        if name == 'LaunchdRecovery':
+            token = str(uuid.uuid4()).upper()
+            target = f'gui/{os.getuid()}/com.wingsthy.quota-test.{token}'
+            try:
+                subprocess.run([binary, payload, token, directory + '/home', payload],
+                               env=dict(os.environ, QUOTA_TEST_SOURCE_PAYLOAD='1'), check=True, timeout=120)
+            finally:
+                subprocess.run(['/bin/launchctl', 'bootout', target], capture_output=True)
+                if subprocess.run(['/bin/launchctl', 'print', target], capture_output=True).returncode == 0:
+                    raise RuntimeError(f'Isolated test job still registered: {target}')
+            continue
         subprocess.run([binary], cwd=root, check=True, timeout=60 if mode == '--gui' else None)
         if name == 'ComposerWindowRecovery':
             hidden = subprocess.run([binary, '--verify-hidden-deadline'], cwd=root, capture_output=True, text=True, timeout=10)

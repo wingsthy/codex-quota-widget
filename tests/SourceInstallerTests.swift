@@ -11,6 +11,14 @@ struct SourceInstallerTests {
     }
 
     private static func run() throws {
+        guard case .desktop = try CodexCLISelection.sourceInstall(arguments: ["--desktop-cli"], configuredPath: "/ignored"),
+              case .standalone = try CodexCLISelection.sourceInstall(arguments: ["--standalone-cli"], configuredPath: "/ignored"),
+              case .custom("/chosen") = try CodexCLISelection.sourceInstall(arguments: [], configuredPath: "/chosen") else {
+            throw InstallFailure("来源参数未生效", "Explicit source flags must take precedence")
+        }
+        try expectFailure("Usage:") {
+            _ = try CodexCLISelection.sourceInstall(arguments: ["--standalone-cli", "--desktop-cli"], configuredPath: nil)
+        }
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("quota-source-test-\(UUID())")
         try fm.createDirectory(at: root, withIntermediateDirectories: false)

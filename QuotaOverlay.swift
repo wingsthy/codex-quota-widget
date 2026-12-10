@@ -103,7 +103,11 @@ final class QuotaView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        guard let controller = controller else { return }
+        guard let controller else { return }
+        NSMenu.popUpContextMenu(shortcutMenu(for: controller), with: event, for: self)
+    }
+
+    fileprivate func shortcutMenu(for controller: QuotaController) -> NSMenu {
         let menu = NSMenu()
         let refreshTitle = refreshFeedback == .cooldown ? QuotaRefreshFeedback.cooldown.title(in: language) : language.text("立即刷新", "Refresh now")
         let refresh = NSMenuItem(title: refreshTitle, action: #selector(QuotaController.refreshNow), keyEquivalent: "")
@@ -116,7 +120,7 @@ final class QuotaView: NSView {
         settings.target = controller
         menu.addItem(settings)
         if !controller.automaticPlacementEnabled {
-            let enable = NSMenuItem(title: language.text("启用自动定位…", "Enable positioning…"), action: #selector(QuotaController.requestPlacementPermission), keyEquivalent: "")
+            let enable = NSMenuItem(title: language.text("打开辅助功能设置…", "Open Accessibility Settings…"), action: #selector(QuotaController.openAccessibilitySettings), keyEquivalent: "")
             enable.target = controller
             menu.addItem(enable)
         }
@@ -127,7 +131,7 @@ final class QuotaView: NSView {
         let quit = NSMenuItem(title: language.text("退出额度圆环", "Quit quota indicator"), action: #selector(QuotaController.quit), keyEquivalent: "")
         quit.target = controller
         menu.addItem(quit)
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        return menu
     }
 
     private func updateAccessibilityLabel() {
@@ -325,7 +329,11 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     private var appearanceWindow: QuotaAppearanceWindow?
     private let placementQueue = DispatchQueue(label: "com.wingsthy.codex.quotaoverlay.placement", qos: .userInitiated)
     private lazy var composerLocator = ComposerLocator()
-    private lazy var composerEvents = ComposerEvents(queue: placementQueue) { [weak self] name, at, element in
+    private var observingPID: pid_t?
+    private lazy var composerEvents = ComposerEvents(queue: placementQueue, onActivated: { [weak self] pid in
+        guard let self, self.observingPID == pid, !self.isAutomaticallyAligned else { return }
+        self.requestPlacement()
+    }) { [weak self] name, at, element in
         guard let self else { return }
         // One fresh foreground check for this synchronous callback; later
         // lookup and result application still independently revalidate.
@@ -813,10 +821,22 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         }
         if automaticPlacementEnabled,
            let target = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID).first {
-            let events = composerEvents
-            let pid = target.processIdentifier
-            placementQueue.async { events.observe(pid: pid, elements: []) }
+            prepareObserver(for: target.processIdentifier)
         }
+    }
+
+    private func prepareObserver(for pid: pid_t) {
+        guard observingPID != pid else { return }
+        observingPID = pid
+        let events = composerEvents
+        placementQueue.async { events.observe(pid: pid, elements: []) }
+    }
+
+    private func suspendObserver() {
+        guard observingPID != nil else { return }
+        observingPID = nil
+        let events = composerEvents
+        placementQueue.async { events.suspend() }
     }
 
     private func changeDisplayMode(_ mode: QuotaDisplayMode) {
@@ -877,8 +897,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                 backgroundVisibility?.remember(nil)
                 if overviewPopover?.anchorView === view { overviewPopover?.close() }
                 panel.orderOut(nil)
-                let events = composerEvents
-                placementQueue.async { events.suspend() }
+                suspendObserver()
             }
         }
         render()
@@ -895,7 +914,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func openAccessibilitySettings() {
+    @objc fileprivate func openAccessibilitySettings() {
         guard composerTrackingEnabled, !preview, !automaticPlacementEnabled else { return }
         let workspace = NSWorkspace.shared
         if !workspace.open(QuotaAccessibilitySettings.paneURL),
@@ -1269,6 +1288,12 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             return
         }
         guard automaticPlacementEnabled else {
+            if observingPID != nil {
+                windowGeneration &+= 1
+                requireApplicationWindow = true
+                openMenus.reset()
+                suspendObserver()
+            }
             finishRelocation(.interrupted)
             if let traceAttempt { traceRecovery("skipped", "attempt=\(traceAttempt) reason=permission") }
             showManualPlacement(status: .waitingForPermission)
@@ -1283,6 +1308,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             if let traceAttempt { traceRecovery("skipped", "attempt=\(traceAttempt) reason=different-pid") }
             return
         }
+        prepareObserver(for: pid)
         let manualRequest = manualRelocation.take()
         let manual = manualRequest != nil
         placementInFlight = true

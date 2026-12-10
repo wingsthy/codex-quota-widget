@@ -27,7 +27,7 @@ enum CodexPreflight {
 
         func message(in language: QuotaLanguage) -> String {
             switch self {
-            case .missing: return language.text("找不到 Codex CLI。请安装并登录 Codex 桌面客户端，或在「CLI 来源」中选择独立 CLI。",
+            case .missing: return language.text("找不到 Codex CLI。请安装并登录 Codex 桌面客户端，或指定已安装的独立 CLI 可执行文件。",
                                                "Codex CLI was not found. Install and sign in to the Codex desktop app, or select a standalone CLI.")
             case .invalidPath: return language.text("当前 Codex CLI 路径不可用，请重新选择可执行文件。", "The Codex CLI path is unavailable. Select the executable again.")
             case .invalidExecutable: return language.text("无法运行 Codex CLI。请确认选中的是 codex 可执行文件。", "Could not run Codex CLI. Check that you selected the codex executable.")
@@ -219,6 +219,17 @@ enum CodexPreflight {
 
 enum CodexCLISelection {
     case automatic, standalone, desktop, custom(String)
+
+    static func sourceInstall(arguments: [String], configuredPath: String?) throws -> Self {
+        switch arguments {
+        case []: return configuredPath.flatMap { $0.isEmpty ? nil : .custom($0) } ?? .automatic
+        case ["--desktop-cli"]: return .desktop
+        case ["--standalone-cli"]: return .standalone
+        default:
+            throw InstallFailure("用法：./install.sh [--desktop-cli | --standalone-cli]",
+                                 "Usage: ./install.sh [--desktop-cli | --standalone-cli]")
+        }
+    }
 }
 
 struct CodexCLIConfiguration {
@@ -250,7 +261,7 @@ struct CodexCLIConfiguration {
     }
 
     static func checked(selection: CodexCLISelection, previous: [String: String], allowBundledFallback: Bool,
-                        standalone: () -> String?, desktop: () -> String?,
+                        standaloneAccount: String? = nil, standalone: () -> String?, desktop: () -> String?,
                         desktopReplacement: (FailedDesktopExecutable) -> String? = { _ in nil }) throws -> Self {
         if case .automatic = selection, previous[sourceKey] == "desktop" {
             let account = previous["CODEX_HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil } ?? ""
@@ -271,7 +282,7 @@ struct CodexCLIConfiguration {
                 return recovered
             }
         }
-        let primary = Self(selection: selection, previous: previous, standalone: standalone, desktop: desktop)
+        let primary = Self(selection: selection, previous: previous, standaloneAccount: standaloneAccount, standalone: standalone, desktop: desktop)
         do {
             try CodexPreflight.check(environment: primary.environment)
             return primary
@@ -282,10 +293,6 @@ struct CodexCLIConfiguration {
             let usesDefaultLogin = previous.isEmpty || previous == ["CODEX_HOME": ""]
             guard allowBundledFallback, usesDefaultLogin, case .automatic = selection, primary.source == .standalone else {
                 throw primaryError
-            }
-            switch failure {
-            case .signedOut, .apiKey, .invalidPath, .invalidExecutable, .cannotLaunch: break
-            default: throw primaryError
             }
             guard let bundledPath = desktop() else { throw primaryError }
             let bundled = Self(selection: .desktop, previous: [:], standalone: { nil }, desktop: { bundledPath })
@@ -300,7 +307,7 @@ struct CodexCLIConfiguration {
         }
     }
 
-    init(selection: CodexCLISelection, previous: [String: String],
+    init(selection: CodexCLISelection, previous: [String: String], standaloneAccount: String? = nil,
          standalone: () -> String?, desktop: () -> String?) {
         let path: String?
         let previousHome = previous["CODEX_HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
@@ -324,7 +331,7 @@ struct CodexCLIConfiguration {
             } else {
                 source = .automatic; path = nil; kind = "legacy"
             }
-        case .standalone: source = .standalone; path = standalone(); account = nil; kind = "standalone"
+        case .standalone: source = .standalone; path = standalone(); account = standaloneAccount; kind = "standalone"
         case .desktop: source = .desktop; path = desktop(); account = nil; kind = "desktop"
         case .custom(let selected): source = .custom; path = selected; account = previousHome; kind = "custom"
         }
@@ -575,15 +582,11 @@ struct CodexCLIConfiguration {
             let detail: String
             switch (source, failure) {
             case (.desktop, .signedOut):
-                detail = language.text("请在 Codex 桌面客户端登录。如果客户端已登录但检查仍失败，可使用通过 ChatGPT 登录的独立 CLI。",
-                                       "Sign in to the Codex desktop app. If the check still fails, select a standalone CLI signed in with ChatGPT.")
+                detail = language.text("请在 Codex 桌面客户端登录后重试。",
+                                       "Sign in to the Codex desktop app and retry.")
             case (.desktop, .missing):
                 detail = language.text("找不到通过签名检查的客户端 CLI。请安装或更新 Codex 桌面客户端。",
                                        "Could not find a verified CLI in the Codex desktop app. Install or update the app.")
-            case (.standalone, .signedOut), (.saved, .signedOut), (.standalone, .apiKey), (.saved, .apiKey),
-                 (.standalone, .missing), (.saved, .missing), (.standalone, .invalidPath), (.saved, .invalidPath):
-                detail = failure.message(in: language) + language.text("如果你已登录桌面客户端，可以选择「客户端内置 CLI」重试。",
-                                " If you are signed in to the desktop app, try selecting the bundled CLI.")
             default: detail = failure.message(in: language)
             }
             return source.label(in: language) + "\n" + detail

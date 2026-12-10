@@ -46,7 +46,7 @@ brew install openssl@3
 
 源码模式可在安装前设置 `CODEX_QUOTA_CODEX`、`CODEX_QUOTA_PYTHON`、`CODEX_QUOTA_OPENSSL` 为绝对路径；这些变量不存放令牌。`CODEX_HOME` 设置会保留。打包模式强制使用私有 Python，不接受外部 Python 覆盖。运行时固定版本、校验和与裁剪规则见 [打包说明](packaging/README.md)。
 
-源码安装也会检查所选 CLI 的 ChatGPT 登录状态，确认新版实际启动。首次安装可自动查找桌面自带的 CLI。覆盖升级默认沿用原 CLI、账号目录和 Python，安装失败时恢复原应用、启动配置和运行状态。
+`./check-environment.sh --install` 使用与源码安装相同的登录预检。可以给它或 `./install.sh` 加 `--desktop-cli` 使用桌面客户端的默认登录，或加 `--standalone-cli` 使用独立 CLI。显式来源优先于 `CODEX_QUOTA_CODEX`。自动模式会尊重指定的 `CODEX_HOME`。源码安装还会确认新版实际启动。首次安装可自动查找桌面自带的 CLI。覆盖升级默认沿用原 CLI、账号目录和 Python，安装失败时恢复原应用、启动配置和运行状态。
 
 ## 使用与样式
 
@@ -116,6 +116,7 @@ python3 export_diagnostics.py --last 1h --output "$HOME/Desktop/codex-quota-diag
 
 ```sh
 ./test.sh --unit   # 构建、签名及非交互 Python/Swift 测试
+./test.sh --launchd  # 使用上一步的源码版构建及独立服务名，验证 launchd 回滚
 ./test.sh --gui    # 独立窗口的排序、遮挡、定位恢复和概览焦点
 ```
 

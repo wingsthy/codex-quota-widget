@@ -315,8 +315,8 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     @objc private func openForApproval() {
         guard let request = firstOpenRequest, openIndicator.isEnabled else { return }
         openIndicator.isEnabled = false
-        showStatus(language.text("等待 macOS 确认首次打开。若系统提示无法验证，在核对来源后打开「系统设置 → 隐私与安全性」，查看是否有「仍要打开」。确认后可回到此处再点「打开额度圆环」。如系统提示已损坏或有害，请取消安装。",
-                                 "Waiting for macOS to confirm the first open. If macOS can’t verify the app, confirm its source, then check System Settings → Privacy & Security for Open Anyway. After confirming, return here and select Open quota indicator again. Cancel the installation if macOS says the app is damaged or harmful."))
+        showStatus(language.text("等待 macOS 确认首次打开。若系统提示无法验证，在核对来源后打开「系统设置 → 隐私与安全性」，查看是否有「仍要打开」。系统确认后，若此页仍在等待，请回到此处再点「打开额度圆环」完成本次安装确认。如系统提示已损坏或有害，请取消安装。",
+                                 "Waiting for macOS to confirm the first open. If macOS can’t verify the app, confirm its source, then check System Settings → Privacy & Security for Open Anyway. If this page still shows Waiting after system approval, return here and select Open quota indicator again to confirm this installation. Cancel the installation if macOS says the app is damaged or harmful."))
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.arguments = [QuotaFirstOpen.argument(for: request.token)]
         configuration.addsToRecentItems = false

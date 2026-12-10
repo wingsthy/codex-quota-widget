@@ -28,18 +28,9 @@ quota_find_openssl() {
   return 1
 }
 
-quota_find_codex() {
-  local candidate detected
-  if [[ -n "${CODEX_QUOTA_CODEX:-}" ]]; then
-    [[ "$CODEX_QUOTA_CODEX" == /* && -x "$CODEX_QUOTA_CODEX" ]] || {
-      printf 'CODEX_QUOTA_CODEX must be an executable absolute path.\n' >&2; return 1;
-    }
-    printf '%s\n' "$CODEX_QUOTA_CODEX"; return
-  fi
-  detected="$(command -v codex || true)"
-  for candidate in "$HOME/.local/bin/codex" /opt/homebrew/bin/codex /usr/local/bin/codex "$detected"; do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then printf '%s\n' "$candidate"; return; fi
-  done
-  printf 'Codex CLI not found. Install/login to Codex separately or set CODEX_QUOTA_CODEX.\n' >&2
-  return 1
+quota_build_source_installer() {
+  local project="$1" binary="$2"
+  swiftc -O -target "$(uname -m)-apple-macosx13.0" \
+    "$project/QuotaLanguage.swift" "$project/InstallLifecycle.swift" "$project/QuotaCLISource.swift" "$project/PythonRuntime.swift" \
+    "$project/packaging/InstallerCore.swift" "$project/packaging/SourceInstaller.swift" -o "$binary"
 }

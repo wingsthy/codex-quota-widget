@@ -16,6 +16,12 @@ struct InstallerCoreTests {
         }
     }
 
+    private static func firstOpenBackend(home: URL) -> UserInstallation {
+        let source: UserInstallation.SourceConfiguration? = ProcessInfo.processInfo.environment["QUOTA_TEST_SOURCE_PAYLOAD"] == "1"
+            ? .init(python: "/usr/bin/python3", preferSavedPython: false, cliOnPath: nil, accountDirectory: nil) : nil
+        return UserInstallation(home: home, manageService: false, source: source)
+    }
+
     static func main() throws {
         if CommandLine.arguments[1] == "--hold-lock" {
             let lock = try QuotaInstallLock(in: URL(fileURLWithPath: CommandLine.arguments[2]))
@@ -25,7 +31,7 @@ struct InstallerCoreTests {
         }
         if CommandLine.arguments[1] == "--interrupt-install" {
             let arguments = CommandLine.arguments
-            let backend = UserInstallation(home: URL(fileURLWithPath: arguments[2]), manageService: false)
+            let backend = firstOpenBackend(home: URL(fileURLWithPath: arguments[2]))
             let payload = URL(fileURLWithPath: arguments[3])
             let interruption: InstallationStage
             switch arguments[4] {
@@ -64,7 +70,7 @@ struct InstallerCoreTests {
             return
         }
         if CommandLine.arguments.dropFirst(2).first == "--first-open-only" {
-            do { try testFirstOpen(backend: backend, payload: payload) }
+            do { try testFirstOpen(backend: firstOpenBackend(home: root), payload: payload) }
             catch { fputs("\(QuotaLanguage.english.message(for: error))\n", stderr); exit(1) }
             return
         }
@@ -209,7 +215,7 @@ struct InstallerCoreTests {
         try testSavedDesktopCLIRecovery(at: URL(fileURLWithPath: missingPath), replacement: legacy.path,
                                         previous: knownDesktop, signedOut: signedOut, loggedIn: loggedIn)
         try executable(at: defaultCLI, script: signedOut)
-        expectFailure("可以选择「客户端内置 CLI」重试") { try standaloneOnly.check() }
+        expectFailure("Codex CLI 尚未登录") { try standaloneOnly.check() }
         try useDesktop.check()
         let initialBundled = try CodexCLIConfiguration.checked(selection: .automatic, previous: [:], allowBundledFallback: true,
             standalone: { defaultCLI.path }, desktop: { legacy.path })
@@ -219,10 +225,9 @@ struct InstallerCoreTests {
             standalone: { defaultCLI.path }, desktop: { legacy.path })
         precondition(bundledWithoutAPIKey.source == .desktop)
         try executable(at: defaultCLI, script: loggedIn.replacingOccurrences(of: "Logged in using ChatGPT", with: "Unexpected sign-in result"))
-        expectFailure("无法确认 Codex CLI 的 ChatGPT 登录状态") {
-            _ = try CodexCLIConfiguration.checked(selection: .automatic, previous: [:], allowBundledFallback: true,
-                standalone: { defaultCLI.path }, desktop: { preconditionFailure("An ambiguous sign-in result must remain visible") })
-        }
+        let unknownFallback = try CodexCLIConfiguration.checked(selection: .automatic, previous: [:], allowBundledFallback: true,
+            standalone: { defaultCLI.path }, desktop: { legacy.path })
+        precondition(unknownFallback.source == .desktop)
         try executable(at: defaultCLI, script: signedOut)
         expectFailure("独立 CLI") {
             _ = try CodexCLIConfiguration.checked(selection: .standalone, previous: [:], allowBundledFallback: true,
@@ -374,6 +379,10 @@ struct InstallerCoreTests {
         try executable(at: standalone, script: fixture)
         try executable(at: desktop, script: fixture.replacingOccurrences(of: "echo 'Not logged in' >&2; exit 1",
                                                                           with: "echo 'Logged in using ChatGPT' >&2"))
+        let account = directory.appendingPathComponent("explicit-account").path
+        let choice = CodexCLIConfiguration(selection: .standalone, previous: [:], standaloneAccount: account,
+                                          standalone: { standalone.path }, desktop: { nil })
+        precondition(choice.environment["CODEX_HOME"] == account)
         var desktopChecks = 0
         func desktopCLI() -> String? {
             desktopChecks += 1
@@ -396,6 +405,22 @@ struct InstallerCoreTests {
                     throw InstallFailure("已有安装或指定账号目录时不能探测另一账号。", "The source must not probe another login in this case.")
                 }
             }
+        }
+        let onlyStandalone = try CodexCLIConfiguration.checked(selection: .automatic, previous: [:], allowBundledFallback: true,
+            standalone: { desktop.path }, desktop: { preconditionFailure("A working primary must be used immediately") })
+        precondition(onlyStandalone.source == .standalone)
+        let onlyDesktop = try CodexCLIConfiguration.checked(selection: .desktop, previous: ["CODEX_HOME": account], allowBundledFallback: false,
+            standalone: { preconditionFailure("An explicit desktop choice must use the desktop login") }, desktop: desktopCLI)
+        precondition(onlyDesktop.source == .desktop && onlyDesktop.environment["CODEX_HOME"] == "")
+        expectFailure("请在 Codex 桌面客户端登录") {
+            _ = try CodexCLIConfiguration.checked(selection: .automatic, previous: [:], allowBundledFallback: true,
+                standalone: { standalone.path }, desktop: { standalone.path })
+        }
+        for login in ["echo 'ambiguous'; exit 1", "exec /bin/sleep 9"] {
+            try executable(at: standalone, script: fixture.replacingOccurrences(of: "echo 'Not logged in' >&2; exit 1", with: login))
+            let result = try CodexCLIConfiguration.checked(selection: .automatic, previous: [:], allowBundledFallback: true,
+                standalone: { standalone.path }, desktop: desktopCLI)
+            precondition(result.source == .desktop && result.environment["CODEX_HOME"] == "")
         }
         print("First-install CLI fallback accepts the default login without changing an explicit or existing login.")
     }
@@ -766,6 +791,14 @@ struct InstallerCoreTests {
         let signature = try UserInstallation.run("/usr/bin/codesign", ["-d", "--verbose=4", downloaded.path])
         let digest = String(signature.split(separator: "\n").first { $0.hasPrefix("CDHash=") }!.dropFirst("CDHash=".count))
         let pid: Int32 = 2300
+        let transaction = UUID()
+        let probe = QuotaFirstOpen.argument(for: transaction)
+        precondition(FirstOpenProcess.ownsInvocation([], token: transaction, installedExecutable: true))
+        precondition(!FirstOpenProcess.ownsInvocation([], token: transaction, installedExecutable: false))
+        precondition(FirstOpenProcess.ownsInvocation(["-psn_0_42", probe], token: transaction, installedExecutable: false))
+        precondition(!FirstOpenProcess.ownsInvocation([probe, probe], token: transaction, installedExecutable: false))
+        precondition(!FirstOpenProcess.ownsInvocation([QuotaFirstOpen.argument(for: UUID())], token: transaction, installedExecutable: true))
+        precondition(!FirstOpenProcess.ownsInvocation([QuotaLaunchStatus.prefix + transaction.uuidString], token: transaction, installedExecutable: true))
         var approved = false
         var started = false
         var firstOpenExitChecks = 0
@@ -781,7 +814,7 @@ struct InstallerCoreTests {
         }, hasUnmanagedInstance: { _ in
             if otherInstanceRunning { return true }
             guard firstOpenExitChecks > 0 else { return false }
-            precondition(!fm.fileExists(atPath: backend.agent.path))
+            precondition(!started)
             firstOpenExitChecks -= 1
             return true
         }, processMatches: { $0 == pid && $1.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent() == backend.app })
@@ -804,6 +837,10 @@ struct InstallerCoreTests {
               !backend.hasInterruptedInstallation else {
             throw InstallFailure("未完成首装回滚", "First-install rollback was incomplete")
         }
+        expectFailure("首次打开") {
+            _ = try backend.install(payload: downloaded, selection: .custom(cli.path), serviceOverride: service, startupTimeout: 0.3)
+        }
+        precondition(!started && !backend.hasInterruptedInstallation && !fm.fileExists(atPath: backend.app.path))
         let interrupted = Process()
         interrupted.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
         interrupted.arguments = ["--interrupt-install", backend.home.path, downloaded.path, "first-open", cli.path]
@@ -835,6 +872,14 @@ struct InstallerCoreTests {
         let recoveredAfterExit = try backend.recoverInterrupted(payload: downloaded, serviceOverride: service, startupTimeout: 0.3)
         precondition(recoveredAfterExit == .rolledBack && !backend.hasInterruptedInstallation && !fm.fileExists(atPath: backend.app.path))
 
+        let leftover = try PropertyListSerialization.data(fromPropertyList: ["Label": UserInstallation.label],
+                                                           format: .xml, options: 0)
+        try leftover.write(to: backend.agent)
+        expectFailure("取消首次打开") {
+            _ = try backend.install(payload: downloaded, selection: .custom(cli.path), serviceOverride: service,
+                                    firstOpen: { _, _, _ in throw InstallFailure("取消首次打开", "Cancelled first open") })
+        }
+        precondition((try? Data(contentsOf: backend.agent)) == leftover && !backend.hasInterruptedInstallation)
         let result = try backend.install(payload: downloaded, selection: .custom(cli.path), serviceOverride: service,
                                          startupTimeout: 0.3, firstOpen: { app, token, confirmed in
             func acknowledge(_ launched: URL, _ arguments: [String], version launchedVersion: String? = nil,
@@ -844,7 +889,7 @@ struct InstallerCoreTests {
                                                      processHash: { launchedHash ?? digest })
             }
             let premature = try confirmed()
-            precondition(!premature && !started && !fm.fileExists(atPath: backend.agent.path))
+            precondition(!premature && !started && (try? Data(contentsOf: backend.agent)) == leftover)
             let probe = [QuotaFirstOpen.argument(for: token)]
             precondition(acknowledge(app, probe, version: "wrong-version"))
             let wrongVersion = try confirmed()

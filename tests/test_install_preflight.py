@@ -34,6 +34,7 @@ set -eu
 [ -d "$1" ]
 [ "$2" = "$CODEX_QUOTA_PYTHON" ]
 [ "$3" = "$TEST_CODEX" ]
+[ "$4" = "--desktop-cli" ]
 printf '%s\\n' "$1" > "$TEST_RECEIPT"
 HELPER
 chmod +x "$target"
@@ -44,7 +45,7 @@ chmod +x "$target"
             receipt = root / 'native-invocation'
             environment = dict(os.environ, HOME=str(user_home), PATH=f'{fixture_bin}:/usr/bin:/bin:/usr/sbin:/sbin',
                                CODEX_QUOTA_PYTHON=sys.executable, TEST_CODEX=str(cli), TEST_RECEIPT=str(receipt))
-            result = subprocess.run(['/bin/bash', str(workspace / 'install.sh')], env=environment,
+            result = subprocess.run(['/bin/bash', str(workspace / 'install.sh'), '--desktop-cli'], env=environment,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             staged = pathlib.Path(receipt.read_text().strip())
@@ -94,6 +95,12 @@ esac
                                     capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn('codex login', result.stderr)
+            # The standalone preflight uses the same native selection and stops before installation.
+            check = ROOT / 'check-environment.sh'
+            checked = subprocess.run(['/bin/bash', str(check), '--install'], env=environment, capture_output=True, text=True, timeout=120)
+            self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+            self.assertIn('codex login', checked.stderr)
+            self.assertIn('--desktop-cli', checked.stderr)
             self.assertFalse((user_home / 'Applications').exists())
             self.assertFalse((user_home / 'Library/LaunchAgents').exists())
             self.assertEqual(list(scratch.glob('quota-source-install.*')), [])

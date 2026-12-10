@@ -13,7 +13,12 @@ struct LaunchdRecoveryTests {
         let nativeCLI: URL?
         let startupOnly: Bool
 
-        var backend: UserInstallation { UserInstallation(home: root, manageService: false) }
+        var bundled: Bool { ProcessInfo.processInfo.environment["QUOTA_TEST_SOURCE_PAYLOAD"] != "1" }
+        var backend: UserInstallation {
+            let source: UserInstallation.SourceConfiguration? = bundled ? nil :
+                .init(python: "/usr/bin/python3", preferSavedPython: false, cliOnPath: nil, accountDirectory: nil)
+            return UserInstallation(home: root, manageService: false, source: source)
+        }
         var domain: String { "gui/\(getuid())" }
         var label: String { "com.wingsthy.quota-test.\(id.uuidString)" }
         var target: String { "\(domain)/\(label)" }
@@ -168,7 +173,7 @@ struct LaunchdRecoveryTests {
                                       fixture: fixture, service: service)
             return
         }
-        try UserInstallation.verify(previous, against: payload)
+        try UserInstallation.verify(previous, against: payload, bundled: fixture.bundled)
         let previousVersion = try version(previous)
         let candidateVersion = try version(payload)
         if previous != payload {
@@ -342,7 +347,7 @@ struct LaunchdRecoveryTests {
             guard let backup = recoveredBackup ?? completed?.backup, try version(backup) == previousVersion else {
                 preconditionFailure("A completed upgrade must retain the previous signed version")
             }
-            try UserInstallation.verify(backup, against: payload)
+            try UserInstallation.verify(backup, against: payload, bundled: fixture.bundled)
             print("Signed \(candidateVersion) completed a later upgrade with the old appearance, source, and disabled login setting.")
             if verifyComposer {
                 print("The upgraded signed component reported a visible indicator on the foreground Codex composer using the existing Accessibility grant.")

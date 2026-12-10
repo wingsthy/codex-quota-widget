@@ -123,6 +123,10 @@ enum QuotaFirstOpen {
 
     static func argument(for token: UUID) -> String { "\(option)=\(token.uuidString)" }
 
+    static func requests(in arguments: [String]) -> [String] {
+        arguments.filter { $0 == option || $0.hasPrefix(option + "=") }
+    }
+
     private struct Request: Decodable {
         struct App: Decodable {
             let version: String
@@ -142,7 +146,7 @@ enum QuotaFirstOpen {
     static func acknowledgeIfRequested(in support: URL, at app: URL, installedApp: URL,
                                        version: String?, arguments: [String],
                                        processHash: () -> String? = QuotaProcessSignature.currentHash) -> Bool {
-        let openRequests = arguments.filter { $0 == option || $0.hasPrefix(option + "=") }
+        let openRequests = requests(in: arguments)
         let probe = !openRequests.isEmpty
         let installedPath = app.standardizedFileURL.path == installedApp.standardizedFileURL.path
         let translocated = app.lastPathComponent == installedApp.lastPathComponent && app.pathComponents.contains("AppTranslocation")

@@ -19,7 +19,19 @@ struct PythonRuntime {
         var search = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         // A standalone npm launcher can live outside the package manager's
         // Node directory. Keep the additional lookup bounded and deterministic.
-        if source != "desktop" { search += ["/opt/homebrew/bin", "/usr/local/bin"] }
+        if source != "desktop" {
+            let fm = FileManager.default
+            var link = URL(fileURLWithPath: executable)
+            var visited = Set<String>()
+            while visited.count < 16, visited.insert(link.path).inserted,
+                  let target = try? fm.destinationOfSymbolicLink(atPath: link.path) {
+                link = URL(fileURLWithPath: target, relativeTo: link.deletingLastPathComponent()).standardizedFileURL
+                let bin = link.deletingLastPathComponent()
+                if fm.isExecutableFile(atPath: bin.appendingPathComponent("node").path),
+                   !search.contains(bin.path), !bin.path.contains(":") { search.append(bin.path) }
+            }
+            for bin in ["/opt/homebrew/bin", "/usr/local/bin"] where !search.contains(bin) { search.append(bin) }
+        }
         return ([directory] + search.filter { $0 != directory }).joined(separator: ":")
     }
 

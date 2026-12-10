@@ -5,11 +5,23 @@ import CryptoKit
 import Security
 
 enum FirstOpenProcess {
-    static func stop(bundleID: String, token: UUID, hash: String) throws {
-        let argument = QuotaFirstOpen.argument(for: token)
+    static func ownsInvocation(_ arguments: [String], token: UUID, installedExecutable: Bool) -> Bool {
+        let requests = QuotaFirstOpen.requests(in: arguments)
+        if !requests.isEmpty {
+            return requests == [QuotaFirstOpen.argument(for: token)] && QuotaLaunchStatus.token(in: arguments) == nil
+        }
+        // Open Anyway can relaunch the installed app with only a Finder process serial number.
+        return installedExecutable && (arguments.isEmpty ||
+            (arguments.count == 1 && arguments[0].hasPrefix("-psn_")))
+    }
+
+    static func stop(bundleID: String, token: UUID, hash: String, executable: URL) throws {
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
             let pid = app.processIdentifier
-            guard pid > 0, !app.isTerminated, containsArgument(argument, pid: pid),
+            guard pid > 0, !app.isTerminated, let path = app.executableURL,
+                  let arguments = arguments(of: pid),
+                  ownsInvocation(arguments, token: token, installedExecutable:
+                      path.resolvingSymlinksInPath() == executable.resolvingSymlinksInPath()),
                   codeHash(pid: pid) == hash else { continue }
             // AppKit keeps the identity of this application even if its PID is later reused.
             _ = app.forceTerminate()
@@ -22,24 +34,27 @@ enum FirstOpenProcess {
         }
     }
 
-    private static func containsArgument(_ argument: String, pid: pid_t) -> Bool {
+    private static func arguments(of pid: pid_t) -> [String]? {
         var query = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
-        guard sysctl(&query, 3, nil, &size, nil, 0) == 0, (5...1_048_576).contains(size) else { return false }
+        guard sysctl(&query, 3, nil, &size, nil, 0) == 0, (5...1_048_576).contains(size) else { return nil }
         var bytes = [UInt8](repeating: 0, count: size)
-        guard sysctl(&query, 3, &bytes, &size, nil, 0) == 0, (5...bytes.count).contains(size) else { return false }
+        guard sysctl(&query, 3, &bytes, &size, nil, 0) == 0, (5...bytes.count).contains(size) else { return nil }
         let count = bytes.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
-        guard (1...1024).contains(count), let pathEnd = bytes[4..<size].firstIndex(of: 0) else { return false }
+        guard (1...1024).contains(count), let pathEnd = bytes[4..<size].firstIndex(of: 0) else { return nil }
         var index = pathEnd + 1
         while index < size, bytes[index] == 0 { index += 1 }
-        let expected = Array(argument.utf8)
-        // Only inspect argv. The kernel places environment variables after it.
-        for _ in 0..<count {
-            guard index < size, let end = bytes[index..<size].firstIndex(of: 0) else { return false }
-            if bytes[index..<end].elementsEqual(expected) { return true }
+        // Read argv after argv[0]. Environment strings follow argc and are never decoded.
+        var arguments: [String] = []
+        for position in 0..<count {
+            guard index < size, let end = bytes[index..<size].firstIndex(of: 0) else { return nil }
+            if position > 0 {
+                guard let argument = String(bytes: bytes[index..<end], encoding: .utf8) else { return nil }
+                arguments.append(argument)
+            }
             index = end + 1
         }
-        return false
+        return arguments
     }
 
     private static func codeHash(pid: pid_t) -> String? {
@@ -291,20 +306,29 @@ struct UserInstallation {
         } else {
             preferredDesktop = nil
         }
-        return try CodexCLIConfiguration.checked(selection: selection, previous: saved, allowBundledFallback: firstInstall, standalone: {
-            let locations = [home.appendingPathComponent(".local/bin/codex").path, "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
-            return locations.first(where: fm.isExecutableFile(atPath:)) ?? source?.cliOnPath
-        }, desktop: {
-            CodexCLIConfiguration.installedDesktopCLI(home: home, preferredExecutable: preferredDesktop)?.path
-        }, desktopReplacement: { failed in
-            CodexCLIConfiguration.installedDesktopCLI(home: home, preferredExecutable: preferredDesktop, excluding: failed)?.path
-        })
+        do {
+            return try CodexCLIConfiguration.checked(selection: selection, previous: saved, allowBundledFallback: firstInstall,
+                                                     standaloneAccount: source?.accountDirectory, standalone: {
+                let locations = [home.appendingPathComponent(".local/bin/codex").path, "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
+                return locations.first(where: fm.isExecutableFile(atPath:)) ?? source?.cliOnPath
+            }, desktop: {
+                CodexCLIConfiguration.installedDesktopCLI(home: home, preferredExecutable: preferredDesktop)?.path
+            }, desktopReplacement: { failed in
+                CodexCLIConfiguration.installedDesktopCLI(home: home, preferredExecutable: preferredDesktop, excluding: failed)?.path
+            })
+        } catch where source != nil {
+            throw InstallFailure { language in
+                language.message(for: error) + language.text(
+                    "\n桌面账号使用 --desktop-cli，独立安装使用 --standalone-cli，自选路径设置 CODEX_QUOTA_CODEX。",
+                    "\nUse --desktop-cli for the desktop login, --standalone-cli for a standalone installation, or CODEX_QUOTA_CODEX for a chosen path.")
+            }
+        }
     }
 
     @discardableResult
     func checkCLI(selection: CodexCLISelection = .automatic) throws -> CodexCLIConfiguration.Source {
         let previous = try readInstalledFile(agent, limit: 64 * 1024)
-        let fresh = previous == nil && !fm.fileExists(atPath: app.path)
+        let fresh = !fm.fileExists(atPath: app.path)
         return try checkedCLI(selection: selection, previous: readerEnvironment(in: previous?.data), firstInstall: fresh).source
     }
 
@@ -588,8 +612,8 @@ struct UserInstallation {
 
             step = .stop
             if let service {
-                if pending.awaitingFirstOpen == true {
-                    try FirstOpenProcess.stop(bundleID: Self.label, token: pending.token, hash: pending.newApp.hash)
+                if pending.awaitingFirstOpen == true, manageService {
+                    try FirstOpenProcess.stop(bundleID: Self.label, token: pending.token, hash: pending.newApp.hash, executable: executable)
                 }
                 let current = try service.inspect()
                 guard !service.hasUnmanagedInstance(current.pid),
@@ -790,7 +814,7 @@ struct UserInstallation {
         let oldAppDirectory = oldApp == nil ? nil : BackupDirectory(at: app)
         let oldAgent = try readInstalledFile(agent, limit: 64 * 1024)
         let previousEnvironment = readerEnvironment(in: oldAgent?.data)
-        let cli = try checkedCLI(selection: selection, previous: previousEnvironment, firstInstall: oldApp == nil && oldAgent == nil)
+        let cli = try checkedCLI(selection: selection, previous: previousEnvironment, firstInstall: oldApp == nil)
         var environment = cli.environment
         if let source {
             let savedPython = previousEnvironment["CODEX_QUOTA_PYTHON"]
@@ -825,8 +849,18 @@ struct UserInstallation {
             throw InstallFailure("无法确认运行进程属于原组件，安装已停止。",
                                  "The running process could not be verified as the previous indicator. Installation stopped.")
         }
-        let needsFirstOpen = firstOpen != nil && service != nil && oldApp == nil && oldAgent == nil &&
-            getxattr(stage.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) > 0
+        let needsFirstOpen: Bool
+        if service != nil && oldApp == nil {
+            let size = getxattr(stage.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW)
+            guard size >= 0 || errno == ENOATTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            needsFirstOpen = size >= 0
+        } else {
+            needsFirstOpen = false
+        }
+        if needsFirstOpen && firstOpen == nil {
+            throw InstallFailure("此安装包需要 macOS 首次打开确认。请打开图形安装器，选择「检查并安装」。",
+                                 "This copy requires macOS first-open approval. Open the graphical installer and choose Check and install.")
+        }
 
         let plistBackup = savedAgent(token)
         if let oldAgent { try writeInstalledFile(oldAgent.data, to: plistBackup) }
@@ -873,8 +907,9 @@ struct UserInstallation {
                         guard remaining > 0 else { throw processStillRunning }
                         Thread.sleep(forTimeInterval: min(0.05, remaining))
                     }
+                    let currentAgent = try readInstalledFile(agent, limit: 64 * 1024)
                     guard try confirmed(), try appRecord(app) == incoming,
-                          try readInstalledFile(agent, limit: 64 * 1024) == nil else {
+                          currentAgent?.data == oldAgent?.data, currentAgent?.mode == oldAgent?.mode else {
                         throw invalidReceipt
                     }
                     guard !service.hasUnmanagedInstance(nil) else { throw processStillRunning }

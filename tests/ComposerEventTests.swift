@@ -142,6 +142,17 @@ struct ComposerEventTests {
         precondition(calls == 4 && elapsed == 3.5,
                      "A busy app at startup must get another activation attempt when ready")
 
+        for failure in [AXError.apiDisabled, .failure, .cannotComplete] {
+            var state = ComposerRendererActivation()
+            let retry = ComposerRendererActivation.perform(attempt: 0) { _ in failure }
+            precondition(retry.retryAfter == 0.5)
+            state.completed(failure, retryScheduled: true, at: 0)
+            precondition(!state.mayStart(at: 1), "Other observations must not duplicate a scheduled retry")
+            state.completed(failure, retryScheduled: false, at: 8)
+            precondition(!state.mayStart(at: 12.9) && state.mayStart(at: 13))
+            state.completed(.success, retryScheduled: false, at: 13)
+            precondition(!state.mayStart(at: 30))
+        }
         var attributes: [String] = []
         let unsupported = ComposerRendererActivation.perform(attempt: 0) { name in
             attributes.append(name)
