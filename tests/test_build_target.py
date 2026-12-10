@@ -31,7 +31,7 @@ class BuildTargetTests(unittest.TestCase):
         if not binary.exists():
             self.skipTest('build the app first')
         architecture = subprocess.check_output(['/usr/bin/uname', '-m'], text=True).strip()
-        subprocess.run(['/usr/bin/lipo', '-verify_arch', architecture, str(binary)], check=True)
+        subprocess.run(['/usr/bin/lipo', str(binary), '-verify_arch', architecture], check=True)
         info = subprocess.check_output(['xcrun', 'vtool', '-show-build', str(binary)], text=True)
         minimum = re.search(r'^\s*minos\s+([\d.]+)', info, re.MULTILINE)
         self.assertIsNotNone(minimum, 'Mach-O minimum macOS version is missing')
