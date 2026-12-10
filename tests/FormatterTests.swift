@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 @main
 struct FormatterTests {
@@ -77,6 +77,35 @@ struct FormatterTests {
         let ordered = QuotaFormatter.entries(plus, now: Date(timeIntervalSince1970: 1), timeZone: zone, dateStyle: .dayFirst)
         check(ordered[0].dateText ?? "", "02/01", "alternative date order")
         check(ordered[0].labeledPercent, "5h 83%", "compact period label")
+        check(QuotaFormatter.menuBarTitle([ordered[0]]).string, "83%", "one percentage")
+        let due = QuotaFormatter.menuBarTitle(Array(english.prefix(2)))
+        check(due.string, "Due / 64%", "dual mode preserves order after a reset")
+        precondition(due.attribute(.foregroundColor, at: 0, effectiveRange: nil) == nil)
+        precondition(due.attribute(.font, at: 0, effectiveRange: nil) == nil)
+        check(QuotaFormatter.menuBarTitle([]).string, "—", "empty menu bar quota")
+        let menuBarFont = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
+        let regularIcon = QuotaFormatter.menuBarIcon([])
+        precondition(regularIcon?.isTemplate == true)
+        precondition(QuotaFormatter.menuBarIcon(english) === regularIcon, "An expired window does not trigger a low-quota warning")
+        for percent in [100, 11, 10, 6, 0] {
+            let low = QuotaDisplay(percentText: "\(percent)%", resetText: "", detailText: "", titleText: "", remainingPercent: percent)
+            for entries in [[low], [low, ordered[0]], [ordered[0], low]] {
+                let icon = QuotaFormatter.menuBarIcon(entries)
+                precondition(icon != nil && (icon === regularIcon) == (percent > 10))
+                precondition(icon?.isTemplate == (percent > 10))
+                let title = QuotaFormatter.menuBarTitle(entries)
+                check(title.string, entries.map(\.percentText).joined(separator: " / "), "menu bar percentages")
+                let range = (title.string as NSString).range(of: low.percentText)
+                for i in 0..<title.length {
+                    let color = title.attribute(.foregroundColor, at: i, effectiveRange: nil) as? NSColor
+                    precondition(color == (percent <= 10 && NSLocationInRange(i, range) ? .systemRed : nil))
+                    if NSLocationInRange(i, range) {
+                        precondition(title.attribute(.font, at: i, effectiveRange: nil) as? NSFont == menuBarFont)
+                    }
+                }
+            }
+        }
+        precondition(QuotaFormatter.menuBarIcon([ordered[0]]) === regularIcon, "Recovered quota uses the system icon again")
         print("Formatter tests passed")
     }
 }

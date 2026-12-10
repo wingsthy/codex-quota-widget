@@ -48,7 +48,8 @@ final class QuotaView: NSView {
             return layout.labeledSizes(dual: entries.count > 1, compact: compactDates,
                                        primaryHasDate: entries.first?.dateText != nil)
         }
-        return compactDates ? Array(layout.fittingSizes.dropFirst()) : layout.fittingSizes
+        let sizes = layout.fittingSizes(for: entries.first?.remainingPercent)
+        return compactDates ? Array(sizes.dropFirst()) : sizes
     }
     var onPositionChanged: ((NSPoint) -> Void)?
     weak var controller: QuotaController?
@@ -109,14 +110,17 @@ final class QuotaView: NSView {
 
     fileprivate func shortcutMenu(for controller: QuotaController) -> NSMenu {
         let menu = NSMenu()
-        let refreshTitle = refreshFeedback == .cooldown ? QuotaRefreshFeedback.cooldown.title(in: language) : language.text("立即刷新", "Refresh now")
+        let refreshTitle = refreshFeedback == .cooldown ? language.text("请稍后刷新", "Try Again Shortly") : language.text("立即刷新", "Refresh Now")
         let refresh = NSMenuItem(title: refreshTitle, action: #selector(QuotaController.refreshNow), keyEquivalent: "")
         refresh.target = controller
         menu.addItem(refresh)
-        let edit = NSMenuItem(title: language.text("编辑样式…", "Edit appearance…"), action: #selector(QuotaController.openAppearanceEditor), keyEquivalent: "")
+        let setup = NSMenuItem(title: language.text("显示状态", "Show Status"), action: #selector(QuotaController.showSetup), keyEquivalent: "")
+        setup.target = controller
+        menu.addItem(setup)
+        let edit = NSMenuItem(title: language.text("编辑样式", "Edit Style"), action: #selector(QuotaController.openAppearanceEditor), keyEquivalent: "")
         edit.target = controller
         menu.addItem(edit)
-        let settings = NSMenuItem(title: language.text("偏好设置…", "Settings…"), action: #selector(QuotaController.openPreferences), keyEquivalent: "")
+        let settings = NSMenuItem(title: language.text("设置", "Setting"), action: #selector(QuotaController.openPreferences), keyEquivalent: "")
         settings.target = controller
         menu.addItem(settings)
         if !controller.automaticPlacementEnabled {
@@ -124,11 +128,8 @@ final class QuotaView: NSView {
             enable.target = controller
             menu.addItem(enable)
         }
-        let setup = NSMenuItem(title: language.text("显示状态", "Show status"), action: #selector(QuotaController.showSetup), keyEquivalent: "")
-        setup.target = controller
-        menu.addItem(setup)
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: language.text("退出额度圆环", "Quit quota indicator"), action: #selector(QuotaController.quit), keyEquivalent: "")
+        let quit = NSMenuItem(title: language.text("退出额度圆环", "Quit Quota Indicator"), action: #selector(QuotaController.quit), keyEquivalent: "")
         quit.target = controller
         menu.addItem(quit)
         return menu
@@ -213,13 +214,15 @@ final class QuotaView: NSView {
                      weight: .regular, color: .secondaryLabelColor, fontSize: fontSize)
             return
         }
-        drawText(item.percentText, in: NSRect(x: 21, y: 0, width: layout.percentWidth, height: bounds.height),
+        let percentWidth = layout.percentageColumn(for: item.remainingPercent)
+        drawText(item.percentText, in: NSRect(x: 21, y: 0, width: percentWidth, height: bounds.height),
                  weight: .medium, color: QuotaAppearance.color(quotaAppearance.percentTextColor) ?? .labelColor)
-        let resetWidth = bounds.width - layout.resetX - 3
+        let resetX = 21 + percentWidth + 3
+        let resetWidth = bounds.width - resetX - 3
         if resetWidth >= layout.dateWidth {
             let reset = !compactDates && resetWidth >= layout.resetWidth ? item.resetText :
                 item.dateText ?? String(item.resetText.split(separator: " ").first ?? Substring(item.resetText))
-            drawText(reset, in: NSRect(x: layout.resetX, y: 0, width: resetWidth, height: bounds.height),
+            drawText(reset, in: NSRect(x: resetX, y: 0, width: resetWidth, height: bounds.height),
                      weight: .regular, color: QuotaAppearance.color(quotaAppearance.resetTextColor) ?? .secondaryLabelColor)
         }
     }
@@ -301,8 +304,13 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     private lazy var quotaFeed = QuotaFeed { [weak self] value in
         guard let self else { return }
         if !self.preview { self.quotaHistory.maintain(at: Date().timeIntervalSince1970) }
-        if case .accountChanged = value { self.periodSelection.reset() }
+        if case .accountChanged = value {
+            self.periodSelection.reset()
+            self.overviewPresentation.clearCreditDetails()
+        }
+        if case .failure(false, _, _) = value { self.overviewPresentation.clearCreditDetails() }
         if case .snapshot(let snapshot) = value {
+            self.overviewPresentation.observeCreditCount(snapshot.reset_credits_available)
             self.sourceRepairMessage = nil
             self.overviewPresentation.showSourceRepair(nil, busy: false)
             self.overviewPresentation.retainTrends(for: snapshot, now: Date())
@@ -487,6 +495,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             settings.window?.center()
             updateLoginStartup(nil)
         }
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
         preferencesWindow?.window?.makeKeyAndOrderFront(nil)
     }
 
@@ -726,16 +735,20 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             let setup = QuotaSetupWindow(presentation: overviewPresentation, firstRun: firstRun) { [weak self] in
                 self?.performOverviewAction($0)
             }
-            setup.onClose = { [weak self] in self?.setupWindow = nil }
+            setup.onClose = { [weak self] in
+                self?.overviewPresentation.collapseCreditDetails()
+                self?.setupWindow = nil
+            }
             setupWindow = setup
         }
         updateSetup(showing: true)
         setupWindow?.showWindow(nil)
-        if !setupCodexIsActive, !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
     }
 
     private func performOverviewAction(_ action: QuotaSetupAction) {
         switch action {
+        case .prepareCreditDetails: overviewPresentation.prepareCreditDetails(load: loadCreditDetails)
+        case .toggleCreditDetails: overviewPresentation.toggleCreditDetails(load: loadCreditDetails)
         case .refresh: startManualRefresh(showOnPill: false)
         case .authorize: requestPlacementPermission()
         case .openAccessibilitySettings: openAccessibilitySettings()
@@ -751,12 +764,19 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func loadCreditDetails(_ id: UUID) {
+        quotaFeed.refreshManually(creditDetails: true) { [weak self] response in
+            if case .creditDetails(let dates) = response {
+                self?.overviewPresentation.finishCreditDetails(id, result: .loaded(dates))
+            } else {
+                self?.overviewPresentation.finishCreditDetails(id, result: .failed)
+            }
+        }
+    }
+
     func toggleQuotaOverview(relativeTo anchor: NSView) {
         guard anchor.window != nil else { return }
-        if overviewPopover?.isShown == true, overviewPopover?.anchorView === anchor {
-            overviewPopover?.close()
-            return
-        }
+        if overviewPopover?.closeIfShown(relativeTo: anchor) == true { return }
         if overviewPopover == nil {
             overviewPopover = QuotaOverviewPopover(presentation: overviewPresentation) { [weak self] in
                 self?.performOverviewAction($0)
@@ -778,10 +798,10 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             if statusItem == nil {
                 let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
                 let button = item.button
-                button?.image = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: nil)
                 button?.imagePosition = .imageLeading
                 button?.target = self
                 button?.action = #selector(openMenuBarOverview(_:))
+                button?.sendAction(on: .leftMouseDown)
                 button?.setAccessibilityLabel(preferences.language.text("Codex 额度", "Codex quota"))
                 statusItem = item
             }
@@ -796,15 +816,15 @@ final class QuotaController: NSObject, NSApplicationDelegate {
 
     private func updateMenuBarReading() {
         guard let button = statusItem?.button else { return }
-        let entries = view.entries.prefix(preferences.policy == .dual ? 2 : 1)
-        let reading = entries.map {
-            preferences.policy.needsPeriodLabel ? $0.labeledPercent : ($0.percentText.isEmpty ? $0.resetText : $0.percentText)
-        }.joined(separator: "  ")
-        let title = reading.isEmpty ? "—" : reading
-        if button.title != title { button.title = title }
+        let apiKey = quotaReading.failure == .apiKey
+        let icon = QuotaFormatter.menuBarIcon(apiKey ? [] : view.entries)
+        if button.image !== icon { button.image = icon }
+        let title = apiKey ? NSAttributedString(string: "API Key") : QuotaFormatter.menuBarTitle(view.entries)
+        if !button.attributedTitle.isEqual(to: title) { button.attributedTitle = title }
         if statusItemSpokenReading != view.quotaLabel {
             statusItemSpokenReading = view.quotaLabel
             button.setAccessibilityValue(view.quotaLabel)
+            button.toolTip = view.quotaLabel
         }
     }
 
@@ -961,6 +981,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                         self.quotaAlerts.invalidateObservation()
                         self.quotaHistory.invalidateObservation()
                         self.overviewPresentation.showTrends([:])
+                        self.overviewPresentation.clearCreditDetails()
                         self.quotaReading.update(.accountChanged(loggedOut: false), uptime: ProcessInfo.processInfo.systemUptime)
                         self.render()
                     case .failure(let error):
@@ -976,13 +997,8 @@ final class QuotaController: NSObject, NSApplicationDelegate {
 
     private func updateSetup(showing: Bool = false, reading: QuotaReading.Display? = nil, renderedAt: Date? = nil) {
         if overviewPopover?.anchorView === view, !panel.isVisible { overviewPopover?.close() }
-        let window = setupWindow?.window
         let popoverShown = overviewPopover?.isShown == true
-        guard showing || window != nil || popoverShown else { return }
-        if !showing, let window, !window.isKeyWindow, !NSApp.isActive, !setupCodexIsActive {
-            if window.isVisible { window.orderOut(nil) }
-            if !popoverShown { return }
-        }
+        guard showing || setupWindow?.window?.isVisible == true || popoverShown else { return }
         let now = renderedAt ?? Date()
         let current = reading ?? quotaReading.display(now: now.timeIntervalSince1970,
                                                       uptime: ProcessInfo.processInfo.systemUptime)
@@ -1010,7 +1026,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             trusted: automaticPlacementEnabled, codexActive: setupCodexIsActive,
             aligned: confirmedComposerVisible,
             obstructed: placementStatus == .obstructed, snapshot: snapshot, cached: cached,
-            quotaFailure: failure,
+            quotaFailure: failure, apiKeyBilling: quotaReading.failure == .apiKey,
             canRepairSource: installedForSourceRepair &&
                 (quotaReading.failure == .cliMissing || quotaReading.failure == .cliLaunch),
             appearance: view.quotaAppearance, mode: displayMode, now: now,
@@ -1020,8 +1036,6 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         overviewPresentation.update(overview)
         setupWindow?.layout(for: overview, on: panel.screen)
         if popoverShown { overviewPopover?.layout(windowCount: overview.windows.count) }
-        if !showing, let window, !window.isVisible,
-           window.isKeyWindow || NSApp.isActive || setupCodexIsActive { window.orderFrontRegardless() }
     }
 
     private func initialPosition() -> NSPoint {
@@ -1804,14 +1818,17 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             let feedback: QuotaRefreshFeedback
             let duration: TimeInterval
             switch result {
-            case .updated:
+            case .updated, .creditDetails:
                 feedback = .updated
                 duration = 2
-            case .cooldown:
+            case .cooldown, .deferred:
                 feedback = .cooldown
                 duration = 2
-            case .deferred:
-                feedback = .attention(self.preferences.language.text("等待自动重试", "Waiting to retry"))
+            case .retryAfter(let delay):
+                feedback = .retryAt(Date().addingTimeInterval(delay))
+                duration = 4
+            case .reconnecting:
+                feedback = .reconnecting
                 duration = 4
             case .failed(let reason):
                 feedback = .attention(reason.presentation(in: self.preferences.language)?.label ?? self.preferences.language.text("刷新失败", "Refresh failed"))

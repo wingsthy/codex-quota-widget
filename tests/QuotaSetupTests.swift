@@ -10,7 +10,82 @@ struct QuotaSetupTests {
         return QuotaSetupStatus(placement: placement, hasQuota: hasQuota, quotaUnavailable: unavailable)
     }
 
+    private static func testCreditDetailsReuse() {
+        let model = QuotaSetupPresentation()
+        let now = Date()
+        let nearExpiry = Int(now.timeIntervalSince1970) + 60
+        let later = nearExpiry + 3600
+        let snapshot = QuotaSnapshot(status: "ok", fetched_at: now.timeIntervalSince1970, windows: [], reset_credits_available: 2)
+        model.update(QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false, snapshot: snapshot))
+        func rows(_ times: [Int?]) -> [QuotaResetCredit] { times.map { QuotaResetCredit(expiresAt: $0) } }
+        let exact = QuotaResetCredit(expiresAt: nearExpiry)
+        precondition(exact.remainingLabel(at: Date(timeIntervalSince1970: TimeInterval(nearExpiry)), language: .english) == "Expired")
+        precondition(exact.remainingLabel(at: Date(timeIntervalSince1970: TimeInterval(nearExpiry - 172800)), language: .english) == "Expires in 2 days")
+        precondition(QuotaResetCredit(expiresAt: nil).remainingLabel(at: now, language: .english) == "No expiry")
+        let credit = QuotaResetCredit(expiresAt: 1100, grantedAt: 100)
+        for (timestamp, percent) in [(0, 100), (100, 100), (600, 50), (1000, 10), (1099, 1), (1100, 0), (1200, 0)] {
+            precondition(credit.remainingValidityPercent(at: Date(timeIntervalSince1970: Double(timestamp))) == percent)
+        }
+        for undated in [exact, QuotaResetCredit(expiresAt: nil, grantedAt: 10),
+                        QuotaResetCredit(expiresAt: 10, grantedAt: 10), QuotaResetCredit(expiresAt: 10, grantedAt: 20)] {
+            precondition(undated.remainingValidityPercent(at: now) == nil)
+        }
+        var reads: [UUID] = []
+        func load(_ id: UUID) { reads.append(id) }
+        model.prepareCreditDetails(now: now, load: load)
+        model.toggleCreditDetails(load: load)
+        precondition(reads.count == 1 && model.creditDetailsExpanded)
+        model.finishCreditDetails(reads[0], result: .loaded(rows([nearExpiry, later])), now: now)
+        model.collapseCreditDetails()
+        model.toggleCreditDetails(load: load)
+        precondition(reads.count == 1 && model.creditDetails == .loaded(rows([nearExpiry, later])))
+        model.prepareCreditDetails(now: Date(timeIntervalSince1970: TimeInterval(nearExpiry)), load: load)
+        precondition(reads.count == 2)
+        model.clearCreditDetails()
+        model.finishCreditDetails(reads[1], result: .loaded(rows([later])), now: now)
+        precondition(!model.creditDetailsExpanded && model.creditDetails == .idle)
+        model.prepareCreditDetails(now: now, load: load)
+        model.finishCreditDetails(reads[2], result: .loaded(rows([later, nil])), now: now)
+        model.prepareCreditDetails(now: now.addingTimeInterval(599), load: load)
+        precondition(reads.count == 3)
+        model.prepareCreditDetails(now: now.addingTimeInterval(600), load: load)
+        precondition(reads.count == 4)
+        model.finishCreditDetails(reads[3], result: .failed)
+        model.prepareCreditDetails(load: load)
+        precondition(reads.count == 5)
+        model.finishCreditDetails(reads[4], result: .loaded(rows([later, nil])))
+        model.observeCreditCount(1)
+        precondition(model.creditDetails == .idle)
+    }
+
+    private static func testGatewayUsage() throws {
+        let valid = QuotaGateway.dashboard("https://gateway.example:8443/dashboard")!
+        precondition(QuotaGateway.endpoint(for: valid)?.absoluteString == "https://gateway.example:8443/v1/usage")
+        for address in ["http://gateway.example", "https://user:password@gateway.example", "https://gateway.example/?key=abc", "https://gateway.example/#token"] {
+            precondition(QuotaGateway.dashboard(address) == nil)
+        }
+        func rows(_ json: String) throws -> [(String, String)] {
+            try JSONDecoder().decode(QuotaGateway.Usage.self, from: Data(json.utf8)).rows(in: .english)
+        }
+        let wallet = try rows(#"{"balance":0}"#)
+        precondition(wallet.count == 1 && wallet[0].0 == "Wallet balance" && wallet[0].1.contains("0"))
+        let cap = try rows(#"{"mode":"quota_limited","status":"quota_exhausted","quota":{"remaining":0,"used":12,"limit":12}}"#)
+        precondition(cap.map { $0.0 } == ["Status", "Remaining quota", "Used", "Limit"])
+        let plan = try rows(#"{"subscription":{"weekly_usage_usd":2,"weekly_limit_usd":8},"balance":99}"#)
+        precondition(plan.count == 1 && plan[0].0 == "This week")
+        let missing = try rows("{}")
+        precondition(missing.isEmpty)
+    }
+
     static func main() throws {
+        precondition(QuotaDisplayMode.allCases == [.composer, .menuBar, .both])
+        let retry = QuotaRefreshFeedback.retryAt(Date())
+        precondition(retry.title(in: .english).hasPrefix("Retry around "))
+        precondition(retry.title(in: .chinese).contains("重试"))
+        for waiting in [retry, .cooldown, .reconnecting] {
+            precondition(waiting.symbol == "clock" && waiting.tint == .secondaryLabelColor)
+        }
+        precondition(QuotaRefreshFeedback.attention("Request timed out").symbol == "exclamationmark.circle")
         precondition(status(trusted: false) == .permission)
         precondition(QuotaAccessibilitySettings.paneName(in: .english, osMajorVersion: 26) == "Accessibility")
         precondition(QuotaAccessibilitySettings.paneName(in: .english, osMajorVersion: 27) == "Device Control and Data Access")
@@ -26,6 +101,8 @@ struct QuotaSetupTests {
         precondition(status(hasQuota: false, unavailable: true) == .unavailable)
         precondition(status() == .ready)
         testQuotaOverview()
+        testCreditDetailsReuse()
+        try testGatewayUsage()
         testRecoveryControls()
         testInstallationMessages()
         try testLaunchReportRetry()

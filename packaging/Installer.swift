@@ -46,7 +46,7 @@ struct QuotaInstaller {
         if arguments.contains("--check-cli") {
             do {
                 let source = try installation.checkCLI(selection: selection)
-                print(source.label(in: language) + language.text(" · ChatGPT 已登录", " · Signed in with ChatGPT"))
+                print(source.label(in: language) + language.text(" · Codex 已登录", " · Signed in to Codex"))
             } catch { fputs("\(language.message(for: error))\n", stderr); exit(1) }
             return
         }
@@ -55,7 +55,7 @@ struct QuotaInstaller {
                 let result = try installation.install(payload: payload, selection: selection)
                 print("Installed: \(installation.app.path)")
                 if let backup = result.backup { print("Previous app retained: \(backup.path)") }
-                print(result.source.label(in: language) + language.text(" · ChatGPT 已登录", " · Signed in with ChatGPT"))
+                print(result.source.label(in: language) + language.text(" · Codex 已登录", " · Signed in to Codex"))
                 if let status = result.status { print(status.message(in: language)) }
                 if let warning = result.maintenanceWarning { print(warning.displayed(in: language)) }
             } catch { fputs("\(language.message(for: error))\n", stderr); exit(1) }
@@ -100,7 +100,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         window.isReleasedWhenClosed = false
         let title = NSTextField(labelWithString: language.text("Codex 额度圆环", "Codex Quota Overlay"))
         title.font = .systemFont(ofSize: 24, weight: .semibold)
-        let detail = NSTextField(wrappingLabelWithString: language.text("自签名 Beta · Apple 芯片 · macOS 13+ · 未公证\n\n安装到 ~/Applications，并设置当前用户登录启动。\n内置私有 Python。要在输入框旁显示圆环，请允许辅助功能。\n安装器会检查所选 Codex CLI 的 ChatGPT 登录状态。", "Self-signed Beta · Apple silicon · macOS 13+ · Not notarized\n\nInstalls in ~/Applications and starts at login. Python is included.\nAllow Accessibility access to place the indicator next to the Codex composer.\nThe installer checks ChatGPT sign-in for the selected Codex CLI."))
+        let detail = NSTextField(wrappingLabelWithString: language.text("自签名 Beta · Apple 芯片 · macOS 13+ · 未公证\n\n安装到 ~/Applications，并设置当前用户登录启动。\n内置私有 Python。要在输入框旁显示圆环，请允许辅助功能。\n安装器会检查所选 Codex CLI 的登录状态。", "Self-signed Beta · Apple silicon · macOS 13+ · Not notarized\n\nInstalls in ~/Applications and starts at login. Python is included.\nAllow Accessibility access to place the indicator next to the Codex composer.\nThe installer checks sign-in for the selected Codex CLI."))
         detail.font = .systemFont(ofSize: 13)
         detail.textColor = .secondaryLabelColor
         install.title = language.text("检查并安装", "Check and install")
@@ -252,7 +252,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [self] in
                 setBusy(false)
                 switch result {
-                case .success(let source): showStatus(source.label(in: language) + language.text(" · ChatGPT 已登录", " · Signed in with ChatGPT"))
+                case .success(let source): showStatus(source.label(in: language) + language.text(" · Codex 已登录", " · Signed in to Codex"))
                 case .failure(let error): showStatus(language.message(for: error))
                 }
             }

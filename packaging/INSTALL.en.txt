@@ -40,8 +40,8 @@ service’s retry schedule.
 
 An update signed with a different identity stops before replacing the installed
 app. If recovery reports a problem, keep the listed backups and reopen the installer.
-After a verified upgrade, the installer rotates the two newest automatic
-backups with verified directories and signatures. Manual backups, replaced
+After a verified upgrade, the installer keeps only the most recent automatic
+backup with a verified directory and signature for rollback. Manual backups, replaced
 directories, and backups tracked only by name in older versions are preserved.
 
 To uninstall, open Uninstall.command from the mounted disk image. The uninstaller

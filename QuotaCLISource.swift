@@ -40,7 +40,7 @@ enum CodexPreflight {
         }
     }
 
-    static func check(environment: [String: String], timeout: TimeInterval = 5) throws {
+    static func check(environment: [String: String], timeout: TimeInterval = 5, allowAPIKey: Bool = true) throws {
         guard let path = environment["CODEX_QUOTA_CODEX"] else {
             throw Failure.missing
         }
@@ -59,7 +59,8 @@ enum CodexPreflight {
         let login = try run(path, ["login", "status"], environment: environment, timeout: timeout)
         let status = login.output.lowercased()
         if login.status == 0 && status.contains("logged in using chatgpt") { return }
-        if login.status == 0 && status.contains("api key") {
+        if login.status == 0 && status.contains("logged in using an api key") {
+            if allowAPIKey { return }
             throw Failure.apiKey
         }
         if status.contains("not logged in") {
@@ -217,7 +218,7 @@ enum CodexPreflight {
     }
 }
 
-enum CodexCLISelection {
+enum CodexCLISelection: Equatable {
     case automatic, standalone, desktop, custom(String)
 
     static func sourceInstall(arguments: [String], configuredPath: String?) throws -> Self {
@@ -283,10 +284,19 @@ struct CodexCLIConfiguration {
             }
         }
         let primary = Self(selection: selection, previous: previous, standaloneAccount: standaloneAccount, standalone: standalone, desktop: desktop)
+        let preferSubscription = allowBundledFallback && primary.source == .standalone && selection == .automatic &&
+            (previous.isEmpty || previous == ["CODEX_HOME": ""])
         do {
-            try CodexPreflight.check(environment: primary.environment)
+            try CodexPreflight.check(environment: primary.environment, allowAPIKey: !preferSubscription)
             return primary
         } catch let failure as CodexPreflight.Failure {
+            if case .apiKey = failure, preferSubscription {
+                if let path = desktop() {
+                    let bundled = Self(selection: .desktop, previous: [:], standalone: { nil }, desktop: { path })
+                    if (try? CodexPreflight.check(environment: bundled.environment, allowAPIKey: false)) != nil { return bundled }
+                }
+                return primary
+            }
             let primaryError = primary.preflightError(failure)
             // Source installs may explicitly supply an empty CODEX_HOME.
             // That uses the default login without selecting another account.
@@ -517,7 +527,7 @@ struct CodexCLIConfiguration {
             let result = try CodexPreflight.run(runtime.executable.path,
                 runtime.arguments + [resources.appendingPathComponent("quota_reader.py").path, "--check-quota"],
                 environment: runtime.environment, timeout: 10)
-            guard result.status == 0, result.output.trimmingCharacters(in: .whitespacesAndNewlines) == "ok" else {
+            guard result.status == 0, ["ok", "api-key"].contains(result.output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 throw InstallFailure("新来源暂时读不到额度。原配置已保留，请检查登录或网络后重试。",
                                      "The new source could not read quota. Your previous selection is still active. Check sign-in or network access and try again.")
             }

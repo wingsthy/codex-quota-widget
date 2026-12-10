@@ -204,7 +204,7 @@ final class QuotaAppearanceWindow: NSWindowController, NSWindowDelegate {
         preview.entries = [QuotaDisplay(percentText: "\(percent)%", resetText: "12/31 18:30",
                                         detailText: "", titleText: language.text("样式预览", "Appearance preview"), remainingPercent: percent)]
         preview.setAccessibilityLabel(language.text("样式预览，\(percent)%", "Appearance preview, \(percent)%"))
-        previewWidth.constant = preview.layout.panelSize.width
+        previewWidth.constant = preview.fittingSizes[0].width
         previewHeight.constant = preview.layout.panelSize.height
         fontValue.stringValue = "\(Double(draft.fontSize).formatted(.number.precision(.fractionLength(0...2)))) pt"
         restoreButton.isEnabled = !saving && draft != .standard

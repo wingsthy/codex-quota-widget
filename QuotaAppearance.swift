@@ -100,16 +100,28 @@ struct QuotaAppearance: Encodable, Equatable {
 
 struct QuotaAppearanceLayout {
     let percentWidth: CGFloat
+    private let singleDigitWidth: CGFloat
+    private let doubleDigitWidth: CGFloat
     let resetWidth: CGFloat
     let dateWidth: CGFloat
     let panelSize: CGSize
     let labeledWidth: CGFloat
     let dualWidth: CGFloat
 
-    var resetX: CGFloat { 21 + percentWidth + 3 }
-    var fittingSizes: [CGSize] {
-        [panelSize, CGSize(width: resetX + dateWidth + 3, height: panelSize.height),
-         CGSize(width: resetX, height: panelSize.height)]
+    func percentageColumn(for percent: Int?) -> CGFloat {
+        guard let percent else { return percentWidth }
+        switch percent {
+        case 0...9: return singleDigitWidth
+        case 10...99: return doubleDigitWidth
+        default: return percentWidth
+        }
+    }
+
+    func fittingSizes(for percent: Int?) -> [CGSize] {
+        let resetX = 21 + percentageColumn(for: percent) + 3
+        return [resetWidth + 3, dateWidth + 3, 0].map {
+            CGSize(width: resetX + $0, height: panelSize.height)
+        }
     }
 
     func labeledDateWidth(dual: Bool) -> CGFloat {
@@ -137,8 +149,12 @@ struct QuotaAppearanceLayout {
             (text as NSString).size(withAttributes: [.font: font]).width
         }
         let unknown = (isChinese ? QuotaLanguage.chinese : .english).shortUnknown
-        let percentage = (0...100).map { width("\($0)%", font: medium) }.max() ?? 0
-        percentWidth = ceil(max(percentage, width(unknown, font: medium))) + 1
+        // Reserve equal space within each digit count so a reading like 9% to 8% stays still.
+        let single = (0...9).map { width("\($0)%", font: medium) }.max() ?? 0
+        let double = (10...99).map { width("\($0)%", font: medium) }.max() ?? 0
+        singleDigitWidth = ceil(single) + 3
+        doubleDigitWidth = ceil(double) + 1
+        percentWidth = ceil(max(single, double, width("100%", font: medium), width(unknown, font: medium))) + 1
         let digitWidth = (0...9).map { width(String($0), font: regular) }.max() ?? 0
         resetWidth = ceil(8 * digitWidth + width("/ :", font: regular)) + 2
         dateWidth = ceil(4 * digitWidth + width("/", font: regular)) + 2

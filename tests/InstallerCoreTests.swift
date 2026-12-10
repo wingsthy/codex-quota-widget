@@ -224,6 +224,9 @@ struct InstallerCoreTests {
         let bundledWithoutAPIKey = try CodexCLIConfiguration.checked(selection: .automatic, previous: [:], allowBundledFallback: true,
             standalone: { defaultCLI.path }, desktop: { legacy.path })
         precondition(bundledWithoutAPIKey.source == .desktop)
+        let apiOnly = try CodexCLIConfiguration.checked(selection: .automatic, previous: [:], allowBundledFallback: true,
+            standalone: { defaultCLI.path }, desktop: { nil })
+        precondition(apiOnly.source == .standalone)
         try executable(at: defaultCLI, script: loggedIn.replacingOccurrences(of: "Logged in using ChatGPT", with: "Unexpected sign-in result"))
         let unknownFallback = try CodexCLIConfiguration.checked(selection: .automatic, previous: [:], allowBundledFallback: true,
             standalone: { defaultCLI.path }, desktop: { legacy.path })
@@ -318,7 +321,8 @@ struct InstallerCoreTests {
         precondition(afterRejectedUpgrade == originalAgent)
         try UserInstallation.verify(backend.app, against: payload)
         try executable(at: customCLI, script: customScript.replacingOccurrences(of: "Logged in using ChatGPT", with: "Logged in using an API key - PRIVATE-FIXTURE"))
-        expectFailure("使用 API Key 登录") { try backend.checkCLI() }
+        let apiSource = try backend.checkCLI()
+        precondition(apiSource == .saved, "A saved API key source remains usable without changing accounts")
         try executable(at: badCLI, script: "exec /bin/sleep 30\n")
         var timeoutEnvironment = env
         timeoutEnvironment["CODEX_QUOTA_CODEX"] = badCLI.path
@@ -1005,12 +1009,12 @@ struct InstallerCoreTests {
             precondition(result.maintenanceWarning == nil && result.backup != nil)
         }
         let managed = try backupTokens(in: backend.support.appendingPathComponent("managed-backups.json"))
-        precondition(managed.count == 2)
+        precondition(managed.count == 1)
         for token in managed {
             try UserInstallation.verify(URL(fileURLWithPath: backend.app.path + ".backup-" + token.uuidString), against: backend.app)
         }
         let backupNames = try fm.contentsOfDirectory(atPath: backend.app.deletingLastPathComponent().path)
-        precondition(backupNames.filter { $0.hasPrefix("Codex Quota Overlay.app.backup-") }.count == 3)
+        precondition(backupNames.filter { $0.hasPrefix("Codex Quota Overlay.app.backup-") }.count == 2)
         precondition(fm.fileExists(atPath: unmanagedBackup.path))
         try testBackupRetention(backend, payload: payload, service: service, tracked: managed)
         precondition(fm.fileExists(atPath: unmanagedBackup.path))
@@ -1081,18 +1085,17 @@ struct InstallerCoreTests {
         precondition(recovered == .rolledBack && untouched && indexUnchanged,
                      "A failed commit must not prune or register historical backups")
 
-        let invalid = prior[1].appendingPathComponent("Contents/Resources/quota_reader.py")
+        let invalid = prior[0].appendingPathComponent("Contents/Resources/quota_reader.py")
         let damaged = Data("isolated signed resource mismatch".utf8)
         try damaged.write(to: invalid)
         let result = try backend.install(payload: payload, serviceOverride: service, startupTimeout: 0.3)
         precondition(result.maintenanceWarning != nil, "A modified backup must be reported and kept")
         let untouchedInvalid = try Data(contentsOf: invalid)
         precondition(untouchedInvalid == damaged)
-        try UserInstallation.verify(prior[0], against: backend.app)
         try UserInstallation.verify(result.backup!, against: backend.app)
         let retained = try backupTokens(in: index)
-        precondition(retained.count == 3,
-                     "An unverified backup must not consume either of the two verified backup slots")
+        precondition(retained.count == 2 && retained.contains(tracked[0]),
+                     "A damaged backup must be preserved in addition to the single verified rollback")
     }
 
     private static func testBackupProvenance(root: URL, payload: URL) throws {
@@ -1116,7 +1119,6 @@ struct InstallerCoreTests {
 
         _ = try upgrade(.custom(cli.path))
         let oldest = try upgrade().backup!
-        let recent = try upgrade().backup!
         let original = oldest.deletingLastPathComponent().appendingPathComponent("manual-original.app")
         try fm.moveItem(at: oldest, to: original)
         try UserInstallation.run("/usr/bin/ditto", [payload.path, oldest.path])
@@ -1124,8 +1126,8 @@ struct InstallerCoreTests {
         let result = try upgrade()
         require(fm.fileExists(atPath: oldest.path), "The installer deleted a manual copy that replaced a registered backup.")
         require(fm.fileExists(atPath: original.path), "The installer deleted the moved original backup.")
-        require(fm.fileExists(atPath: recent.path) && result.backup.map { fm.fileExists(atPath: $0.path) } == true,
-                "The installer did not retain both recent managed backups.")
+        require(result.backup.map { fm.fileExists(atPath: $0.path) } == true,
+                "The installer did not retain the latest verified rollback.")
         require(result.maintenanceWarning != nil, "A replacement backup must be reported as unverified.")
 
         let index = backend.support.appendingPathComponent("managed-backups.json")
@@ -1139,7 +1141,7 @@ struct InstallerCoreTests {
         _ = try upgrade()
         require(legacyTokens.allSatisfy { fm.fileExists(atPath: backend.app.path + ".backup-" + $0.uuidString) },
                 "Migration pruned a backup with only a legacy name record.")
-        print("Backup cleanup preserved a same-signer manual replacement, legacy backups, and both recent managed backups.")
+        print("Backup cleanup preserved a same-signer manual replacement, legacy backups, and the latest verified rollback.")
     }
 
     private static func backupTokens(in index: URL) throws -> [UUID] {
@@ -1195,7 +1197,7 @@ struct InstallerCoreTests {
         try require(recovered.message(in: .english).contains("Backup maintenance is complete."),
                     "The installer must distinguish keeping the committed upgrade from rolling back.")
         let after = try trackedBackups()
-        try require(after == [prior[1], committedToken!], "Recovery did not register the latest backup and retain the latest two.")
+        try require(after == [committedToken!] && Set(after).isDisjoint(with: prior), "Recovery did not register the latest backup and retire the previous rollback.")
         let actual = try fm.contentsOfDirectory(atPath: backend.app.deletingLastPathComponent().path)
             .filter { $0.hasPrefix(backend.app.lastPathComponent + ".backup-") }
         let expected = after.map { backend.app.lastPathComponent + ".backup-\($0)" } + [manual.lastPathComponent]

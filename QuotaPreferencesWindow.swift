@@ -10,6 +10,7 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
         @Published var loginStartup: Bool?
         @Published var writingLogin = false
         @Published var loginError = false
+        @Published var portalDraft = ""
         @Published var page = Page.general
         @Published var pause: QuotaDisplayPause = .none
         @Published var alerts: QuotaUsageNotifications.Status = .off
@@ -23,6 +24,8 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
     }
 
     private struct Settings: View {
+        @AppStorage(QuotaGateway.dashboardKey) private var gatewayAddress = ""
+
         @ObservedObject var model: Model
         @ObservedObject var updates: QuotaUpdates
         let save: (QuotaPreferences) -> Void
@@ -58,16 +61,29 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
 
         private var quotaSettings: some View {
             Form {
-                Picker(t("常驻额度", "Visible quota"), selection: setting(\.policy)) {
-                    Text(t("默认周期", "Default period")).tag(QuotaDisplayPolicy.automatic)
-                    Text(t("优先 5 小时", "Prefer 5-hour quota")).tag(QuotaDisplayPolicy.fiveHour)
-                    Text(t("优先周额度", "Prefer weekly quota")).tag(QuotaDisplayPolicy.weekly)
-                    Text(t("剩余比例最低", "Lowest remaining percentage")).tag(QuotaDisplayPolicy.lowest)
-                    Text(t("双周期", "Both periods")).tag(QuotaDisplayPolicy.dual)
+                Group {
+                    Picker(t("常驻额度", "Visible quota"), selection: setting(\.policy)) {
+                        Text(t("默认周期", "Default period")).tag(QuotaDisplayPolicy.automatic)
+                        Text(t("优先 5 小时", "Prefer 5-hour quota")).tag(QuotaDisplayPolicy.fiveHour)
+                        Text(t("优先周额度", "Prefer weekly quota")).tag(QuotaDisplayPolicy.weekly)
+                        Text(t("剩余比例最低", "Lowest remaining percentage")).tag(QuotaDisplayPolicy.lowest)
+                        Text(t("双周期", "Both periods")).tag(QuotaDisplayPolicy.dual)
+                    }
+                    Text(t("空间缩小时，双周期依次缩为短日期和带周期标签的单项。完整数据在额度概览中。", "In narrow windows, both periods use a short date, then collapse to one labeled period. The overview shows both."))
+                        .font(.caption).foregroundStyle(.secondary)
+                    Divider()
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(t("公司网关控制台", "Company gateway dashboard")).font(.headline)
+                        TextField("https://…/dashboard", text: $model.portalDraft).textFieldStyle(.roundedBorder)
+                        HStack {
+                            Text(t("支持提供 /v1/usage 的网关。", "Supports gateways offering /v1/usage.")).font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button(t("保存", "Save")) { gatewayAddress = QuotaGateway.dashboard(model.portalDraft)?.absoluteString ?? "" }
+                                .disabled(model.portalDraft == gatewayAddress || (!model.portalDraft.isEmpty && QuotaGateway.dashboard(model.portalDraft) == nil))
+                        }
+                    }.onAppear { model.portalDraft = gatewayAddress }
+                    Divider()
                 }
-                Text(t("空间缩小时，双周期依次缩为短日期和带周期标签的单项。完整数据在额度概览中。", "In narrow windows, both periods use a short date, then collapse to one labeled period. The overview shows both."))
-                    .font(.caption).foregroundStyle(.secondary)
-                Divider()
                 Toggle(t("额度提醒", "Quota alerts"), isOn: setting(\.alerts.enabled))
                 if model.preferences.alerts.enabled {
                     HStack(spacing: 14) {
@@ -101,9 +117,9 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
             case .general:
                 Form {
                     Picker(t("显示方式", "Show quota in"), selection: Binding(get: { model.displayMode }, set: changeMode)) {
-                        Text(t("仅输入框", "Composer only")).tag(QuotaDisplayMode.composer)
-                        Text(t("输入框与菜单栏", "Composer and menu bar")).tag(QuotaDisplayMode.both)
-                        Text(t("仅菜单栏", "Menu bar only")).tag(QuotaDisplayMode.menuBar)
+                        ForEach(QuotaDisplayMode.allCases, id: \.self) { mode in
+                            Text(mode.title(in: model.preferences.language)).tag(mode)
+                        }
                     }
                     if let login = model.loginStartup {
                         Toggle(t("登录 macOS 后启动", "Start at login"),
@@ -226,8 +242,8 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
          diagnostics: @escaping () -> Void, clearHistory: @escaping () -> Void) {
         model = Model(preferences, mode: mode)
         let contentSize = NSSize(width: 500, height: 315)
-        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: contentSize),
-                            styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
+        let panel = QuotaClosableWindow(contentRect: NSRect(origin: .zero, size: contentSize),
+                            styleMask: [.titled, .closable],
                             backing: .buffered, defer: false)
         panel.title = preferences.language.text("额度偏好设置", "Codex Quota Settings")
         panel.isReleasedWhenClosed = false

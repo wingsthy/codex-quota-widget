@@ -12,6 +12,16 @@ private final class IndicatorAnchor: NSView {
     }
 }
 
+private final class StatusButtonAction: NSObject {
+    let overview: QuotaOverviewPopover
+    init(_ overview: QuotaOverviewPopover) { self.overview = overview }
+    @objc func press(_ sender: NSStatusBarButton) {
+        if !overview.closeIfShown(relativeTo: sender) {
+            overview.show(relativeTo: sender, preferredEdge: .minY, windowCount: 1)
+        }
+    }
+}
+
 @main
 struct QuotaOverviewWindowTests {
     static func main() {
@@ -49,6 +59,16 @@ struct QuotaOverviewWindowTests {
             testNonactivatingOverview(app, screen: screen)
             return
         }
+        if arguments.first == "--status-ordering" {
+            app.finishLaunching()
+            testStatusWindowOrdering()
+            return
+        }
+        if arguments.first == "--quick-overview" {
+            app.finishLaunching()
+            testQuickContent(screen: screen)
+            return
+        }
         if CommandLine.arguments.contains("--editor-host") {
             serveEditor(app, screen: screen)
             return
@@ -65,8 +85,41 @@ struct QuotaOverviewWindowTests {
         }
         testNonactivatingOverview(app, screen: screen)
         app.finishLaunching()
+        testQuickContent(screen: screen)
+        testStatusWindowOrdering()
         testMenuBarSetup()
         testFirstRunDisplayChoice()
+    }
+
+    private static func testStatusWindowOrdering() {
+        let presentation = QuotaSetupPresentation()
+        let status = QuotaSetupWindow(presentation: presentation) { _ in }
+        let other = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 300, height: 220),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        defer { status.close(); other.close() }
+        var closed = 0
+        status.onClose = { closed += 1 }
+        status.showWindow(nil)
+        guard let window = status.window else { fail("Status window missing") }
+        require(window.level == .normal, "Status must participate in ordinary window stacking")
+        waitUntil("An explicit Show status must give it keyboard focus") { window.isKeyWindow }
+        other.makeKeyAndOrderFront(nil)
+        waitUntil("A newly focused window must be in front of status") {
+            guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+            else { return false }
+            let ids = info.compactMap { $0[kCGWindowNumber as String] as? Int }
+            guard let front = ids.firstIndex(of: other.windowNumber),
+                  let back = ids.firstIndex(of: window.windowNumber) else { return false }
+            return other.isKeyWindow && front < back
+        }
+        require(window.isVisible && closed == 0, "Sending status behind another window must leave it open")
+        status.showWindow(nil)
+        waitUntil("Reopening status must bring back the same window") { window.isKeyWindow }
+        sendKey("w", code: 13, to: window, modifiers: .command)
+        waitUntil("Command-W must close the focused status window") { !window.isVisible }
+        require(closed == 1 && other.isVisible && !presentation.statusWindowOpen, "Only status must close")
+        print("Status passed normal window ordering, explicit reopen and Command-W closure")
     }
 
     private static func testNonactivatingOverview(_ app: NSApplication, screen: NSRect) {
@@ -141,7 +194,143 @@ struct QuotaOverviewWindowTests {
         button.title = "Quota Test"
         waitUntil("The menu bar button must be attached to a window") { button.window != nil }
         checkEscape(from: button, on: .minY, named: "menu bar")
+        let action = StatusButtonAction(overview)
+        button.target = action
+        button.action = #selector(StatusButtonAction.press(_:))
+        withExtendedLifetime(action) {
+            button.performClick(nil)
+            require(overview.isShown, "First menu bar press must open")
+            guard let menuPanel = app.keyWindow else { fail("The menu overview must own its key window") }
+            waitUntil("The menu overview must finish revealing its content") { menuPanel.alphaValue == 1 }
+            let settledFrame = menuPanel.frame
+            let buttonRect = button.window!.convertToScreen(button.convert(button.bounds, to: nil))
+            let menuPoint = NSPoint(x: buttonRect.midX, y: buttonRect.midY)
+            overview.dismissForClick(.leftMouseDown, at: menuPoint, in: nil)
+            require(overview.isShown, "The menu bar press at \(menuPoint) in \(buttonRect) must reach the button before dismissal")
+            button.performClick(nil)
+            require(!overview.isShown, "A system-window click followed by the second button action must leave the overview closed")
+            button.performClick(nil)
+            require(overview.isShown, "The next press must reopen immediately")
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+            require(overview.isShown && menuPanel.isVisible && !menuPanel.ignoresMouseEvents
+                    && menuPanel.alphaValue == 1 && menuPanel.frame == settledFrame,
+                    "An interrupted fade-out must leave the original panel visible, interactive and anchored")
+            overview.dismissForClick(.leftMouseDown, at: NSPoint(x: buttonRect.maxX + 1, y: menuPoint.y), in: nil)
+            require(!overview.isShown, "An adjacent menu bar click must dismiss the overview")
+        }
         print("Background composer and menu bar overviews preserved the foreground app and handled Escape, outside clicks and anchor movement")
+    }
+
+    private static func testQuickContent(screen: NSRect) {
+        let now = Date().timeIntervalSince1970
+        let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080, remaining_percent: 14, resets_at: now + 6360)
+        let presentation = QuotaSetupPresentation()
+        func update(_ windows: [QuotaWindow], credits: Int? = 2) {
+            let snapshot = QuotaSnapshot(status: "ok", fetched_at: now, windows: windows,
+                                         plan_type: "plus", reset_credits_available: credits)
+            presentation.update(QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                                                  snapshot: snapshot, now: Date(timeIntervalSince1970: now),
+                                                  language: .english, quotaSource: "Fixture CLI", historyEnabled: true))
+        }
+        update([week])
+        let host = NSPanel(contentRect: NSRect(x: screen.midX, y: screen.midY, width: 90, height: 20),
+                           styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        host.orderFrontRegardless()
+        var detailReads = 0
+        let fullStatus = QuotaSetupWindow(presentation: presentation) { action in
+            func load(_ id: UUID) {
+                detailReads += 1
+                presentation.finishCreditDetails(id, result: .loaded([QuotaResetCredit(expiresAt: 2000000000, grantedAt: 1700000000), QuotaResetCredit(expiresAt: 2100000000)]))
+            }
+            switch action {
+            case .prepareCreditDetails: presentation.prepareCreditDetails(load: load)
+            case .toggleCreditDetails: presentation.toggleCreditDetails(load: load)
+            default: fail("Unexpected full status action")
+            }
+        }
+        weak var quick: QuotaOverviewPopover?
+        let overview = QuotaOverviewPopover(presentation: presentation) { action in
+            guard case .showStatus = action else { fail("Expected the full status action") }
+            quick?.close()
+            fullStatus.layout(for: presentation.overview, on: host.screen)
+            fullStatus.showWindow(nil)
+        }
+        quick = overview
+        defer { overview.close(); fullStatus.close(); host.orderOut(nil) }
+        overview.show(relativeTo: host.contentView!, preferredEdge: .maxY, windowCount: 1)
+        waitUntil("Quick overview must open") { overview.isShown && NSApp.keyWindow != nil }
+        guard let window = NSApp.keyWindow else { fail("Missing quick overview window") }
+        window.title = "Quick quota test"
+        let composerSize = window.frame.size
+        require(composerSize.width <= 360 && composerSize.height <= 350, "A weekly card and reset credits must fit in the composer overview")
+        let essentials = ["Weekly quota", "14%", "Time remaining", "2%", "Resets in 1h 46m",
+                          "14% available for the rest of this cycle", "Resets available", "Show Status"]
+        _ = waitForContent(in: window.title, containing: essentials, exact: ["2", "2%", "14%"])
+        update([week], credits: nil)
+        _ = waitForContent(in: window.title, containing: ["Resets available", "Not provided", "14%"])
+        update([week], credits: 0)
+        _ = waitForContent(in: window.title, containing: ["Resets available"], exact: ["0"])
+        update([week])
+        let menu = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        defer { NSStatusBar.system.removeStatusItem(menu) }
+        guard let menuButton = menu.button else { fail("Missing test menu bar button") }
+        menuButton.title = "Quota Test"
+        waitUntil("Menu anchor must be ready") { menuButton.window != nil }
+        overview.show(relativeTo: menuButton, preferredEdge: .minY, windowCount: 1)
+        let menuControls = waitForContent(in: window.title, containing: essentials + ["ChatGPT Plus"], exact: ["Show Status"])
+        require(!menuControls.contains { $0.role == kAXButtonRole && $0.label == "Setting" },
+                "The menu bar footer should only offer Show Status")
+        let menuLabels = menuControls.map(\.label).joined(separator: "\n")
+        for detail in ["Composer position", "Fixture CLI", "Quota history", "Show expiration dates"] {
+            require(!menuLabels.contains(detail), "Menu bar summary must leave \(detail) in Show Status")
+        }
+        require(window.frame.height <= 400, "A single-period menu summary should fit its content")
+        update([QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 81, resets_at: now - 1), week])
+        overview.show(relativeTo: host.contentView!, preferredEdge: .maxY, windowCount: 2)
+        let controls = waitForContent(in: window.title, containing: essentials + ["Awaiting update"])
+        let labels = controls.map(\.label).joined(separator: "\n")
+        require(!labels.contains("81%") && !labels.contains("Composer position") && !labels.contains("Fixture CLI") && !labels.contains("Show expiration dates"),
+                "Moving back to the composer must hide expired quota and detailed diagnostics")
+        require(!controls.contains { $0.role == kAXButtonRole && $0.label == "Setting" },
+                "The composer overview should keep its compact footer")
+        guard let button = controls.first(where: { $0.role == kAXButtonRole && $0.label == "Show Status" }) else {
+            fail("Missing full status button")
+        }
+        require(AXUIElementPerformAction(button.element, kAXPressAction as CFString) == .success, "Show status must respond")
+        waitUntil("Show status must replace the quick overview with the full window") {
+            !overview.isShown && fullStatus.window?.isVisible == true
+        }
+        let fullControls = waitForContent(in: "Indicator status", containing: ["Composer position", "Fixture CLI", "Quota history", "14%", "Show expiration dates"])
+        waitUntil("Visible status must prepare the dates before a click") { detailReads == 1 }
+        guard let disclosure = fullControls.first(where: { $0.label == "Show expiration dates" && $0.role == kAXButtonRole }) else { fail("Missing disclosure button") }
+        require(AXUIElementPerformAction(disclosure.element, kAXPressAction as CFString) == .success, "Disclosure must open")
+        let expanded = waitForContent(in: "Indicator status", containing: ["Credit 1", "Credit 2", "2033", "2036", "Granted", "Expires in", "% of validity remaining", "Hide expiration dates"])
+        guard let hide = expanded.first(where: { $0.label == "Hide expiration dates" && $0.role == kAXButtonRole }) else { fail("Missing collapse button") }
+        require(AXUIElementPerformAction(hide.element, kAXPressAction as CFString) == .success, "Disclosure must close")
+        let collapsed = waitForContent(in: "Indicator status", containing: ["Show expiration dates"])
+        require(detailReads == 1 && !collapsed.contains { $0.label.contains("Credit 1") }, "Collapse must hide dates without another request")
+        require(AXUIElementPerformAction(disclosure.element, kAXPressAction as CFString) == .success, "Disclosure must reopen")
+        _ = waitForContent(in: "Indicator status", containing: ["Credit 1", "2033", "Credit 2", "2036"])
+        require(detailReads == 1, "Reopening must reuse the prefetched dates")
+        print("Composer quota card, reset credits, menu bar details and full status passed")
+    }
+
+    private typealias Control = (element: AXUIElement, role: String, label: String)
+
+    private static func waitForContent(in title: String, containing expected: [String], exact: [String] = []) -> [Control] {
+        var result: [Control]?
+        // These AX elements belong to this process. Inspect SwiftUI on its
+        // main thread so layout and accessibility cannot wait on each other.
+        waitUntil("Missing \(expected + exact) in \(title)") {
+            if result != nil { return true }
+            let controls = setupElements(windowTitle: title)
+            let labels = controls.map(\.label)
+            let text = labels.joined(separator: "\n")
+            guard expected.allSatisfy(text.contains), exact.allSatisfy(labels.contains) else { return false }
+            result = controls
+            return true
+        }
+        return result ?? []
     }
 
     private static func testOwnEditor(_ app: NSApplication, screen: NSRect) {
@@ -367,14 +556,14 @@ struct QuotaOverviewWindowTests {
         print("First-run status offers menu bar only and keeps the current reading without calling the permission action")
     }
 
-    private static func setupElements(pid: pid_t = getpid()) -> [(element: AXUIElement, role: String, label: String)] {
+    private static func setupElements(pid: pid_t = getpid(), windowTitle: String = "Indicator status") -> [Control] {
         func attribute(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
             var value: CFTypeRef?
             return AXUIElementCopyAttributeValue(node, key as CFString, &value) == .success ? value : nil
         }
         let app = AXUIElementCreateApplication(pid)
         guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement],
-              let status = windows.first(where: { attribute($0, kAXTitleAttribute) as? String == "Indicator status" }) else { return [] }
+              let status = windows.first(where: { attribute($0, kAXTitleAttribute) as? String == windowTitle }) else { return [] }
         var pending = [status]
         var controls: [(element: AXUIElement, role: String, label: String)] = []
         for _ in 0..<180 {
@@ -475,8 +664,8 @@ struct QuotaOverviewWindowTests {
         exit(EXIT_FAILURE)
     }
 
-    private static func sendKey(_ characters: String, code: UInt16, to window: NSWindow?) {
-        guard let window, let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+    private static func sendKey(_ characters: String, code: UInt16, to window: NSWindow?, modifiers: NSEvent.ModifierFlags = []) {
+        guard let window, let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
             characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else {
             fail("Could not send a key to the test window")

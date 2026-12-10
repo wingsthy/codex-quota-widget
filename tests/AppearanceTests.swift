@@ -21,13 +21,27 @@ struct AppearanceTests {
         precondition(QuotaAppearanceLayout(fontSize: 20).panelSize.width > QuotaAppearanceLayout(fontSize: 13).panelSize.width)
         for fontSize in [CGFloat(8), 13, 20] {
             let layout = QuotaAppearanceLayout(fontSize: fontSize)
-            let sizes = layout.fittingSizes
+            let sizes = layout.fittingSizes(for: nil)
             precondition(sizes[0].width > sizes[1].width && sizes[1].width > sizes[2].width)
             precondition(sizes[2].width >= 21 + layout.percentWidth,
                          "The smallest bar must still fit the full remaining percentage")
-            precondition(sizes[1].width - layout.resetX >= layout.dateWidth,
+            precondition(sizes[1].width - sizes[2].width >= layout.dateWidth,
                          "The intermediate bar must fit a complete reset date")
             let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+            let small = layout.fittingSizes(for: 1)
+            let mediumSize = layout.fittingSizes(for: 10)
+            precondition(small == layout.fittingSizes(for: 9) && mediumSize == layout.fittingSizes(for: 99))
+            precondition(layout.fittingSizes(for: 100) == sizes)
+            let mediumFont = NSFont.systemFont(ofSize: fontSize, weight: .medium)
+            for (i, size) in sizes.enumerated() {
+                precondition(small[i].width < mediumSize[i].width && mediumSize[i].width < size.width)
+                precondition(small[i].width - small[2].width == size.width - sizes[2].width)
+            }
+            for percent in 0...100 {
+                let glyphWidth = ("\(percent)%" as NSString).size(withAttributes: [.font: mediumFont]).width
+                let gap = 3 + layout.percentageColumn(for: percent) - glyphWidth
+                precondition((3...12).contains(gap), "Percent and date must have a readable gap at \(percent)%")
+            }
             let dateWidth = ("12/31" as NSString).size(withAttributes: [.font: font]).width
             precondition(layout.dateWidth >= dateWidth, "The compact date must not truncate")
             let english = QuotaAppearanceLayout(fontSize: fontSize, isChinese: false)

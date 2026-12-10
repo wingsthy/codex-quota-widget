@@ -1,4 +1,29 @@
-import Foundation
+import AppKit
+
+struct QuotaResetCredit: Decodable, Equatable {
+    let expiresAt: Int?
+    var grantedAt: Int? = nil
+
+    func remainingValidityPercent(at now: Date) -> Int? {
+        guard let grantedAt, let expiresAt, expiresAt > grantedAt else { return nil }
+        let remaining = Double(expiresAt) - now.timeIntervalSince1970
+        guard remaining > 0 else { return 0 }
+        let duration = Double(expiresAt) - Double(grantedAt)
+        return max(1, Int((100 * min(1, remaining / duration)).rounded()))
+    }
+
+    func remainingLabel(at now: Date, language: QuotaLanguage, calendar: Calendar = .current) -> String {
+        guard let expiresAt else { return language.text("长期有效", "No expiry") }
+        let end = Date(timeIntervalSince1970: TimeInterval(expiresAt))
+        guard end > now else { return language.text("已到期", "Expired") }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: end)).day ?? 0
+        switch days {
+        case 0: return language.text("今天到期", "Expires today")
+        case 1: return language.text("明天到期", "Expires tomorrow")
+        default: return language.text("\(days) 天后到期", "Expires in \(days) days")
+        }
+    }
+}
 
 struct QuotaWindow: Decodable, Equatable {
     let bucket: String
@@ -131,10 +156,9 @@ struct QuotaDisplay: Equatable {
     var periodText = ""
     var compactResetText: String? = nil
 
-    var labeledPercent: String {
-        let amount = percentText.isEmpty ? (compactResetText ?? resetText) : percentText
-        return periodText.isEmpty ? amount : "\(periodText) \(amount)"
-    }
+    var compactAmount: String { percentText.isEmpty ? (compactResetText ?? resetText) : percentText }
+    var isLowInMenuBar: Bool { remainingPercent.map { $0 <= 10 } ?? false }
+    var labeledPercent: String { periodText.isEmpty ? compactAmount : "\(periodText) \(compactAmount)" }
 }
 
 enum QuotaDisplayPolicy: String, CaseIterable {
@@ -231,6 +255,33 @@ struct QuotaDisplayCache {
 }
 
 enum QuotaFormatter {
+    private static let menuBarPercentFont = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
+    private static let menuBarGauge = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: nil)
+    private static let lowMenuBarGauge: NSImage? = {
+        let image = menuBarGauge?.withSymbolConfiguration(.init(paletteColors: [.systemRed]))
+        image?.isTemplate = false
+        return image
+    }()
+
+    static func menuBarIcon(_ entries: [QuotaDisplay]) -> NSImage? {
+        entries.contains(where: \.isLowInMenuBar) ? lowMenuBarGauge : menuBarGauge
+    }
+
+    static func menuBarTitle(_ entries: [QuotaDisplay]) -> NSAttributedString {
+        guard !entries.isEmpty else { return NSAttributedString(string: "—") }
+        let title = NSMutableAttributedString(string: "")
+        for entry in entries {
+            if title.length > 0 { title.append(NSAttributedString(string: " / ")) }
+            var attributes: [NSAttributedString.Key: Any] = [:]
+            if entry.remainingPercent != nil {
+                attributes[.font] = menuBarPercentFont
+                if entry.isLowInMenuBar { attributes[.foregroundColor] = NSColor.systemRed }
+            }
+            title.append(NSAttributedString(string: entry.compactAmount, attributes: attributes))
+        }
+        return title
+    }
+
     static func entries(_ snapshot: QuotaSnapshot, now: Date = Date(), timeZone: TimeZone = .current,
                         dateStyle: QuotaDateStyle = .monthFirst, language: QuotaLanguage = .chinese) -> [QuotaDisplay] {
         snapshot.windows.map { window in

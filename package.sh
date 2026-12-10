@@ -9,11 +9,15 @@ python_bin="$(quota_find_python)"
 VERSION="$(cat VERSION)"
 ARCH="$(uname -m)"
 [[ "$ARCH" == arm64 ]] || { printf 'Only the Apple silicon local package has been validated. Intel packaging is not released yet.\n' >&2; exit 1; }
-CODEX_QUOTA_BUNDLE_PYTHON=1 ./build.sh
 DIST="$PROJECT_DIR/build/distribution"
 IMAGE_ROOT="$DIST/image"
 INSTALLER="$IMAGE_ROOT/Install Codex Quota.app"
 mkdir -p "$DIST"
+# All packaging processes share the staging app and image directory. Hold this
+# descriptor until the shell exits, including checksum publication and pruning.
+exec 9<"$DIST"
+"$python_bin" -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+CODEX_QUOTA_BUNDLE_PYTHON=1 ./build.sh
 rm -rf "$IMAGE_ROOT"
 mkdir -p "$INSTALLER/Contents/MacOS" "$INSTALLER/Contents/Resources/Payload"
 swiftc -O -target "$ARCH-apple-macosx13.0" QuotaLanguage.swift InstallLifecycle.swift QuotaCLISource.swift PythonRuntime.swift packaging/InstallerCore.swift packaging/Installer.swift -o "$INSTALLER/Contents/MacOS/QuotaInstaller"
@@ -46,7 +50,13 @@ cp uninstall.sh "$IMAGE_ROOT/Uninstall.command"
 "$INSTALLER/Contents/MacOS/QuotaInstaller" --verify
 "$python_bin" -B packaging/verify_runtime.py "$INSTALLER/Contents/Resources/Payload/Codex Quota Overlay.app" --installer "$INSTALLER"
 IMAGE="$DIST/Codex-Quota-$VERSION-macOS-$ARCH-self-signed-beta.dmg"
-/usr/bin/hdiutil create -ov -format UDZO -imagekey zlib-level=9 -volname "Codex Quota $VERSION Beta" -srcfolder "$IMAGE_ROOT" "$IMAGE"
-/usr/bin/hdiutil verify "$IMAGE"
-(cd "$DIST" && /usr/bin/shasum -a 256 "$(basename "$IMAGE")" > "$(basename "$IMAGE").sha256")
+stage="$(mktemp -d "$DIST/.image.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+name="$(basename "$IMAGE")"
+/usr/bin/hdiutil create -format UDZO -imagekey zlib-level=9 -volname "Codex Quota $VERSION Beta" -srcfolder "$IMAGE_ROOT" "$stage/$name"
+/usr/bin/hdiutil verify "$stage/$name"
+(cd "$stage" && /usr/bin/shasum -a 256 "$name" > "$name.sha256")
+mv -f "$stage/$name" "$IMAGE"
+mv -f "$stage/$name.sha256" "$IMAGE.sha256"
+"$python_bin" -B scripts/retain_development_images.py "$IMAGE" "$ARCH"
 printf '\nBuilt self-signed beta package (not notarized): %s\n' "$IMAGE"

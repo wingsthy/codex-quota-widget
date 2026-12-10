@@ -476,7 +476,7 @@ struct InstalledStartupProbe {
             return ["5-hour quota", "Weekly quota", "82%", "64%"].allSatisfy(labels.contains)
         }
 
-        let dualTitle = "5h 82% Week 64%"
+        let dualTitle = "82% / 64%"
         if restored {
             try waitForSourceState("menu bar restored with both periods") { menuTitle() == dualTitle && overviewHasBoth() }
             return
@@ -486,8 +486,8 @@ struct InstalledStartupProbe {
         try press("Quota", in: settings, roles: [kAXButtonRole, kAXRadioButtonRole])
         let pickerRoles = [kAXPopUpButtonRole, kAXMenuButtonRole, kAXButtonRole]
         var selectedOption = "Default period"
-        for (option, expected) in [("Prefer weekly quota", "Week 64%"), ("Prefer 5-hour quota", "5h 82%"),
-                                   ("Lowest remaining percentage", "Week 64%"), ("Default period", "82%"),
+        for (option, expected) in [("Prefer weekly quota", "64%"), ("Prefer 5-hour quota", "82%"),
+                                   ("Lowest remaining percentage", "64%"), ("Default period", "82%"),
                                    ("Both periods", dualTitle)] {
             var picker: AXUIElement?
             try waitForSourceState("native quota picker") {
@@ -821,7 +821,7 @@ struct InstalledStartupProbe {
             guard let ring = composerLabel(), ring.contains("Codex 5h Awaiting update"),
                   ring.contains("Codex 7d 64%"), !ring.contains("18%") else { return false }
             let overview = overviewLabels()
-            return ["Quota overview", "5-hour quota", "Weekly quota", "64%", "Awaiting update"].allSatisfy(overview.contains)
+            return ["Quota remaining", "5-hour quota", "Weekly quota", "64%", "Awaiting update"].allSatisfy(overview.contains)
                 && !overview.contains("18%")
         }
 
@@ -832,7 +832,7 @@ struct InstalledStartupProbe {
                       AXUIElementPerformAction(refresh.element, kAXPressAction as CFString) == .success else {
                     throw InstallFailure("重置后无法从额度概览刷新。", "Could not refresh from the anchored overview after the reset.")
                 }
-            } else if !overviewLabels().contains("Quota overview") {
+            } else if !overviewLabels().contains("Quota remaining") {
                 try openOverview()
             }
             let deadline = ProcessInfo.processInfo.systemUptime + 5
@@ -846,7 +846,7 @@ struct InstalledStartupProbe {
                         return
                     }
                 } else if let ring = composerLabel(), ring.contains("Codex 5h 0%"), ring.contains("Codex 7d 64%"),
-                   ["Quota overview", "5-hour quota", "Weekly quota", "0%", "64%"].allSatisfy(overview.contains),
+                   ["Quota remaining", "5-hour quota", "Weekly quota", "0%", "64%"].allSatisfy(overview.contains),
                    !overview.contains("18%"), !overview.contains("Awaiting update"), !overview.contains("Using last reading") {
                     try checkComposerWindow(pid: pid)
                     print("The new reading showed the new period's real 0% and the unexpired weekly 64% in both views.")
@@ -860,7 +860,7 @@ struct InstalledStartupProbe {
         let wait = reset - Date().timeIntervalSince1970 - 1.5
         if wait > 0 { Thread.sleep(forTimeInterval: min(wait, 15)) }
         try openOverview()
-        let required = ["Quota overview", "5-hour quota", "Weekly quota", "18%", "64%"]
+        let required = ["Quota remaining", "5-hour quota", "Weekly quota", "18%", "64%"]
         repeat {
             let before = overviewLabels()
             if let ring = composerLabel(), ring.contains("Codex 5h 18%"), ring.contains("Codex 7d 64%"),
@@ -1075,7 +1075,7 @@ struct InstalledStartupProbe {
         guard let app = NSRunningApplication(processIdentifier: pid),
               app.bundleIdentifier?.hasPrefix("com.wingsthy.quota-first-run-test.") == true,
               app.bundleURL?.resolvingSymlinksInPath().path == fixture else { exit(2) }
-        let modes = ["Composer only", "Composer and menu bar", "Menu bar only"]
+        let modes = ["Composer only", "Menu bar only", "Composer and menu bar"]
         let permissionPane = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 ?
             "Device Control and Data Access" : "Accessibility"
         let deadline = ProcessInfo.processInfo.systemUptime + 5

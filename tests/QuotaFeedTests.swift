@@ -2,7 +2,27 @@ import Foundation
 
 @main
 struct QuotaFeedTests {
+    static func testRefreshDuringCreditRead() {
+        typealias Result = QuotaFeed.ManualRefreshResult
+        let rows = [QuotaResetCredit(expiresAt: 2_000_000_000)]
+        for (reply, visible): (Result, Result) in [
+            (.creditDetails(rows), .updated), (.creditDetails(nil), .updated),
+            (.failed(.timeout), .failed(.timeout)), (.retryAfter(14), .retryAfter(14)),
+            (.deferred, .deferred)
+        ] {
+            var detailReplies: [Result] = []
+            var buttonReplies: [Result] = []
+            var request = QuotaFeed.PendingManualRefresh(creditDetails: true) { detailReplies.append($0) }
+            precondition(request.joinQuotaRead { buttonReplies.append($0) })
+            precondition(!request.joinQuotaRead { _ in preconditionFailure("Extra click was queued") })
+            precondition(detailReplies.isEmpty && buttonReplies.isEmpty)
+            request.finish(reply)
+            precondition(detailReplies == [reply] && buttonReplies == [visible])
+        }
+    }
+
     static func main() {
+        testRefreshDuringCreditRead()
         precondition(QuotaFeed.retryDelay(active: true, launchedAt: 10, now: 11) == 29)
         precondition(QuotaFeed.retryDelay(active: true, launchedAt: 10, now: 39.5) == 0.5)
         precondition(QuotaFeed.retryDelay(active: true, launchedAt: 10, now: 41) == 0,
@@ -104,8 +124,16 @@ struct QuotaFeedTests {
         precondition(sourceMessage?.contains("server_running=true") == true)
         precondition(sourceMessage?.contains("PRIVATE") == false)
         let manualID = UUID()
+        let creditReply = Data("""
+        {"type":"quota_refresh_feedback","id":"\(manualID.uuidString)","outcome":"credit-details","credits":[{"expiresAt":2000000000,"grantedAt":1800000000},{"expiresAt":null}]}
+        """.utf8)
+        guard case .manualRefresh(let creditID, .creditDetails(let dates)) = QuotaFeed.decodeRecord(creditReply) else {
+            preconditionFailure("Credit dates must reach the matching disclosure request")
+        }
+        precondition(creditID == manualID && dates == [QuotaResetCredit(expiresAt: 2000000000, grantedAt: 1800000000), QuotaResetCredit(expiresAt: nil)])
         for (outcome, expected) in [("ok", QuotaFeed.ManualRefreshResult.updated),
-                                    ("deferred", .deferred), ("timeout", .failed(.timeout))] {
+                                    ("deferred", .deferred), ("timeout", .failed(.timeout)),
+                                    ("retry-scheduled", .deferred)] {
             let record = Data("""
             {"type":"quota_refresh_feedback","id":"\(manualID.uuidString)","outcome":"\(outcome)"}
             """.utf8)
@@ -113,6 +141,12 @@ struct QuotaFeedTests {
                 preconditionFailure("Manual refresh feedback must be separate from quota snapshots")
             }
             precondition(id == manualID && result == expected)
+        }
+        let retry = Data("""
+        {"type":"quota_refresh_feedback","id":"\(manualID.uuidString)","outcome":"retry-scheduled","retry_in_seconds":13.5}
+        """.utf8)
+        guard case .manualRefresh(manualID, .retryAfter(13.5)) = QuotaFeed.decodeRecord(retry) else {
+            preconditionFailure("Only a confirmed retry carries a retry time")
         }
         guard case .accountChanged(loggedOut: true) = QuotaFeed.decodeRecord(Data(
             #"{"type":"quota_account_changed","logged_out":true}"#.utf8)) else {

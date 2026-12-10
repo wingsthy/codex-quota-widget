@@ -109,6 +109,7 @@ class _WatchControl:
         self._refresh = False
         self._manual = False
         self._manual_id = None
+        self._credit_details = False
         self._usage_salt = None
         self._stop = False
         self._termination_requested = False
@@ -133,6 +134,7 @@ class _WatchControl:
             self._manual = self._manual or manual
             if manual and isinstance(command.get('manual_id'), str) and len(command['manual_id']) == 36:
                 self._manual_id = command['manual_id']
+                self._credit_details = command.get('credit_details') is True
             self._stop = self._stop or command.get('stop') is True
             if not self._wake_pending:
                 os.write(self._wake_write, b'\0')
@@ -141,11 +143,13 @@ class _WatchControl:
     def take(self):
         with self._lock:
             command = {'active': self._active, 'refresh': self._refresh, 'manual': self._manual,
-                       'manual_id': self._manual_id, 'stop': self._stop or self._termination_requested}
+                       'manual_id': self._manual_id, 'credit_details': self._credit_details,
+                       'stop': self._stop or self._termination_requested}
             self._active = None
             self._refresh = False
             self._manual = False
             self._manual_id = None
+            self._credit_details = False
             self._drain_wake()
             return command
 
@@ -244,6 +248,27 @@ def normalize_limits(result, fetched_at):
     if type(count) is int and 0 <= count <= sys.maxsize:
         snapshot['reset_credits_available'] = count
     return snapshot
+
+
+def available_credit_details(result, now):
+    summary = result.get('rateLimitResetCredits')
+    credits = summary.get('credits') if isinstance(summary, dict) else None
+    if not isinstance(credits, list):
+        return None
+    rows = []
+    for credit in credits:
+        if not isinstance(credit, dict) or credit.get('status') != 'available' or 'expiresAt' not in credit:
+            continue
+        expires = credit['expiresAt']
+        if expires is not None and not (type(expires) is int and now < expires <= 253402300799):
+            continue
+        row = {'expiresAt': expires}
+        granted = credit.get('grantedAt')
+        if type(granted) is int and 0 < granted <= now:
+            row['grantedAt'] = granted
+        rows.append(row)
+    return sorted(rows, key=lambda row: (row['expiresAt'] is None, row['expiresAt']))
+
 
 
 def find_codex():
@@ -364,6 +389,7 @@ class _RPCReader:
         self.account_generation = 0
         self.routing_generation = 0
         self.logged_out = False
+        self.api_key_mode = False
         self.usage_enabled = usage_enabled
         self.usage_proof = None
         self.account_changed = account_changed
@@ -429,6 +455,7 @@ class _RPCReader:
                             self.routing_generation += 1
                         else:
                             self.account_generation += 1
+                            self.api_key_mode = isinstance(mode, str) and mode.lower() == "apikey"
                             self.logged_out = mode is None
                             if self.account_changed is not None:
                                 self.account_changed(self.logged_out)
@@ -494,6 +521,34 @@ class _RPCReader:
         if 'error' in msg or not isinstance(msg.get('result'), dict):
             raise QuotaUnavailable('Codex 未返回额度数据')
         return msg['result']
+
+    def read_quota(self, request_id, include_details=False):
+        def is_api_key():
+            generation = self.account_generation
+            self.send({'method': 'account/read', 'id': 'quota-auth-mode', 'params': {'refreshToken': False}})
+            account = self.response('quota-auth-mode').get('account')
+            return (generation == self.account_generation and isinstance(account, dict)
+                    and account.get('type') == 'apiKey')
+
+        if self.api_key_mode:
+            self.api_key_mode = is_api_key()
+            if self.api_key_mode:
+                raise QuotaUnavailable('API Key 模式')
+        self.send({'method': 'account/rateLimits/read', 'id': request_id,
+                   'params': {'excludeResetCreditDetails': not include_details}})
+        try:
+            return self.response(request_id, rate_limits=True)
+        except QuotaUnavailable as exc:
+            if str(exc) != 'Codex 登录不可用':
+                raise
+            # An auth rejection alone cannot distinguish a signed-out client from an API key.
+            try:
+                self.api_key_mode = is_api_key()
+            except QuotaUnavailable:
+                raise exc
+            if self.api_key_mode:
+                raise QuotaUnavailable('API Key 模式') from None
+            raise
 
     def _remember_notification(self, msg):
         if self._diagnostic is not None and 'id' in msg:
@@ -562,9 +617,12 @@ def read_limits(codex_path=None, timeout=20):
         rpc.response(0)
         rpc.send({'method': 'initialized', 'params': {}})
         login = rpc.account_generation, _credential_file_version()
-        rpc.send({'method': 'account/rateLimits/read', 'id': 1,
-                  'params': {'excludeResetCreditDetails': True}})
-        result = rpc.response(1, rate_limits=True)
+        try:
+            result = rpc.read_quota(1)
+        except QuotaUnavailable:
+            if login != (rpc.account_generation, _credential_file_version()):
+                raise QuotaUnavailable('Codex 账号已变更')
+            raise
         if rpc.logged_out or login != (rpc.account_generation, _credential_file_version()):
             raise QuotaUnavailable('Codex 账号已变更')
         return normalize_limits(result, int(time.time()))
@@ -659,6 +717,7 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
     in_flight, current_id, sequence = 0, 0, 0
     next_reason = 'startup'
     manual_id = None
+    detail_id = None
     timeout_episode = _TimeoutEpisode()
     rate_limit_count = 0
 
@@ -698,8 +757,11 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
             emit({'type': 'quota_account_changed', 'logged_out': logged_out})
 
     def account_changed(logged_out):
-        nonlocal account_read_at
+        nonlocal account_read_at, manual_id, detail_id
         invalidate_account(logged_out)
+        if detail_id is not None and detail_id == manual_id:
+            emit({'type': 'quota_refresh_feedback', 'id': manual_id, 'outcome': 'deferred'})
+            manual_id = detail_id = None
         # Collect consecutive notifications and let any current request finish
         # before querying the new account. A logout has no immediate read.
         account_read_at = (None if logged_out else
@@ -742,7 +804,8 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
             earliest_refresh = last_attempt + manual_interval if last_attempt is not None else 0
             cooling_down = manual_refresh and now < earliest_refresh
             layout_refresh = command['refresh'] and not manual_refresh and active and stale
-            accepted_manual = manual_refresh and not failed and not cooling_down
+            # A disclosure click can wait for the normal minimum interval.
+            accepted_manual = manual_refresh and not failed and (not cooling_down or command['credit_details'])
             refresh = not failed and (foreground_refresh or accepted_manual or layout_refresh)
             if refresh:
                 # Invalidating a reading can make it stale just after a query.
@@ -755,9 +818,15 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
             if command['manual_id'] is not None:
                 if accepted_manual:
                     manual_id = command['manual_id']
+                    detail_id = manual_id if command['credit_details'] else None
                 else:
-                    outcome = 'cooldown' if cooling_down and not failed else 'deferred'
-                    emit({'type': 'quota_refresh_feedback', 'id': command['manual_id'], 'outcome': outcome})
+                    feedback = {'type': 'quota_refresh_feedback', 'id': command['manual_id'], 'outcome': 'cooldown'}
+                    if failed:
+                        feedback.update(outcome='retry-scheduled',
+                                        retry_in_seconds=max(0, max(next_read, next_connect) - now))
+                    emit(feedback)
+            if detail_id is not None and manual_id == detail_id and not failed:
+                next_read = min(next_read, earliest_refresh)
             if account_read_at is not None and not failed:
                 next_read = account_read_at
                 next_reason = 'notification'
@@ -851,7 +920,9 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
                     request_generation = rpc.account_generation
                     usage_scope = rpc.usage_scope(salt, request_login) if salt is not None else None
                     usage_key = rpc.cached_usage_key(usage_scope) if usage_scope is not None else None
-                    rpc.deadline = time.monotonic() + timeout
+                    include_details = manual_id is not None and manual_id == detail_id
+                    # The CLI may spend five extra seconds fetching optional credit rows.
+                    rpc.deadline = time.monotonic() + timeout + (5 if include_details else 0)
                     current_id = request_id
                     request_id += 1
                     request_started = time.monotonic()
@@ -860,16 +931,14 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
                     next_read = request_started + cadence
                     in_flight += 1
                     trace('request-start', reason=next_reason, server_pid=process.pid,
-                          reset_details_excluded=True)
+                          reset_details_excluded=not include_details)
                     next_reason = 'periodic'
                     if diagnostic is not None:
                         rpc.begin_diagnostic()
                     # Reset-credit details are a separate network lookup with a
                     # five-second timeout. Usage windows already contain the
                     # percentages and reset timestamps displayed by the widget.
-                    rpc.send({'method': 'account/rateLimits/read', 'id': current_id,
-                              'params': {'excludeResetCreditDetails': True}})
-                    result = rpc.response(current_id, rate_limits=True)
+                    result = rpc.read_quota(current_id, include_details)
                     current_login = _credential_file_version()
                     observe_credentials(current_login)
                     if request_generation != rpc.account_generation or request_login != current_login:
@@ -891,7 +960,8 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
                     snapshot = normalize_limits(result, int(time.time()))
                     last_success_login = current_login
                     account_state = None
-                    previous, failed = result, False
+                    previous = {k: result[k] for k in ('rateLimits', 'rateLimitsByLimitId') if k in result}
+                    failed = False
                     last_success_at = time.monotonic()
                     rate_limit_count = 0
                     in_flight -= 1
@@ -912,8 +982,12 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
                             snapshot['usage_account_key'] = usage_key
                     emit(snapshot)
                     if manual_id is not None:
-                        emit({'type': 'quota_refresh_feedback', 'id': manual_id, 'outcome': 'ok'})
-                        manual_id = None
+                        feedback = {'type': 'quota_refresh_feedback', 'id': manual_id, 'outcome': 'ok'}
+                        if include_details:
+                            feedback.update(outcome='credit-details',
+                                            credits=available_credit_details(result, time.time()))
+                        emit(feedback)
+                        manual_id = detail_id = None
                     if usage_requested and salt == commands.usage_salt():
                         # A later identity response could belong to a different
                         # account. It only qualifies future reads in its scope.
@@ -935,19 +1009,34 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
                 observe_credentials(current_login)
                 obsolete = (stage == 'read' and rpc is not None and
                             (request_generation != rpc.account_generation or request_login != current_login))
+                if str(exc) == 'API Key 模式' and stage == 'read':
+                    in_flight -= 1
+                    trace('request-end', outcome='account-changed' if obsolete else 'api-key',
+                          duration_ms=round((response_ended - request_started) * 1000, 3))
+                    if not obsolete:
+                        previous, last_success_at, last_success_login = {}, None, None
+                        failed, rate_limit_count = False, 0
+                        emit({'status': 'unavailable', 'message': str(exc), 'retain_previous': False})
+                    if manual_id is not None:
+                        emit({'type': 'quota_refresh_feedback', 'id': manual_id,
+                              'outcome': 'deferred' if obsolete else 'api-key'})
+                        manual_id = detail_id = None
+                    continue
                 outcome = {'读取额度超时': 'timeout', 'Codex 连接失败': 'connection-failed',
                            'Codex 已停止响应': 'connection-closed', 'Codex 未返回额度数据': 'rpc-error',
                            'Codex 额度接口暂时不可用': 'transient-rpc-error', 'Codex 登录不可用': 'auth-unavailable',
                            'Codex 额度接口限流': 'rate-limited', '额度数据不可用': 'missing-windows',
                            '额度响应格式异常': 'invalid-response', '无法启动 Codex CLI': 'launch-failed'
                            }.get(str(exc), 'invalid-response')
-                if outcome == 'timeout':
+                optional_failure = (stage == 'read' and include_details and
+                                    outcome not in ('auth-unavailable', 'rate-limited'))
+                if outcome == 'timeout' and not optional_failure:
                     detail_due = timeout_episode.timeout(response_ended)
                     if diagnostic is not None and detail_due and rpc is not None:
                         trace('timeout-source', stage=stage,
                               consecutive_timeouts=timeout_episode.count,
                               source_records=timeout_episode.details, **rpc.timeout_diagnostic())
-                else:
+                elif not optional_failure:
                     timeout_episode = _TimeoutEpisode()
                 # A different failure does not confirm the rate limit has cleared.
                 if outcome == 'rate-limited':
@@ -965,6 +1054,18 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
                     if login_after_cleanup != current_login:
                         observe_credentials(login_after_cleanup)
                         obsolete = True
+                if optional_failure and not obsolete:
+                    # A failed optional lookup cannot invalidate a healthy quota reading.
+                    # Reap the old server above, then verify quota via a lightweight read.
+                    process, rpc = None, None
+                    next_read = next_connect = max(time.monotonic(), request_started + manual_interval)
+                    next_reason = 'retry'
+                    in_flight -= 1
+                    trace('request-end', outcome=outcome, duration_ms=round((response_ended - request_started) * 1000, 3))
+                    if manual_id is not None:
+                        emit({'type': 'quota_refresh_feedback', 'id': manual_id, 'outcome': outcome})
+                    manual_id = detail_id = None
+                    continue
                 retain_previous = (stage == 'read' and outcome in ('timeout', 'transient-rpc-error', 'rate-limited')
                                    and not obsolete
                                    and last_success_login is not None
@@ -1032,6 +1133,9 @@ def main():
         else:
             print(json.dumps(read_limits(), ensure_ascii=False, allow_nan=False))
     except QuotaUnavailable as exc:
+        if '--check-quota' in sys.argv[1:] and str(exc) == 'API Key 模式':
+            print('api-key')
+            return 0
         print(json.dumps({'status': 'unavailable', 'message': str(exc)}, ensure_ascii=False))
         return 1
     return 0

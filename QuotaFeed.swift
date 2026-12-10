@@ -113,7 +113,7 @@ struct QuotaReading {
             failure = reason
             retryUptime = retryDelay.map { uptime + $0 }
             checkingAccount = false
-            if reason == .login {
+            if reason == .login || reason == .apiKey {
                 latestObservedResets.removeAll()
                 discardSnapshot(keepingObservedResets: false)
             } else if !retainPrevious {
@@ -241,6 +241,7 @@ final class QuotaFeed {
 
     enum FailureReason: String {
         case login = "auth-unavailable"
+        case apiKey = "api-key"
         case cliMissing = "cli-missing"
         case cliLaunch = "launch-failed"
         case timeout
@@ -251,6 +252,7 @@ final class QuotaFeed {
 
         func presentation(in language: QuotaLanguage) -> (label: String, detail: String)? {
             switch self {
+            case .apiKey: return ("API Key", language.text("当前为 API Key 登录。公司网关的用量和余额由网关提供。", "Signed in with an API key. Company gateway usage and balances are provided by the gateway."))
             case .login: return (language.text("登录不可用", "Sign-in required"),
                                 language.text("请确认已选的 Codex CLI 使用 ChatGPT 登录，然后重新读取额度。",
                                               "Sign in to the selected Codex CLI with ChatGPT, then refresh quota."))
@@ -274,9 +276,38 @@ final class QuotaFeed {
 
     enum ManualRefreshResult: Equatable {
         case updated
+        case creditDetails([QuotaResetCredit]?)
         case cooldown
         case deferred
+        case retryAfter(TimeInterval)
+        case reconnecting
         case failed(FailureReason)
+    }
+
+    struct PendingManualRefresh {
+        let id = UUID()
+        let creditDetails: Bool
+        let completion: (ManualRefreshResult) -> Void
+        private var quotaObserver: ((ManualRefreshResult) -> Void)?
+
+        init(creditDetails: Bool, completion: @escaping (ManualRefreshResult) -> Void) {
+            self.creditDetails = creditDetails
+            self.completion = completion
+        }
+
+        // A detail read includes the quota snapshot. One button press can observe
+        // its result without sending another command or taking over its request ID.
+        mutating func joinQuotaRead(_ observer: @escaping (ManualRefreshResult) -> Void) -> Bool {
+            guard creditDetails, quotaObserver == nil else { return false }
+            quotaObserver = observer
+            return true
+        }
+
+        func finish(_ result: ManualRefreshResult) {
+            completion(result)
+            if case .creditDetails = result { quotaObserver?(.updated) }
+            else { quotaObserver?(result) }
+        }
     }
 
     enum Record {
@@ -306,8 +337,17 @@ final class QuotaFeed {
                   let outcome = payload?["outcome"] as? String else { return .diagnostic(nil) }
             switch outcome {
             case "ok": return .manualRefresh(id, .updated)
+            case "credit-details":
+                struct CreditReply: Decodable { let credits: [QuotaResetCredit]? }
+                let dates = (try? JSONDecoder().decode(CreditReply.self, from: line))?.credits
+                return .manualRefresh(id, .creditDetails(dates))
             case "cooldown": return .manualRefresh(id, .cooldown)
             case "deferred": return .manualRefresh(id, .deferred)
+            case "retry-scheduled":
+                guard let delay = payload?["retry_in_seconds"] as? Double, delay.isFinite, delay >= 0 else {
+                    return .manualRefresh(id, .deferred)
+                }
+                return .manualRefresh(id, .retryAfter(delay))
             default: return .manualRefresh(id, .failed(FailureReason(rawValue: outcome) ?? .unavailable))
             }
         }
@@ -371,7 +411,7 @@ final class QuotaFeed {
     private var enabled = false
     private var active = true
     private var restart: DispatchWorkItem?
-    private var manualRefresh: (id: UUID, completion: (ManualRefreshResult) -> Void)?
+    private var manualRefresh: PendingManualRefresh?
     private var launchedAt: TimeInterval?
     private var usageSalt: String?
     var onUsageIdentity: ((Int, String?) -> Void)?
@@ -397,7 +437,7 @@ final class QuotaFeed {
         let reasons = ["读取额度超时": "timeout", "Codex 连接失败": "connection-failed",
                        "Codex 已停止响应": "connection-closed", "Codex 未返回额度数据": "rpc-error",
                        "Codex 额度接口暂时不可用": "transient-rpc-error", "Codex 登录不可用": "auth-unavailable",
-                       "Codex 额度接口限流": "rate-limited",
+                       "Codex 额度接口限流": "rate-limited", "API Key 模式": "api-key",
                        "额度数据不可用": "missing-windows", "额度响应格式异常": "invalid-response",
                        "无法启动 Codex CLI": "launch-failed", "找不到 Codex CLI": "cli-missing"]
         let reason = reasons[payload.message] ?? "invalid-response"
@@ -444,21 +484,26 @@ final class QuotaFeed {
         send(["usage_salt": salt as Any? ?? NSNull()])
     }
 
-    func refreshManually(completion: @escaping (ManualRefreshResult) -> Void) {
-        guard manualRefresh == nil else { return }
-        recordRefresh(manual: true)
-        guard process != nil else {
-            scheduleReconnect()
+    func refreshManually(creditDetails: Bool = false, completion: @escaping (ManualRefreshResult) -> Void) {
+        if manualRefresh != nil {
+            if !creditDetails, manualRefresh?.joinQuotaRead(completion) == true { return }
             completion(.deferred)
             return
         }
-        let id = UUID()
-        guard send(["refresh": true, "manual": true, "manual_id": id.uuidString]) else {
+        recordRefresh(manual: true)
+        guard process != nil else {
+            if restart == nil { scheduleReconnect() }
+            completion(.reconnecting)
+            return
+        }
+        let request = PendingManualRefresh(creditDetails: creditDetails, completion: completion)
+        let id = request.id
+        guard send(["refresh": true, "manual": true, "manual_id": id.uuidString, "credit_details": creditDetails]) else {
             completion(.failed(.unavailable))
             return
         }
-        manualRefresh = (id, completion)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+        manualRefresh = request
+        DispatchQueue.main.asyncAfter(deadline: .now() + (creditDetails ? 22 : 10)) { [weak self] in
             self?.finishManualRefresh(id, result: .failed(.timeout))
         }
     }
@@ -470,7 +515,7 @@ final class QuotaFeed {
     private func finishManualRefresh(_ id: UUID, result: ManualRefreshResult) {
         guard let pending = manualRefresh, pending.id == id else { return }
         manualRefresh = nil
-        pending.completion(result)
+        pending.finish(result)
     }
 
     func stop() {

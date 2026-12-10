@@ -27,7 +27,7 @@ struct SourceInstaller {
             let selection = try CodexCLISelection.sourceInstall(arguments: Array(arguments.dropFirst(4)), configuredPath: selectedCLI)
             if arguments[1] == "--check-cli" {
                 let source = try installation.checkCLI(selection: selection)
-                print(source.label(in: language) + language.text(" · ChatGPT 已登录", " · Signed in with ChatGPT"))
+                print(source.label(in: language) + language.text(" · Codex 已登录", " · Signed in to Codex"))
                 return
             }
             let result = try installation.install(payload: payload, selection: selection)

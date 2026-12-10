@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import pathlib
 import sys
@@ -62,6 +63,18 @@ class QuotaNormalizationTests(unittest.TestCase):
         snapshot = reader.normalize_limits(response, 1799990000)
         self.assertNotIn('plan_type', snapshot)
         self.assertNotIn('reset_credits_available', snapshot)
+
+    def test_credit_expiries_only_expose_available_unexpired_dates(self):
+        def rows(credits):
+            return reader.available_credit_details({'rateLimitResetCredits': {'credits': credits}}, 100)
+        self.assertIsNone(rows(None))
+        self.assertEqual(rows([]), [])
+        self.assertEqual(rows([
+            {'status': 'available', 'id': 'private', 'expiresAt': 320, 'grantedAt': 80},
+            {'status': 'available', 'expiresAt': None}, {'status': 'available', 'expiresAt': 210},
+            {'status': 'redeemed', 'expiresAt': 300}, {'status': 'available', 'expiresAt': 100},
+            {'status': 'available'}, {'status': 'available', 'expiresAt': True},
+        ]), [{'expiresAt': 210}, {'expiresAt': 320, 'grantedAt': 80}, {'expiresAt': None}])
 
     def test_explicit_cli_path_is_used_without_falling_back_to_another_account(self):
         import tempfile
@@ -197,6 +210,25 @@ for line in sys.stdin:
                                         env=env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode == 0, accepted, result.stdout)
                 self.assertEqual(result.stdout.strip() == 'ok', accepted)
+
+    def test_api_key_mode_probes_auth_without_publishing_subscription_quota(self):
+        from unittest.mock import Mock
+        rpc = Mock()
+        rpc.api_key_mode = False
+        rpc.account_generation = 0
+        error = reader.QuotaUnavailable("Codex 登录不可用")
+        rpc.response.side_effect = [error, {"account": {"type": "apiKey"}}, {"account": {"type": "apiKey"}},
+                                    {"account": {"type": "chatgpt"}}, {"rateLimits": {}}]
+        for request_id in (1, 2):
+            with self.assertRaisesRegex(reader.QuotaUnavailable, "API Key"):
+                reader._RPCReader.read_quota(rpc, request_id)
+        self.assertEqual(reader._RPCReader.read_quota(rpc, 3), {"rateLimits": {}})
+        methods = [call.args[0]["method"] for call in rpc.send.call_args_list]
+        self.assertEqual(methods, ["account/rateLimits/read", "account/read", "account/read",
+                                   "account/read", "account/rateLimits/read"])
+        rpc.response.side_effect = [error, {"account": None}]
+        with self.assertRaisesRegex(reader.QuotaUnavailable, "登录不可用"):
+            reader._RPCReader.read_quota(rpc, 4)
 
     def test_acknowledging_wake_preserves_intents_and_allows_a_later_stop(self):
         import selectors
@@ -413,6 +445,57 @@ for line in sys.stdin:
         self.assertTrue(all(r['reset_details_excluded'] is True and r['in_flight'] == 1
                             for r in starts))
 
+    def test_disclosure_requests_details_once_then_resumes_lightweight_reads(self):
+        import uuid
+        token = str(uuid.uuid4())
+        server = self.SERVER.replace("    print(json.dumps({'id':request['id'],'result':result})",
+            """    if not request['params']['excludeResetCreditDetails']:
+        result['rateLimitResetCredits'] = {'availableCount': 2, 'credits': [
+            {'id': 'private', 'status': 'available', 'expiresAt': 2500000000},
+            {'id': 'private', 'status': 'available', 'expiresAt': 2400000000}]}
+    print(json.dumps({'id':request['id'],'result':result})""")
+        traces = []
+        snapshots, commands = self._watch(server, interval=.5, manual_interval=.15, diagnostic=traces.append)
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        commands.write(json.dumps({'refresh': True, 'manual_id': token, 'credit_details': True}) + '\n')
+        self.assertEqual(snapshots.get(timeout=3)['reset_credits_available'], 2)
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': token,
+                                                    'outcome': 'credit-details', 'credits': [{'expiresAt': 2400000000}, {'expiresAt': 2500000000}]})
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        starts = [e for e in traces if e['event'] == 'request-start']
+        self.assertEqual([e['reset_details_excluded'] for e in starts[:3]], [True, False, True])
+        self.assertTrue(all(e['in_flight'] == 1 for e in starts))
+        self.assertGreaterEqual(starts[1]['at_ms'] - starts[0]['at_ms'], 145)
+
+    def test_failed_disclosure_does_not_clear_quota(self):
+        import uuid
+        server = self.SERVER.replace('    count += 1', """    if not request['params']['excludeResetCreditDetails']:
+        print(json.dumps({'id':request['id'],'error':{'code':-32603,'message':'503 service unavailable'}}), flush=True)
+        continue
+    count += 1""")
+        snapshots, commands = self._watch(server, manual_interval=.1)
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        token = str(uuid.uuid4())
+        commands.write(json.dumps({'refresh': True, 'manual_id': token, 'credit_details': True}) + '\n')
+        feedback = snapshots.get(timeout=3)
+        self.assertEqual((feedback['type'], feedback['id']), ('quota_refresh_feedback', token))
+        self.assertNotEqual(feedback['outcome'], 'credit-details')
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+
+    def test_account_switch_discards_in_flight_credit_rows(self):
+        import uuid
+        server = self.SERVER.replace('    count += 1', """    if not request['params']['excludeResetCreditDetails']:
+        changed = {'method':'account/updated','params':{'authMode':'chatgpt'}}
+        print(json.dumps(changed), flush=True)
+    count += 1""")
+        snapshots, commands = self._watch(server, manual_interval=.1)
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        token = str(uuid.uuid4())
+        commands.write(json.dumps({'refresh': True, 'manual_id': token, 'credit_details': True}) + '\n')
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_account_changed', 'logged_out': False})
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': token, 'outcome': 'deferred'})
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+
     def _watch(self, script, interval=60, timeout=3, diagnostic=None, background_interval=60, manual_interval=0):
         import os, queue, threading
         fake = self._server(script)
@@ -603,7 +686,11 @@ for line in sys.stdin:
         self.assertEqual(snapshots.get(timeout=3)['message'], 'Codex 额度接口限流')
         self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': second, 'outcome': 'rate-limited'})
         third = refresh()
-        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': third, 'outcome': 'deferred'})
+        feedback = snapshots.get(timeout=3)
+        remaining = feedback.pop('retry_in_seconds')
+        self.assertGreater(remaining, 0)
+        self.assertLessEqual(remaining, 60)
+        self.assertEqual(feedback, {'type': 'quota_refresh_feedback', 'id': third, 'outcome': 'retry-scheduled'})
 
     def test_rapid_manual_refreshes_share_the_automatic_request_cooldown(self):
         import json
@@ -956,7 +1043,11 @@ for line in sys.stdin:''').replace("'usedPercent':82", "'usedPercent':startup_us
         self.assertEqual(snapshots.get(timeout=3)['message'], 'Codex 额度接口暂时不可用')
         token = str(uuid.uuid4())
         control.write(json.dumps({'refresh': True, 'manual_id': token}) + '\n')
-        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': token, 'outcome': 'deferred'})
+        feedback = snapshots.get(timeout=3)
+        remaining = feedback.pop('retry_in_seconds')
+        self.assertGreaterEqual(remaining, 0)
+        self.assertLessEqual(remaining, 0.8)
+        self.assertEqual(feedback, {'type': 'quota_refresh_feedback', 'id': token, 'outcome': 'retry-scheduled'})
         self.assertEqual(snapshots.get(timeout=3)['message'], 'Codex 额度接口限流')
         self.assertEqual(snapshots.get(timeout=4), {'type': 'quota_account_changed', 'logged_out': False})
         self.assertEqual(snapshots.get(timeout=4)['windows'][0]['remaining_percent'], 18)

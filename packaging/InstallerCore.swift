@@ -412,7 +412,7 @@ struct UserInstallation {
             // no record, including manual copies, are outside this policy.
             try writeInstalledFile(JSONEncoder().encode(tracked), to: index)
             var keptNewestFirst: [ManagedBackup] = []
-            var verified = 0
+            var keptRollback = false
             for entry in tracked.reversed() {
                 let url = savedApp(entry.token)
                 guard fm.fileExists(atPath: url.path) else { continue }
@@ -423,8 +423,8 @@ struct UserInstallation {
                     }
                     let bundled = try Self.bundleInfo(url)["QuotaBundledPython"] as? Bool == true
                     try Self.verify(url, against: app, bundled: bundled)
-                    if verified < 2 {
-                        verified += 1
+                    if !keptRollback {
+                        keptRollback = true
                         keptNewestFirst.append(entry)
                     } else {
                         guard BackupDirectory(at: url) == entry.directory else {

@@ -30,6 +30,19 @@ final class QuotaController: NSObject {
         let view = QuotaView(frame: NSRect(x: 0, y: 0, width: 144, height: 28))
         let controls = QuotaController()
         let openSettings = #selector(QuotaController.openAccessibilitySettings)
+        for (language, titles): (QuotaLanguage, [String]) in [
+            (.chinese, ["立即刷新", "显示状态", "编辑样式", "设置"]),
+            (.english, ["Refresh Now", "Show Status", "Edit Style", "Setting"])
+        ] {
+            view.language = language
+            let items = view.shortcutMenu(for: controls).items
+            precondition(items.prefix(4).map(\.title) == titles)
+            precondition(items.prefix(4).map(\.action) == [#selector(QuotaController.refreshNow),
+                #selector(QuotaController.showSetup), #selector(QuotaController.openAppearanceEditor),
+                #selector(QuotaController.openPreferences)])
+            precondition(items[4].isSeparatorItem && items.last?.action == #selector(QuotaController.quit))
+        }
+        view.language = .chinese
         precondition(view.shortcutMenu(for: controls).items.allSatisfy { $0.action != openSettings })
         controls.automaticPlacementEnabled = false
         precondition(view.shortcutMenu(for: controls).items.contains { $0.action == openSettings && $0.target === controls })
@@ -83,7 +96,7 @@ final class QuotaController: NSObject {
             var appearance = QuotaAppearance.standard
             appearance.fontSize = fontSize
             view.quotaAppearance = appearance
-            view.setFrameSize(view.layout.fittingSizes[1])
+            view.setFrameSize(view.layout.fittingSizes(for: 82)[1])
             func renderReset(_ text: String) -> Data {
                 view.entries = [QuotaDisplay(percentText: "82%", resetText: text, detailText: "",
                                              titleText: "", remainingPercent: 82)]
@@ -207,7 +220,7 @@ final class QuotaController: NSObject {
         view.compactDates = false
         view.entries = [QuotaDisplay(percentText: "4%", resetText: "12/11 11:02", detailText: "",
                                      titleText: "4%", remainingPercent: 4)]
-        for size in view.layout.fittingSizes {
+        for size in view.fittingSizes {
             view.setFrameSize(size)
             view.refreshFeedback = nil
             let before = bitmap()
@@ -251,7 +264,8 @@ class QuotaDrawingTests(unittest.TestCase):
                 "swiftc", "-target", platform.machine() + "-apple-macosx13.0", "-parse-as-library", "-framework", "AppKit",
                 str(ROOT / "QuotaLanguage.swift"), str(ROOT / "QuotaFormatter.swift"), str(ROOT / "QuotaAppearance.swift"),
                 str(ROOT / "QuotaUsage.swift"), str(ROOT / "QuotaHistory.swift"), str(ROOT / "QuotaTrendView.swift"),
-                str(ROOT / "InstallLifecycle.swift"), str(ROOT / "QuotaSetup.swift"), str(swift), "-o", str(binary),
+                str(ROOT / "InstallLifecycle.swift"), str(ROOT / "QuotaGatewayUsage.swift"), str(ROOT / "QuotaSetup.swift"),
+                str(swift), "-o", str(binary),
             ], capture_output=True, text=True, timeout=60)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)

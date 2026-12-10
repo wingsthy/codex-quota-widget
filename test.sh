@@ -17,7 +17,7 @@ installer_core = ['InstallLifecycle.swift', 'QuotaCLISource.swift', 'PythonRunti
 swiftc = ['swiftc', '-target', platform.machine() + '-apple-macosx13.0', 'QuotaLanguage.swift']
 payload = root / 'build/Codex Quota Overlay.app'
 setup = ['InstallLifecycle.swift', 'QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift',
-         'QuotaHistory.swift', 'QuotaTrendView.swift', 'QuotaSetup.swift']
+         'QuotaHistory.swift', 'QuotaTrendView.swift', 'QuotaGatewayUsage.swift', 'QuotaSetup.swift']
 suites = {
     'DiagnosticLog': ['DiagnosticLog.swift'],
     'RoutineLogPolicy': base,
@@ -25,6 +25,7 @@ suites = {
     'QuotaDisplayCache': ['QuotaFormatter.swift'],
     'Appearance': ['QuotaAppearance.swift'],
     'QuotaSetup': setup,
+    'QuotaGatewayUsage': ['QuotaGatewayUsage.swift'],
     'QuotaUpdates': ['QuotaUpdates.swift'],
     'QuotaUsage': ['QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift'],
     'QuotaUsageNotifications': ['QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift', 'QuotaUsageNotifications.swift'],
