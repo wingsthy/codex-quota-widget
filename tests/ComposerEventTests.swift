@@ -47,6 +47,29 @@ struct ComposerEventTests {
         let arrivals = burst.timestamps.split(separator: ",")
         precondition(burst.count == 20 && arrivals.count == 12 && arrivals.first == "layout@0" &&
                      arrivals.last == "layout@19000", "A coalesced burst must retain its actual start, end and total count")
+        var menu = ComposerEventBatch()
+        menu.record(kAXMenuOpenedNotification, at: 2)
+        precondition(menu.supersedes(sampledAt: 1))
+        precondition(menu.menuOpened && !menu.menuClosed)
+        menu.record(kAXMenuClosedNotification, at: 3)
+        precondition(menu.supersedes(sampledAt: 2))
+        precondition(menu.menuOpened && menu.menuClosed)
+        var openMenus = ComposerMenuState()
+        let rootMenu = AXUIElementCreateApplication(1001)
+        let submenu = AXUIElementCreateApplication(1002)
+        openMenus.opened(rootMenu)
+        openMenus.opened(submenu)
+        openMenus.opened(submenu)
+        openMenus.opened(rootMenu)
+        precondition(openMenus.elements.count == 2)
+        openMenus.closed(submenu)
+        precondition(openMenus.elements.count == 1 && CFEqual(openMenus.elements[0], rootMenu))
+        openMenus.opened(submenu)
+        openMenus.closed(rootMenu)
+        precondition(openMenus.elements.isEmpty)
+        openMenus.opened(rootMenu)
+        openMenus.closed(submenu)
+        precondition(openMenus.elements.isEmpty)
         typealias Plan = ComposerEventPlan<Int>
         let app = Plan.Subscription(node: 1, notification: "focus")
         let old = Plan.Subscription(node: 2, notification: "layout")
@@ -119,6 +142,17 @@ struct ComposerEventTests {
         precondition(calls == 4 && elapsed == 3.5,
                      "A busy app at startup must get another activation attempt when ready")
 
+        for failure in [AXError.apiDisabled, .failure, .cannotComplete] {
+            var state = ComposerRendererActivation()
+            let retry = ComposerRendererActivation.perform(attempt: 0) { _ in failure }
+            precondition(retry.retryAfter == 0.5)
+            state.completed(failure, retryScheduled: true, at: 0)
+            precondition(!state.mayStart(at: 1), "Other observations must not duplicate a scheduled retry")
+            state.completed(failure, retryScheduled: false, at: 8)
+            precondition(!state.mayStart(at: 12.9) && state.mayStart(at: 13))
+            state.completed(.success, retryScheduled: false, at: 13)
+            precondition(!state.mayStart(at: 30))
+        }
         var attributes: [String] = []
         let unsupported = ComposerRendererActivation.perform(attempt: 0) { name in
             attributes.append(name)

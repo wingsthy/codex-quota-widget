@@ -8,20 +8,28 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Verify runner architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: test "$(uname -m)" = "$EXPECTED_ARCH"
       - name: Ensure OpenSSL 3
         run: |
           if ! brew list --versions openssl@3 >/dev/null 2>&1; then
@@ -32,5 +40,7 @@ jobs:
         run: ./test.sh --unit
         env:
           CODEX_QUOTA_SIGNING_DIR: ${{ runner.temp }}/quota-overlay-signing
+      - name: Isolated launchd rollback with mock CLI
+        run: ./test.sh --launchd
       # Interactive AX/window-ordering fixtures need a logged-in GUI session.
       # They are intentionally run separately via ./test.sh --gui on a Mac.

@@ -12,7 +12,8 @@ python_bin="$(quota_find_python)"
 openssl_bin="$(quota_find_openssl)"
 printf 'Build dependencies ready: %s; %s\n' "$("$python_bin" --version)" "$("$openssl_bin" version)"
 if [[ "$mode" == --install ]]; then
-  codex_bin="$(quota_find_codex)"
-  "$codex_bin" --version
-  printf 'Codex executable found; login is checked by Codex at runtime. No credentials were read.\n'
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/quota-source-check.XXXXXXXX")"
+  trap 'rm -rf "$scratch"' EXIT
+  quota_build_source_installer "$PROJECT_DIR" "$scratch/check-cli"
+  "$scratch/check-cli" --check-cli "$python_bin" "$(command -v codex || true)" "${@:2}"
 fi

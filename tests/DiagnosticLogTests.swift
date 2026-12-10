@@ -7,6 +7,34 @@ struct DiagnosticLogTests {
         precondition(config.debugEnabled(at: 159))
         precondition(!config.debugEnabled(at: 160))
         precondition(!DiagnosticConfiguration().debugEnabled())
+        precondition(DiagnosticConfiguration().placementRecoveryDeadline == nil)
+        let capture = DiagnosticConfiguration(values: ["placementRecoveryMinutes": 15], uptime: 100)
+        precondition(capture.placementRecoveryDeadline == 1000 && !capture.debugEnabled(at: 100))
+        let timed = PlacementRecoveryCapture()
+        precondition(timed.session == nil, "Detailed placement capture is off by default")
+        timed.start()
+        let first = timed.session!
+        precondition(abs(first.deadline - ProcessInfo.processInfo.systemUptime - 900) < 1)
+        timed.start()
+        precondition(timed.session == first, "Starting an active capture must not extend it")
+        precondition(timed.activeSession(at: first.deadline - 0.001) == first)
+        precondition(timed.activeSession(at: first.deadline) == nil)
+        timed.stop()
+        precondition(timed.session == nil)
+        timed.start()
+        precondition(timed.session != nil && timed.session != first, "Late observations must not belong to a new capture")
+        timed.stop()
+
+        let expiry = ProcessInfo.processInfo.systemUptime + 0.15
+        let configured = PlacementRecoveryCapture(deadline: expiry)
+        precondition(configured.session?.deadline == expiry, "Honor the existing diagnostic configuration")
+        precondition(PlacementRecoveryCapture(deadline: expiry - 1).session == nil)
+        let observerDeadline = Date().addingTimeInterval(2)
+        while configured.session != nil && Date() < observerDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(configured.session == nil, "An open diagnostics window must see automatic expiry")
+        precondition(DiagnosticConfiguration(values: ["placementRecoveryMinutes": true]).placementRecoveryDeadline == nil)
         precondition(DiagnosticConfiguration(values: ["summarySeconds": 1]).summaryInterval == 300)
         precondition(DiagnosticConfiguration(values: ["debugMinutes": Double.infinity]).summaryInterval == 300)
         let cases = [
@@ -23,9 +51,19 @@ struct DiagnosticLogTests {
         }
         precondition(PublicDiagnosticEvent.from("Model fallback: PRIVATE BODY") == nil)
         precondition(PublicDiagnosticEvent.from("Quota refresh unavailable: reason=PRIVATE") == nil)
+        precondition(PublicDiagnosticEvent.from("Quota refresh unavailable: reason=rate-limited")?["state"] == "rate-limited")
+        let backoff = PublicDiagnosticEvent.from("Quota trace: event=retry-scheduled outcome=rate-limited backoff_ms=60000 request_id=42 body=PRIVATE")
+        precondition(backoff?["event"] == "quota-backoff" && backoff?["state"] == "rate-limited")
+        precondition(backoff?["backoff_ms"] == "60000" && backoff?["request_id"] == nil && backoff?["body"] == nil)
+        precondition(PublicDiagnosticEvent.from("Quota trace: event=retry-scheduled outcome=timeout") == nil)
+        let cadence = PublicDiagnosticEvent.from("Quota connection started: foreground_interval_s=30 background_interval_s=60 request_timeout_s=4")
+        precondition(cadence?["foreground_interval_s"] == "30" && cadence?["background_interval_s"] == "60")
         precondition(PublicDiagnosticEvent.from("Overlay placement: aligned")?["state"] == "aligned")
         precondition(PublicDiagnosticEvent.from("Overlay placement reason: no-free-gap")?["state"] == "no-free-gap")
         precondition(PublicDiagnosticEvent.from("Main composer covered: sidebar-at-model")?["state"] == "sidebar-covered")
+        precondition(PublicDiagnosticEvent.from("Main composer covered: sidebar-at-question-card")?["state"] == "sidebar-covered")
+        precondition(PublicDiagnosticEvent.from("Overlay attachment: question-card-without-footer")?["state"] == "question-card-without-footer")
+        precondition(PublicDiagnosticEvent.from("Overlay attachment: question-card-without-footer SECRET") == nil)
         precondition(PublicDiagnosticEvent.from("Overlay placement reason: SECRET") == nil)
         var captured: [String] = []
         let log = DiagnosticLog(subsystem: "test", category: "test", configuration: .init()) { captured.append($0) }
@@ -48,6 +86,37 @@ struct DiagnosticLogTests {
         log.notice("Overlay placement reason: ax-interrupted")
         log.notice("Overlay placement reason: no-free-gap")
         precondition(captured.count == previousCount + 2, "Alternating reasons remain rate-limited independently")
+        let trace = "Placement recovery: phase=result episode=2 attempt=4 trigger=ax outcome=obstructed reason=sidebar-covered anchor=model-button fresh_anchor=true sidebar=true editor=true read_ms=12 periodic=true private=SECRET"
+        let traceEvent = PublicDiagnosticEvent.from(trace)!
+        precondition(traceEvent["state"] == "result" && traceEvent["episode"] == "2" && traceEvent["attempt"] == "4")
+        precondition(traceEvent["anchor"] == "model-button" && traceEvent["sidebar"] == "true" && traceEvent["private"] == nil)
+        precondition(traceEvent["reason"] == "sidebar-covered")
+        precondition(traceEvent["trigger"] == "ax" && traceEvent["periodic"] == "true")
+        precondition(PublicDiagnosticEvent.from(trace.replacingOccurrences(of: "trigger=ax", with: "trigger=anchor-watch"))?["trigger"] == "anchor-watch")
+        precondition(PublicDiagnosticEvent.from(trace.replacingOccurrences(of: "periodic=true", with: "periodic=PRIVATE"))?["periodic"] == nil)
+        precondition(PublicDiagnosticEvent.from(trace.replacingOccurrences(of: "reason=sidebar-covered", with: "reason=PRIVATE"))?["reason"] == nil)
+        precondition(PublicDiagnosticEvent.from(trace + " question=confirmed-live")?["question"] == "confirmed-live")
+        precondition(PublicDiagnosticEvent.from(trace + " question=PRIVATE")?["question"] == nil)
+        let menuTrace = "Placement recovery: phase=result trigger=ax reason=menu-covered menu_opened=true menu_closed=false gap_points=4 gap_hits=3 menu_probe=retained"
+        let menuEvent = PublicDiagnosticEvent.from(menuTrace)!
+        precondition(menuEvent["reason"] == "menu-covered" && menuEvent["menu_probe"] == "retained")
+        precondition(menuEvent["menu_opened"] == "true" && menuEvent["menu_closed"] == "false")
+        precondition(menuEvent["gap_points"] == "4" && menuEvent["gap_hits"] == "3")
+        precondition(PublicDiagnosticEvent.from(menuTrace.replacingOccurrences(of: "menu_probe=retained", with: "menu_probe=PRIVATE"))?["menu_probe"] == nil)
+        let announcedMenu = PublicDiagnosticEvent.from("Placement recovery: phase=result menu_probe=event menu_candidates=2 menu_bounds=1 menu_text=PRIVATE")!
+        precondition(announcedMenu["menu_probe"] == "event" && announcedMenu["menu_candidates"] == "2" &&
+                     announcedMenu["menu_bounds"] == "1" && announcedMenu["menu_text"] == nil)
+        let observation = " sidebar_hit=true lookup_at_ms=1200 result_at_ms=1250 window_generation=8"
+        let sidebarHit = PublicDiagnosticEvent.from(trace + observation)
+        precondition(sidebarHit?["sidebar_hit"] == "true" && sidebarHit?["lookup_at_ms"] == "1200" &&
+                     sidebarHit?["result_at_ms"] == "1250" && sidebarHit?["window_generation"] == "8")
+        let scheduled = PublicDiagnosticEvent.from("Placement recovery: phase=scheduled" + observation)
+        precondition(scheduled?["sidebar_hit"] == nil && scheduled?["lookup_at_ms"] == nil &&
+                     scheduled?["window_generation"] == nil)
+        let traceCount = captured.count
+        log.notice(trace)
+        log.notice(trace.replacingOccurrences(of: "attempt=4", with: "attempt=5"))
+        precondition(captured.count == traceCount + 2, "Every attempt in a capture must survive release log suppression")
         print("Diagnostic log privacy and configuration tests passed")
     }
 }

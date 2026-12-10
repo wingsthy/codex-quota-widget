@@ -1,10 +1,23 @@
 import AppKit
 import CoreGraphics
 
+private struct FixtureFailure: LocalizedError {
+    let detail: String
+    var errorDescription: String? { detail }
+}
+
 // Uses only throwaway fixture windows, never the user's Codex windows.
 @main
 struct BackgroundWindowOrderingTests {
-    static func main() throws {
+    static func main() {
+        do { try run() }
+        catch {
+            fputs("BackgroundWindowOrderingTests: \(error.localizedDescription)\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    private static func run() throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.finishLaunching()
@@ -34,12 +47,15 @@ struct BackgroundWindowOrderingTests {
         host.standardOutput = hostOutput
         host.standardInput = hostInput
         try host.run()
-        let hostBytes = hostOutput.fileHandleForReading.availableData
-        let targetNumber = Int(String(data: hostBytes, encoding: .utf8)!.trimmingCharacters(in: .whitespacesAndNewlines))!
         defer {
             try? hostInput.fileHandleForWriting.close()
             if host.isRunning { host.terminate() }
             host.waitUntilExit()
+        }
+        let hostBytes = hostOutput.fileHandleForReading.availableData
+        guard let text = String(data: hostBytes, encoding: .utf8),
+              let targetNumber = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw FixtureFailure(detail: "Host fixture did not publish its window ID")
         }
         let panel = NSPanel(contentRect: NSRect(x: 120, y: 230, width: 70, height: 28),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -63,7 +79,7 @@ struct BackgroundWindowOrderingTests {
         let bytes = output.fileHandleForReading.availableData
         guard let text = String(data: bytes, encoding: .utf8),
               let otherNumber = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            preconditionFailure("Fixture failed to publish its window ID")
+            throw FixtureFailure(detail: "Covering fixture did not publish its window ID")
         }
         // Place the panel immediately above the target in our process.
         panel.order(.above, relativeTo: targetNumber)
@@ -74,7 +90,9 @@ struct BackgroundWindowOrderingTests {
                 app.sendEvent(event)
             }
         }
-        let windows = BackgroundVisibilityPolicy.readWindows()!
+        guard let windows = BackgroundVisibilityPolicy.readWindows() else {
+            throw FixtureFailure(detail: "Could not read the current WindowServer ordering")
+        }
         guard let targetIndex = windows.firstIndex(where: { $0.number == targetNumber }),
               let panelIndex = windows.firstIndex(where: { $0.number == panel.windowNumber }),
               let otherIndex = windows.firstIndex(where: { $0.number == otherNumber }) else {
@@ -87,17 +105,20 @@ struct BackgroundWindowOrderingTests {
                 }
             }
             fflush(stdout)
-            exit(2)
+            throw FixtureFailure(detail: "The test windows did not appear in the window list")
         }
-        precondition(otherIndex < panelIndex && panelIndex < targetIndex,
-                     "A normal-level quota panel must remain below another app")
+        guard otherIndex < panelIndex && panelIndex < targetIndex else {
+            throw FixtureFailure(detail: "A normal-level quota panel must remain below another app")
+        }
         // Check cross-application relative ordering in the opposite direction.
         // It must not pull the fixture's target above the foreign window.
         panel.order(.above, relativeTo: targetNumber)
-        let reordered = BackgroundVisibilityPolicy.readWindows()!
-        precondition(reordered.firstIndex { $0.number == otherNumber }! <
-                     reordered.firstIndex { $0.number == panel.windowNumber }!,
-                     "Ordering above the host window must not jump above a foreign app")
+        guard let reordered = BackgroundVisibilityPolicy.readWindows(),
+              let reorderedOther = reordered.firstIndex(where: { $0.number == otherNumber }),
+              let reorderedPanel = reordered.firstIndex(where: { $0.number == panel.windowNumber }),
+              reorderedOther < reorderedPanel else {
+            throw FixtureFailure(detail: "Ordering above the host window must not jump above a foreign app")
+        }
         child.terminate()
         child.waitUntilExit()
         let shim = NSPanel(contentRect: NSRect(x: 100, y: 200, width: 200, height: 120), styleMask: [.borderless, .nonactivatingPanel],
@@ -115,7 +136,9 @@ struct BackgroundWindowOrderingTests {
                 app.sendEvent(event)
             }
         }
-        let primaryTop = NSScreen.screens.first!.frame.maxY
+        guard let primaryTop = NSScreen.screens.first?.frame.maxY else {
+            throw FixtureFailure(detail: "A fixture display is required")
+        }
         let region = CGRect(x: panel.frame.minX, y: primaryTop - panel.frame.maxY,
                             width: panel.frame.width, height: panel.frame.height)
         let exposed = BackgroundExposureProbe.confirms(target: targetNumber, overlay: panel.windowNumber,
@@ -124,7 +147,7 @@ struct BackgroundWindowOrderingTests {
             let point = NSPoint(x: region.midX, y: primaryTop - region.midY)
             print("Fixture exposure: target=\(targetNumber) panel=\(panel.windowNumber) shim=\(shim.windowNumber) hit=\(NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)) under=\(NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: panel.windowNumber))")
             fflush(stdout)
-            exit(2)
+            throw FixtureFailure(detail: "A click-through window should leave the quota region visible")
         }
         let blocker = NSWindow(contentRect: panel.frame, styleMask: [.borderless],
                                backing: .buffered, defer: false)
@@ -137,9 +160,10 @@ struct BackgroundWindowOrderingTests {
                 app.sendEvent(event)
             }
         }
-        precondition(!BackgroundExposureProbe.confirms(target: targetNumber, overlay: panel.windowNumber,
-            region: region, primaryTop: primaryTop),
-            "An actual covering window must still hide the quota")
+        guard !BackgroundExposureProbe.confirms(target: targetNumber, overlay: panel.windowNumber,
+            region: region, primaryTop: primaryTop) else {
+            throw FixtureFailure(detail: "An actual covering window must still hide the quota")
+        }
         blocker.orderOut(nil)
         shim.orderOut(nil)
         print("Screen-overlay exposure verification passed")

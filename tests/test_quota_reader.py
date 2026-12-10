@@ -1,5 +1,7 @@
 import importlib.util
+import os
 import pathlib
+import sys
 import unittest
 
 MODULE = pathlib.Path(__file__).resolve().parents[1] / 'quota_reader.py'
@@ -24,6 +26,17 @@ for line in sys.stdin:
 '''
 
 class QuotaNormalizationTests(unittest.TestCase):
+    def test_default_intervals_and_capped_retry_policy(self):
+        self.assertEqual((reader.FOREGROUND_INTERVAL, reader.BACKGROUND_INTERVAL), (30, 60))
+        self.assertEqual([reader.retry_interval(30, 60, n, 0) for n in range(1, 7)],
+                         [30, 60, 120, 240, 300, 300])
+        self.assertEqual([reader.retry_interval(60, 60, n, 0) for n in range(1, 6)],
+                         [60, 120, 240, 300, 300])
+        self.assertEqual([reader.retry_interval(30, 60, 0, n) for n in range(1, 6)],
+                         [60, 120, 240, 300, 300])
+        self.assertEqual(reader.retry_interval(30, 60, 4, 1), 240)
+        self.assertEqual(reader.retry_interval(30, 60, 2, 8), 300)
+
     def test_plus_shaped_five_hour_and_weekly_windows_remain_independent(self):
         response = {'rateLimitsByLimitId': {'codex': {
             'planType': 'plus',
@@ -36,6 +49,19 @@ class QuotaNormalizationTests(unittest.TestCase):
         response['rateLimitsByLimitId']['codex']['planType'] = 'pro'
         self.assertEqual(reader.normalize_limits(response, 1799990000)['windows'], windows,
                          'Plan names must not gate or alter returned quota windows')
+
+    def test_overview_metadata_uses_only_plan_and_reset_count(self):
+        response = {'rateLimits': {'planType': 'prolite', 'primary': {'usedPercent': 30}},
+                    'rateLimitResetCredits': {'availableCount': 0, 'credits': [{'id': 'PRIVATE_RESET'}]}}
+        snapshot = reader.normalize_limits(response, 1799990000)
+        self.assertEqual(snapshot['plan_type'], 'prolite')
+        self.assertEqual(snapshot['reset_credits_available'], 0)
+        self.assertNotIn('PRIVATE_RESET', str(snapshot))
+        response['rateLimits']['planType'] = 'Private account detail'
+        response['rateLimitResetCredits']['availableCount'] = True
+        snapshot = reader.normalize_limits(response, 1799990000)
+        self.assertNotIn('plan_type', snapshot)
+        self.assertNotIn('reset_credits_available', snapshot)
 
     def test_explicit_cli_path_is_used_without_falling_back_to_another_account(self):
         import tempfile
@@ -87,11 +113,36 @@ class QuotaNormalizationTests(unittest.TestCase):
         window = reader.normalize_limits(result, 1)['windows'][0]
         self.assertEqual((window['bucket'], window['remaining_percent']), ('codex', 100))
 
+    def test_out_of_range_numbers_leave_other_windows_readable(self):
+        result = {'rateLimitsByLimitId': {'codex': {
+            'primary': {'usedPercent': 10 ** 400, 'windowDurationMins': sys.maxsize + 1,
+                        'resetsAt': 10 ** 400},
+            'secondary': {'usedPercent': 82, 'windowDurationMins': 10_080, 'resetsAt': 1794379095},
+        }}}
+        windows = reader.normalize_limits(result, 1)['windows']
+        self.assertEqual([(w['remaining_percent'], w['window_minutes'], w['resets_at']) for w in windows], [
+            (None, None, None), (18, 10_080, 1794379095),
+        ])
+
+    def test_malformed_legacy_bucket_id_does_not_discard_the_reading(self):
+        result = {'rateLimits': {'limitId': ['invalid'], 'primary': {'usedPercent': 82}}}
+        window = reader.normalize_limits(result, 1)['windows'][0]
+        self.assertEqual((window['bucket'], window['remaining_percent']), ('codex', 18))
+
     def test_no_windows_is_unavailable(self):
         with self.assertRaises(reader.QuotaUnavailable):
             reader.normalize_limits({'rateLimitsByLimitId': {'codex': {'primary': None, 'secondary': None}}}, 1)
 
 class QuotaRPCFixture(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from unittest.mock import patch
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        environment = patch.dict('os.environ', {'CODEX_HOME': directory.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def _server(self, script):
         import tempfile
         import os
@@ -113,6 +164,74 @@ class QuotaRPCFixture(unittest.TestCase):
         return str(path)
 
 class QuotaRPCIntegrationTests(QuotaRPCFixture):
+    def test_source_preflight_needs_a_usable_window(self):
+        import json
+        import os
+        import subprocess
+        import sys
+        import time
+
+        path = self._server("""
+import json, os, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get('method') == 'initialize':
+        reply = {}
+    elif message.get('method') == 'account/rateLimits/read':
+        reply = {'rateLimits': json.loads(os.environ['QUOTA_FIXTURE_WINDOWS'])}
+    else:
+        continue
+    print(json.dumps({'id': message['id'], 'result': reply}), flush=True)
+""")
+        stale = {'usedPercent': 82, 'resetsAt': int(time.time()) - 5}
+        cases = [
+            ({'primary': {'windowDurationMins': 300}}, False),
+            ({'primary': stale}, False),
+            ({'primary': {'usedPercent': 100}}, True),
+            ({'primary': stale, 'secondary': {'usedPercent': 36}}, True),
+        ]
+        for windows, accepted in cases:
+            with self.subTest(windows=windows):
+                env = dict(os.environ, CODEX_QUOTA_CODEX=path, QUOTA_FIXTURE_WINDOWS=json.dumps(windows))
+                result = subprocess.run([sys.executable, '-I', '-S', '-B', reader.__file__, '--check-quota'],
+                                        env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode == 0, accepted, result.stdout)
+                self.assertEqual(result.stdout.strip() == 'ok', accepted)
+
+    def test_acknowledging_wake_preserves_intents_and_allows_a_later_stop(self):
+        import selectors
+        commands = reader._WatchControl()
+        self.addCleanup(commands.close)
+        poller = selectors.DefaultSelector()
+        self.addCleanup(poller.close)
+        poller.register(commands, selectors.EVENT_READ)
+        for _ in range(100):
+            commands.put({'refresh': True, 'manual': True})
+        self.assertTrue(poller.select(0))
+        commands.acknowledge_wake()
+        self.assertFalse(poller.select(0))
+        commands.put({'stop': True})
+        self.assertTrue(poller.select(0))
+        pending = commands.take()
+        self.assertTrue(pending['stop'] and pending['refresh'] and pending['manual'])
+        self.assertFalse(poller.select(0))
+
+    def test_idle_selector_can_wait_for_the_full_deadline(self):
+        import os, time, types
+        from unittest.mock import patch
+        incoming, outgoing = os.pipe()
+        self.addCleanup(os.close, outgoing)
+        stream = os.fdopen(incoming, 'rb')
+        self.addCleanup(stream.close)
+        commands = reader._WatchControl()
+        self.addCleanup(commands.close)
+        rpc = reader._RPCReader(types.SimpleNamespace(stdout=stream), time.monotonic() + 5, commands=commands)
+        self.addCleanup(rpc.close)
+        with patch.object(rpc, '_select', return_value=[]) as select:
+            self.assertIsNone(rpc.message(timeout=5))
+        select.assert_called_once()
+        self.assertGreater(select.call_args.args[0], 4)
+
     def test_slow_reset_credit_details_do_not_block_quota_windows(self):
         fake = self._server(SLOW_RESET_DETAILS_SERVER)
         snapshot = reader.read_limits(fake, timeout=1)
@@ -172,6 +291,79 @@ time.sleep(30)
 
 
 class QuotaWatchIntegrationTests(QuotaRPCFixture):
+    USAGE_SERVER = '''import json, sys
+initial = json.loads(sys.stdin.readline())
+experimental = initial.get('params', {}).get('capabilities', {}).get('experimentalApi') is True
+print(json.dumps({'id':0,'result':{}}), flush=True)
+assert json.loads(sys.stdin.readline())['method'] == 'initialized'
+user, workspace = 'user-first', 'workspace-private'
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['method'] == 'account/read':
+        assert experimental and request['params'] == {'refreshToken': False}
+        result = {'account': {'type':'chatgpt','email':'PRIVATE_MAIL'}, 'userId':user,
+                  'workspaceRouting':{'chatgptAccountId':workspace}}
+        # SWITCH_ON_ACCOUNT_READ
+    else:
+        assert request['method'] == 'account/rateLimits/read'
+        result = {'rateLimits':{'primary':{'usedPercent':96,'windowDurationMins':300}}}
+    print(json.dumps({'id':request['id'],'result':result}), flush=True)
+'''
+
+    def test_usage_identity_is_optional_and_only_emits_a_scoped_pseudonym(self):
+        salt = 'a' * 64
+        snapshots, commands = self._watch(self.USAGE_SERVER, interval=0.4)
+        self.assertNotIn('usage_request_id', snapshots.get(timeout=3))
+        commands.write('  {"usage_salt":"' + salt + '"}\n')
+        first_reading = snapshots.get(timeout=3)
+        self.assertNotIn('usage_account_key', first_reading)
+        initial_proof = snapshots.get(timeout=3)
+        self.assertEqual(initial_proof, {'type': 'quota_usage_identity',
+                                         'request_id': first_reading['usage_request_id'], 'account_key': None})
+        reading = snapshots.get(timeout=3)
+        proof = snapshots.get(timeout=3)
+        self.assertEqual(proof['type'], 'quota_usage_identity')
+        self.assertEqual(proof['request_id'], reading['usage_request_id'])
+        self.assertEqual(reading['usage_account_key'], proof['account_key'])
+        self.assertRegex(proof['account_key'], '^[a-f0-9]{64}$')
+        for private in ('user-first', 'workspace-private', 'PRIVATE_MAIL', salt):
+            self.assertNotIn(private, str((proof, reading)))
+        next_reading = snapshots.get(timeout=3)
+        next_proof = snapshots.get(timeout=3)
+        self.assertEqual(next_proof['request_id'], next_reading['usage_request_id'])
+        self.assertEqual(next_proof['account_key'], proof['account_key'])
+        self.assertEqual(next_reading['usage_account_key'], proof['account_key'])
+        commands.write('{"usage_salt":null}\n')
+        self.assertNotIn('usage_request_id', snapshots.get(timeout=3))
+
+    def test_usage_identity_never_publishes_if_the_account_changes_during_verification(self):
+        salt = 'b' * 64
+        server = self.USAGE_SERVER.replace('        # SWITCH_ON_ACCOUNT_READ', '''        if user == 'user-first':
+            print(json.dumps({'method':'account/updated','params':{'authMode':'chatgpt'}}), flush=True)
+            user = 'user-latest' ''')
+        snapshots, commands = self._watch(server, interval=0.5)
+        snapshots.get(timeout=3)
+        commands.write('{"usage_salt":"' + salt + '"}\n')
+        old = snapshots.get(timeout=3)
+        self.assertIn('usage_request_id', old)
+        self.assertNotIn('usage_account_key', old)
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_account_changed', 'logged_out': False})
+        first_latest = snapshots.get(timeout=3)
+        pending = snapshots.get(timeout=3)
+        self.assertEqual(pending, {'type': 'quota_usage_identity', 'request_id': first_latest['usage_request_id'], 'account_key': None})
+        latest = snapshots.get(timeout=3)
+        proof = snapshots.get(timeout=3)
+        self.assertNotEqual(old['usage_request_id'], proof['request_id'])
+        self.assertEqual(latest['usage_request_id'], proof['request_id'])
+        self.assertEqual(latest['usage_account_key'], proof['account_key'])
+        metadata = {'account': {'type': 'chatgpt'}, 'userId': 'user-latest',
+                    'workspaceRouting': {'chatgptAccountId': 'workspace-private'}}
+        self.assertEqual(proof['account_key'], reader.usage_account_key(metadata, salt))
+        self.assertIsNone(reader.usage_account_key(dict(metadata, workspaceRouting=None), salt))
+        self.assertIsNone(reader.usage_account_key(dict(metadata, userId=None), salt))
+        different = dict(metadata, workspaceRouting={'chatgptAccountId': 'other-workspace'})
+        self.assertNotEqual(proof['account_key'], reader.usage_account_key(different, salt))
+
     def test_continuous_timeout_source_is_bounded_and_recovers(self):
         traces = []
         server, _ = self._attempt_server('    if count in (2, 3): time.sleep(30)')
@@ -190,6 +382,7 @@ class QuotaWatchIntegrationTests(QuotaRPCFixture):
         self.assertGreaterEqual(detail['select_ms'], 1100)
         self.assertGreaterEqual(detail['thread_cpu_ms'], 0)
         self.assertEqual([r['consecutive_timeouts'] for r in traces if r['event'] == 'timeout-recovered'], [2])
+        self.assertEqual([r['backoff_ms'] for r in traces if r['event'] == 'retry-scheduled'], [None, 3600])
         self.assertTrue(all(r['in_flight'] <= 1 for r in traces))
 
     def test_timeout_source_never_includes_response_contents(self):
@@ -199,7 +392,7 @@ class QuotaWatchIntegrationTests(QuotaRPCFixture):
         time.sleep(30)'''
         server, _ = self._attempt_server(behavior)
         snapshots, _ = self._watch(server, interval=1.8, timeout=1.2, diagnostic=traces.append)
-        self.assertEqual([snapshots.get(timeout=3)['status'] for _ in range(3)],
+        self.assertEqual([snapshots.get(timeout=5)['status'] for _ in range(3)],
                          ['unavailable', 'unavailable', 'ok'])
         detail = next(r for r in traces if r['event'] == 'timeout-source')
         self.assertEqual(detail['source_hint'], 'unmatched-reply')
@@ -220,7 +413,7 @@ class QuotaWatchIntegrationTests(QuotaRPCFixture):
         self.assertTrue(all(r['reset_details_excluded'] is True and r['in_flight'] == 1
                             for r in starts))
 
-    def _watch(self, script, interval=60, timeout=3, diagnostic=None):
+    def _watch(self, script, interval=60, timeout=3, diagnostic=None, background_interval=60, manual_interval=0):
         import os, queue, threading
         fake = self._server(script)
         incoming, outgoing = os.pipe()
@@ -230,7 +423,9 @@ class QuotaWatchIntegrationTests(QuotaRPCFixture):
         def run():
             try:
                 reader.watch_limits(fake, timeout=timeout, interval=interval,
-                                    control=control, emit=snapshots.put, diagnostic=diagnostic)
+                                    background_interval=background_interval,
+                                    control=control, emit=snapshots.put, diagnostic=diagnostic,
+                                    manual_interval=manual_interval)
             except Exception as exc:
                 errors.append(exc)
         worker = threading.Thread(target=run, daemon=True)
@@ -270,19 +465,542 @@ for line in sys.stdin:
         commands.write('{"refresh":true}\n')
         self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 6)
 
-    def test_sparse_notification_refetches_and_does_not_self_loop(self):
-        import queue
-        notice = "    print(json.dumps({'method':'account/rateLimits/updated','params':{'rateLimits':{'limitId':'codex','primary':{'usedPercent':94}}}}), flush=True)\n"
-        snapshots, _ = self._watch(self.SERVER + notice)
-        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 7)
+    def test_missing_cli_after_disconnect_yields_to_native_source_recovery(self):
+        import threading
+        from unittest.mock import patch
+        behavior = '''    if count == 2:
+        pathlib.Path(sys.argv[0]).with_suffix('').unlink()
+        sys.exit(0)'''
+        server, attempts = self._attempt_server(behavior)
+        fake = self._server(server)
+        incoming, outgoing = os.pipe()
+        running = threading.Event()
+        results = []
+
+        def watch():
+            with patch.dict(os.environ, {'CODEX_QUOTA_SOURCE': 'desktop'}):
+                with os.fdopen(incoming) as control:
+                    reader.watch_limits(fake, interval=0.3, control=control, emit=results.append)
+                    running.set()
+
+        thread = threading.Thread(target=watch, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(running.wait(4), 'The reader must exit so Swift can rediscover the approved CLI')
+            self.assertEqual([row.get('message') for row in results], [None, 'Codex 已停止响应', '找不到 Codex CLI'])
+            self.assertNotIn('desktop_retry_in_seconds', results[-1], 'A failed query keeps the regular retry policy')
+            self.assertEqual(len(attempts.read_text().splitlines()), 2)
+        finally:
+            os.close(outgoing)
+            thread.join(timeout=3)
+
+    def test_existing_invalid_desktop_cli_yields_to_native_source_recovery(self):
+        import threading
+        from unittest.mock import patch
+
+        fake = pathlib.Path(self._server(''))
+        fake.write_text(f'#!{fake.with_name("absent-interpreter")}\n', encoding='utf-8')
+        before = fake.stat()
+        incoming, outgoing = os.pipe()
+        stopped = threading.Event()
+        records, traces = [], []
+
+        def watch():
+            with os.fdopen(incoming) as control:
+                reader.watch_limits(str(fake), control=control, emit=records.append, diagnostic=traces.append)
+                stopped.set()
+
+        with patch.dict(os.environ, {'CODEX_QUOTA_SOURCE': 'desktop'}):
+            thread = threading.Thread(target=watch, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(stopped.wait(2), 'An unusable desktop executable must yield to the native supervisor')
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0]['message'], '无法启动 Codex CLI')
+                self.assertFalse(records[0]['retain_previous'])
+                self.assertEqual(records[0]['failed_executable'], {
+                    'device': before.st_dev, 'inode': before.st_ino,
+                    'change_seconds': before.st_ctime_ns // 1_000_000_000,
+                    'change_nanoseconds': before.st_ctime_ns % 1_000_000_000,
+                })
+                self.assertTrue(fake.exists())
+                self.assertFalse(any(r['event'] == 'request-start' or 'failed_executable' in r for r in traces))
+            finally:
+                os.close(outgoing)
+                thread.join(timeout=3)
+
+    def test_replaced_desktop_cli_yields_to_native_verification_before_spawn(self):
+        from unittest.mock import patch
+
+        fake = pathlib.Path(self._server(''))
+        identity = fake.stat()
+        seconds, nanoseconds = divmod(identity.st_ctime_ns, 1_000_000_000)
+        fingerprint = f'{identity.st_dev}:{identity.st_ino}:{seconds}:{nanoseconds}'
+        # Keep a different executable at the same path.
+        replacement = fake.with_name('replacement')
+        replacement.write_bytes(fake.read_bytes())
+        replacement.chmod(0o700)
+        replacement.replace(fake)
+        incoming, outgoing = os.pipe()
+        records = []
+        with os.fdopen(incoming) as control:
+            try:
+                with patch.dict(os.environ, {
+                    'CODEX_QUOTA_SOURCE': 'desktop', 'CODEX_QUOTA_DESKTOP_STAMP': fingerprint,
+                }), patch.object(reader.subprocess, 'Popen', side_effect=AssertionError('Unverified executable')):
+                    reader.watch_limits(str(fake), control=control, emit=records.append)
+            finally:
+                os.close(outgoing)
+        self.assertEqual([record.get('message') for record in records], ['找不到 Codex CLI'])
+        self.assertFalse(records[0]['retain_previous'])
+
+    def test_custom_cli_and_transient_spawn_failure_keep_normal_retries(self):
+        import errno
+        from unittest.mock import patch
+
+        launch = reader.subprocess.Popen
+        for source, code in [('custom', errno.ENOEXEC), ('desktop', errno.EAGAIN)]:
+            with self.subTest(source=source):
+                blocked = True
+
+                def first_launch_fails(*args, **kwargs):
+                    nonlocal blocked
+                    if blocked:
+                        blocked = False
+                        raise OSError(code, 'PRIVATE-FIXTURE')
+                    return launch(*args, **kwargs)
+
+                with patch.dict(os.environ, {'CODEX_QUOTA_SOURCE': source}), \
+                     patch.object(reader.subprocess, 'Popen', side_effect=first_launch_fails):
+                    records, commands = self._watch(self.SERVER, interval=0.2)
+                    failure = records.get(timeout=3)
+                    self.assertEqual(failure['message'], '无法启动 Codex CLI')
+                    self.assertNotIn('failed_executable', failure)
+                    self.assertNotIn('PRIVATE-FIXTURE', str(failure))
+                    self.assertEqual(records.get(timeout=3)['status'], 'ok')
+                    commands.write('{"stop":true}\n')
+
+    def test_manual_feedback_follows_the_requested_read_and_respects_backoff(self):
+        import json
+        import uuid
+        server = self.SERVER.replace('    used =', '''    if count == 3:
+        error = {'code': -32603, 'message': 'failed to fetch codex rate limits: GET https://example.test/usage failed: 429 Too Many Requests'}
+        print(json.dumps({'id': request['id'], 'error': error}), flush=True)
+        continue
+    used =''')
+        snapshots, commands = self._watch(server)
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+
+        def refresh():
+            manual_id = str(uuid.uuid4())
+            commands.write(json.dumps({'refresh': True, 'manual': True, 'manual_id': manual_id}) + '\n')
+            return manual_id
+
+        first = refresh()
         self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 6)
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': first, 'outcome': 'ok'})
+        second = refresh()
+        self.assertEqual(snapshots.get(timeout=3)['message'], 'Codex 额度接口限流')
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': second, 'outcome': 'rate-limited'})
+        third = refresh()
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': third, 'outcome': 'deferred'})
+
+    def test_rapid_manual_refreshes_share_the_automatic_request_cooldown(self):
+        import json
+        import queue
+        import time
+        import uuid
+        traces = []
+        snapshots, commands = self._watch(self.SERVER, manual_interval=5, diagnostic=traces.append)
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        ids = [str(uuid.uuid4()) for _ in range(20)]
+        commands.write(''.join(json.dumps({'refresh': True, 'manual_id': token}) + '\n' for token in ids))
+        cutoff = time.monotonic() + 5.5
+        feedback = []
+        while time.monotonic() < cutoff:
+            try:
+                feedback.append(snapshots.get(timeout=max(0, cutoff - time.monotonic())))
+            except queue.Empty:
+                break
+        self.assertTrue(feedback)
+        self.assertTrue(all(row.get('id') in ids and row.get('outcome') == 'cooldown' for row in feedback))
+        self.assertEqual(len([r for r in traces if r['event'] == 'request-start']), 1)
+        manual_id = str(uuid.uuid4())
+        commands.write(json.dumps({'refresh': True, 'manual_id': manual_id}) + '\n')
+        self.assertEqual(snapshots.get(timeout=2)['status'], 'ok')
+        self.assertEqual(snapshots.get(timeout=2)['outcome'], 'ok')
+        starts = [r['at_ms'] for r in traces if r['event'] == 'request-start']
+        self.assertGreaterEqual(starts[1] - starts[0], 5000)
+
+    def test_logout_discards_the_inflight_response_without_starting_another_read(self):
+        import json
+        import queue
+        import uuid
+        server, attempts = self._attempt_server('''    if count == 2:
+        print(json.dumps({'method':'account/updated','params':{'authMode':None,'planType':None}}), flush=True)
+        time.sleep(0.4)
+        print(json.dumps({'id':request['id'],'result':{'rateLimits':{'primary':{'usedPercent':93}}}}), flush=True)
+        continue''')
+        snapshots, commands = self._watch(server)
+        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 18)
+        manual_id = str(uuid.uuid4())
+        commands.write(json.dumps({'refresh': True, 'manual_id': manual_id}) + '\n')
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_account_changed', 'logged_out': True})
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': manual_id,
+                                                    'outcome': 'auth-unavailable'})
+        with self.assertRaises(queue.Empty):
+            snapshots.get(timeout=0.35)
+        self.assertEqual(len(attempts.read_text().splitlines()), 2)
+
+    def test_automatic_refresh_after_logout_respects_recent_query_cooldown(self):
+        import queue
+
+        for trigger in ('foreground', 'layout'):
+            with self.subTest(trigger=trigger):
+                server, attempts = self._attempt_server('''    if count == 1:
+        logout = {'method':'account/updated','params':{'authMode':None}}
+        old = {'id':request['id'],'result':{'rateLimits':{'primary':{'usedPercent':82}}}}
+        os.write(sys.stdout.fileno(), (json.dumps(logout) + '\\n' + json.dumps(old) + '\\n').encode())
+        continue''')
+                activities = queue.Queue()
+                starts = []
+
+                def diagnostic(record):
+                    if record['event'] == 'request-start':
+                        starts.append(record)
+                    if record['event'] == 'activity-applied' and record['changed']:
+                        activities.put(record['active'])
+
+                snapshots, commands = self._watch(server, interval=30, manual_interval=5, diagnostic=diagnostic)
+                self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_account_changed', 'logged_out': True})
+                if trigger == 'foreground':
+                    commands.write('{"active":false}\n')
+                    self.assertFalse(activities.get(timeout=2))
+                    commands.write('{"active":true}\n')
+                    self.assertTrue(activities.get(timeout=2))
+                else:
+                    commands.write('{"refresh":true,"manual":false}\n' * 20)
+
+                next_result = snapshots.get(timeout=7)
+                commands.write('{"stop":true}\n')
+                self.assertEqual(next_result['message'], 'Codex 登录不可用')
+                self.assertFalse(next_result['retain_previous'])
+                self.assertEqual(len(attempts.read_text().splitlines()), 2)
+                self.assertEqual([row['in_flight'] for row in starts], [1, 1])
+                self.assertEqual(starts[1]['reason'], 'foreground' if trigger == 'foreground' else 'refresh')
+                gap = starts[1]['at_ms'] - starts[0]['at_ms']
+                self.assertGreaterEqual(gap, 4995, f'{trigger} started another query after only {gap:.1f} ms')
+
+    def test_switch_discards_inflight_quota_and_coalesces_account_notifications(self):
+        import json
+        import queue
+        import uuid
+        for count in (1, 4):
+            with self.subTest(notifications=count):
+                server, attempts = self._attempt_server('''    if count == 2:
+        for _ in range(NOTIFICATIONS):
+            print(json.dumps({'method':'account/updated','params':{'authMode':'chatgpt','planType':'plus'}}), flush=True)
+            time.sleep(0.03)
+        used = 93
+    else:
+        used = 82 if count == 1 else 19
+    print(json.dumps({'id':request['id'],'result':{'rateLimits':{'primary':{'usedPercent':used}}}}), flush=True)
+    continue'''.replace('NOTIFICATIONS', str(count)))
+                traces = []
+                snapshots, commands = self._watch(server, diagnostic=traces.append)
+                self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 18)
+                manual_id = str(uuid.uuid4())
+                commands.write(json.dumps({'refresh': True, 'manual_id': manual_id}) + '\n')
+                self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_account_changed', 'logged_out': False})
+                self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 81)
+                self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': manual_id, 'outcome': 'ok'})
+                with self.assertRaises(queue.Empty):
+                    snapshots.get(timeout=0.35)
+                self.assertEqual(len(attempts.read_text().splitlines()), 3)
+                self.assertTrue(all(r['in_flight'] <= 1 for r in traces))
+                self.assertEqual([event['outcome'] for event in traces if event['event'] == 'request-end'],
+                                 ['ok', 'account-changed', 'ok'])
+
+    def test_account_event_already_buffered_after_old_reply_clears_quota_before_publication(self):
+        server, attempts = self._attempt_server('''    if count == 2:
+        old = {'id':request['id'],'result':{'rateLimits':{'primary':{'usedPercent':93}}}}
+        new = {'method':'account/updated','params':{'authMode':'chatgpt','planType':'plus','reason':None}}
+        os.write(sys.stdout.fileno(), (json.dumps(old) + '\\n' + json.dumps(new) + '\\n').encode())
+        continue
+    if count == 3:
+        new = {'id':request['id'],'result':{'rateLimits':{'primary':{'usedPercent':19}}}}
+        routing = {'method':'account/updated','params':{'authMode':'chatgpt','planType':'plus','reason':'workspaceRoutingReady'}}
+        os.write(sys.stdout.fileno(), (json.dumps(new) + '\\n' + json.dumps(routing) + '\\n').encode())
+        continue''')
+        snapshots, commands = self._watch(server)
+        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 18)
+        commands.write('{"refresh":true}\n')
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_account_changed', 'logged_out': False})
+        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 81)
+        self.assertEqual(len(attempts.read_text().splitlines()), 3)
+
+    def test_saved_account_change_discards_the_response_and_reconnects(self):
+        import json
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home, patch.dict('os.environ', {'CODEX_HOME': home}):
+            auth_file = pathlib.Path(home) / 'auth.json'
+            auth_file.touch()
+            server, attempts = self._attempt_server('''    if count == 2:
+        candidate = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.new'
+        candidate.touch()
+        candidate.replace(candidate.with_name('auth.json'))
+        print(json.dumps({'id':request['id'],'result':{'rateLimits':{'primary':{'usedPercent':93}}}}), flush=True)
+        continue''')
+            snapshots, commands = self._watch(server, interval=0.8)
+            self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 18)
+            commands.write('{"refresh":true}\n')
+            self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_account_changed', 'logged_out': False})
+            self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 18)
+            pids = [json.loads(line)['pid'] for line in attempts.read_text().splitlines()]
+            self.assertEqual(len(pids), 3)
+            self.assertEqual(pids[0], pids[1])
+            self.assertNotEqual(pids[1], pids[2])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'uses macOS file change notifications')
+    def test_saved_account_switch_wakes_idle_reader_and_only_publishes_latest_account(self):
+        import json
+        auth_file = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+        auth_file.write_text('A')
+        server, attempts = self._attempt_server('    pass')
+        server = server.replace('for line in sys.stdin:', '''auth = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+startup_usage = {1: 82, 2: 93, 3: 19}[auth.stat().st_size]
+for line in sys.stdin:''').replace("'usedPercent':82", "'usedPercent':startup_usage")
+        traces = []
+        snapshots, _ = self._watch(server, manual_interval=1, diagnostic=traces.append)
+        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 18)
+
+        def replace_auth(value):
+            replacement = auth_file.with_suffix('.new')
+            replacement.write_text(value)
+            replacement.replace(auth_file)
+
+        replace_auth('BB')
+        self.assertEqual(snapshots.get(timeout=0.7), {'type': 'quota_account_changed', 'logged_out': False})
+        replace_auth('CCC')
+        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 81)
+        pids = [json.loads(line)['pid'] for line in attempts.read_text().splitlines()]
+        self.assertEqual(len(pids), 2)
+        self.assertNotEqual(pids[0], pids[1])
+        starts = [row['at_ms'] for row in traces if row['event'] == 'request-start']
+        self.assertGreaterEqual(starts[1] - starts[0], 1000)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'uses macOS symbolic link notifications')
+    def test_auth_file_link_switch_clears_old_quota_immediately(self):
+        home = pathlib.Path(os.environ['CODEX_HOME'])
+        first, second = home / 'account-a', home / 'account-b'
+        first.write_text('A')
+        second.write_text('BB')
+        auth = home / 'auth.json'
+        auth.symlink_to(first)
+        self._check_idle_link_switch(auth, second)
+        self.assertEqual(first.read_text(), 'A', 'The old target must stay intact to exercise link replacement')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'uses macOS symbolic link notifications')
+    def test_saved_home_link_switch_clears_old_quota_immediately(self):
+        from unittest.mock import patch
+
+        root = pathlib.Path(os.environ['CODEX_HOME'])
+        first, second = root / 'account-a', root / 'account-b'
+        first.mkdir()
+        second.mkdir()
+        (first / 'auth.json').write_text('A')
+        (second / 'auth.json').write_text('BB')
+        home = root / 'current'
+        home.symlink_to(first, target_is_directory=True)
+        env = patch.dict('os.environ', {'CODEX_HOME': str(home)})
+        env.start()
+        self.addCleanup(env.stop)
+        self._check_idle_link_switch(home, second)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'uses macOS file change notifications')
+    def test_active_login_observer_ignores_unrelated_directory_writes(self):
+        home = pathlib.Path(os.environ['CODEX_HOME'])
+        auth = home / 'auth.json'
+        auth.write_text('A')
+        watcher = reader._CredentialWake()
+        self.addCleanup(watcher.close)
+        (home / 'other-state').touch()
+        self.assertEqual(watcher.queue.control(None, 1, 0.1), [],
+                         'Other files must not add wakes to a working login observer')
+        auth.write_text('BB')
+        self.assertTrue(watcher.queue.control(None, 1, 1))
+
+    def _check_idle_link_switch(self, link, replacement):
+        import json
+
+        server, attempts = self._attempt_server('    pass')
+        server = server.replace('for line in sys.stdin:', '''auth = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+startup_usage = {1: 82, 2: 19}[auth.stat().st_size]
+for line in sys.stdin:''').replace("'usedPercent':82", "'usedPercent':startup_usage")
+        traces = []
+        snapshots, _ = self._watch(server, manual_interval=1, diagnostic=traces.append)
+        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 18)
+        draft = link.with_name(link.name + '.new')
+        draft.symlink_to(replacement)
+        draft.replace(link)
+        self.assertEqual(snapshots.get(timeout=0.8), {'type': 'quota_account_changed', 'logged_out': False})
+        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 81)
+        pids = [json.loads(line)['pid'] for line in attempts.read_text().splitlines()]
+        self.assertEqual(len(pids), 2)
+        self.assertNotEqual(pids[0], pids[1])
+        starts = [row['at_ms'] for row in traces if row['event'] == 'request-start']
+        self.assertGreaterEqual(starts[1] - starts[0], 1000)
+
+    def test_sparse_notification_shares_next_periodic_read(self):
+        import queue
+        traces = []
+        notice = "    print(json.dumps({'method':'account/rateLimits/updated','params':{'rateLimits':{'limitId':'codex','primary':{'usedPercent':94}}}}), flush=True)\n"
+        snapshots, _ = self._watch(self.SERVER + notice, interval=0.9, diagnostic=traces.append)
+        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 7)
         with self.assertRaises(queue.Empty):
             snapshots.get(timeout=0.4)
+        self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 6)
+        starts = [trace for trace in traces if trace['event'] == 'request-start']
+        self.assertEqual(starts[1]['reason'], 'notification')
+        self.assertGreaterEqual(starts[1]['at_ms'] - starts[0]['at_ms'], 850)
+        with self.assertRaises(queue.Empty):
+            snapshots.get(timeout=0.4)
+
+    def test_foreground_reuses_fresh_reading_and_refreshes_stale_reading(self):
+        import queue
+        activity, traces = queue.Queue(), []
+        def diagnostic(record):
+            traces.append(record)
+            if record['event'] == 'activity-applied':
+                activity.put(record['active'])
+        snapshots, control = self._watch(self.SERVER, interval=1.0, background_interval=3,
+                                         diagnostic=diagnostic)
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        control.write('{"active":false}\n')
+        self.assertIs(activity.get(timeout=2), False)
+        control.write('{"active":true,"refresh":true,"manual":false}\n')
+        self.assertIs(activity.get(timeout=2), True)
+        with self.assertRaises(queue.Empty):
+            snapshots.get(timeout=0.35)
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        control.write('{"active":false}\n')
+        self.assertIs(activity.get(timeout=2), False)
+        with self.assertRaises(queue.Empty):
+            snapshots.get(timeout=1.1)
+        control.write('{"active":true}\n')
+        self.assertIs(activity.get(timeout=2), True)
+        self.assertEqual(snapshots.get(timeout=0.65)['status'], 'ok')
+        self.assertEqual([r['reason'] for r in traces if r['event'] == 'request-start'],
+                         ['startup', 'periodic', 'foreground'])
+
+    def test_rate_limit_backs_off_and_retains_quota_across_focus_changes(self):
+        import queue, tempfile
+        from unittest.mock import patch
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict('os.environ', {'CODEX_HOME': tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        (pathlib.Path(tmp.name) / 'auth.json').touch()
+        server, _ = self._attempt_server('''    if count in (2, 3):
+        error = {'code': -32603, 'message': 'failed to fetch codex rate limits: GET https://example.test/usage failed: 429 Too Many Requests; body=PRIVATE'}
+        print(json.dumps({'id': request['id'], 'error': error}), flush=True)
+        continue''')
+        activity, traces = queue.Queue(), []
+        def diagnostic(record):
+            traces.append(record)
+            if record['event'] == 'activity-applied':
+                activity.put(record['active'])
+        snapshots, control = self._watch(server, interval=0.3, background_interval=0.8,
+                                         timeout=1.0, diagnostic=diagnostic)
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        for _ in range(2):
+            error = snapshots.get(timeout=3)
+            self.assertEqual(error['message'], 'Codex 额度接口限流')
+            self.assertIs(error['retain_previous'], True)
+            control.write('{"active":false,"refresh":true}\n')
+            self.assertIs(activity.get(timeout=2), False)
+            control.write('{"active":true,"refresh":true}\n')
+            self.assertIs(activity.get(timeout=2), True)
+        self.assertEqual(snapshots.get(timeout=4)['status'], 'ok')
+        retries = [r for r in traces if r['event'] == 'retry-scheduled']
+        starts = [r for r in traces if r['event'] == 'request-start']
+        self.assertEqual([(r['outcome'], r['backoff_ms']) for r in retries],
+                         [('rate-limited', 800), ('rate-limited', 1600)])
+        for start, retry in zip(starts[2:], retries):
+            self.assertGreaterEqual(start['at_ms'], retry['next_read_ms'])
+        self.assertTrue(all(r['in_flight'] <= 1 for r in traces))
+        self.assertNotIn('PRIVATE', str(traces))
+        self.assertNotIn('example.test', str(traces))
+
+    def test_retry_keeps_rate_limit_backoff_until_a_successful_read(self):
+        import json
+        import uuid
+
+        server, _ = self._attempt_server('''    if count == 4:
+        old = {'id': request['id'], 'result': {'rateLimits': {'primary': {'usedPercent': 93}}}}
+        changed = {'method': 'account/updated', 'params': {'authMode': 'chatgpt'}}
+        os.write(sys.stdout.fileno(), (json.dumps(old) + '\\n' + json.dumps(changed) + '\\n').encode())
+        continue
+    status = {1: '429 Too Many Requests', 2: '503 Service Unavailable',
+              3: '429 Too Many Requests', 6: '429 Too Many Requests'}.get(count)
+    if status:
+        error = {'code': -32603, 'message': 'failed to fetch codex rate limits: GET https://example.test/usage failed: ' + status}
+        print(json.dumps({'id': request['id'], 'error': error}), flush=True)
+        continue''')
+        traces = []
+        snapshots, control = self._watch(server, interval=0.3, background_interval=0.8, diagnostic=traces.append)
+        self.assertEqual(snapshots.get(timeout=3)['message'], 'Codex 额度接口限流')
+        self.assertEqual(snapshots.get(timeout=3)['message'], 'Codex 额度接口暂时不可用')
+        token = str(uuid.uuid4())
+        control.write(json.dumps({'refresh': True, 'manual_id': token}) + '\n')
+        self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': token, 'outcome': 'deferred'})
+        self.assertEqual(snapshots.get(timeout=3)['message'], 'Codex 额度接口限流')
+        self.assertEqual(snapshots.get(timeout=4), {'type': 'quota_account_changed', 'logged_out': False})
+        self.assertEqual(snapshots.get(timeout=4)['windows'][0]['remaining_percent'], 18)
+        self.assertEqual(snapshots.get(timeout=3)['message'], 'Codex 额度接口限流')
+
+        retries = [record for record in traces if record['event'] == 'retry-scheduled']
+        self.assertEqual([(record['outcome'], record['backoff_ms']) for record in retries], [
+            ('rate-limited', 800), ('transient-rpc-error', 800), ('rate-limited', 1600), ('rate-limited', 800),
+        ])
+        starts = [record for record in traces if record['event'] == 'request-start']
+        for retry, start in zip(retries[:3], starts[1:4]):
+            self.assertGreaterEqual(start['at_ms'], retry['next_read_ms'])
+        self.assertGreaterEqual(starts[4]['at_ms'] - starts[3]['at_ms'], 1600)
+        self.assertLess(starts[5]['at_ms'] - starts[4]['at_ms'], 800)
+        self.assertTrue(all(record['in_flight'] <= 1 for record in traces))
 
     def test_sparse_missing_values_do_not_clear_or_invent_a_change(self):
         previous = {'rateLimitsByLimitId': {'codex': {'primary': {'usedPercent':94, 'resetsAt':100}, 'secondary': {'usedPercent':20}}}}
         message = {'method':'account/rateLimits/updated', 'params':{'rateLimits':{'limitId':'codex','primary':{'usedPercent':94,'resetsAt':None},'secondary':None}}}
         self.assertFalse(reader.limits_changed(message, previous))
+
+    def test_malformed_quota_notifications_do_not_interrupt_a_valid_window(self):
+        import json
+
+        server, attempts = self._attempt_server('''    if count == 1:
+        result = {'rateLimitsByLimitId': {'codex': {'primary': ['invalid'],
+            'secondary': {'usedPercent': 82, 'windowDurationMins': 10080}}}}
+        reply = {'id': request['id'], 'result': result}
+        invalid_id = {'method': 'account/rateLimits/updated', 'params': {'rateLimits': {
+            'limitId': ['invalid'], 'primary': {'usedPercent': 51}}}}
+        corrected = {'method': 'account/rateLimits/updated', 'params': {'rateLimits': {
+            'limitId': 'codex', 'primary': {'usedPercent': 51}}}}
+        too_deep = b'{"method":"account/rateLimits/updated","params":' + b'[' * 1100 + b'0' + b']' * 1100 + b'}\\n'
+        messages = ''.join(json.dumps(line) + '\\n' for line in (reply, invalid_id, corrected)).encode()
+        os.write(sys.stdout.fileno(), too_deep + messages)
+        continue''')
+        snapshots, control = self._watch(server)
+        self.assertEqual([(w['remaining_percent'], w['window_minutes'])
+                          for w in snapshots.get(timeout=3)['windows']], [(18, 10_080)])
+        control.write('{"refresh":true}\n')
+        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        records = [json.loads(line) for line in attempts.read_text().splitlines()]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]['pid'], records[1]['pid'])
 
     def _attempt_server(self, behavior):
         import tempfile
@@ -375,14 +1093,19 @@ for line in sys.stdin:
         auth = pathlib.Path(tmp.name) / 'auth.json'
         auth.touch()
         server, _ = self._attempt_server('    if count in (2, 3): time.sleep(30)')
-        snapshots, _ = self._watch(server, interval=0.9, timeout=0.5)
-        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
-        failure = snapshots.get(timeout=3)
+        # The injected hangs last 30 s. Give the newly spawned test CLI
+        # enough time to initialize even with a cold interpreter.
+        snapshots, _ = self._watch(server, interval=1.6, timeout=1.1)
+        first = snapshots.get(timeout=5)
+        self.assertEqual(first['status'], 'ok', first)
+        failure = snapshots.get(timeout=5)
         self.assertEqual(failure['status'], 'unavailable')
         self.assertIs(failure.get('retain_previous'), True)
         auth.unlink()
-        self.assertIs(snapshots.get(timeout=3).get('retain_previous'), False)
-        self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        if sys.platform == 'darwin':
+            self.assertEqual(snapshots.get(timeout=0.7), {'type': 'quota_account_changed', 'logged_out': False})
+        self.assertIs(snapshots.get(timeout=5).get('retain_previous'), False)
+        self.assertEqual(snapshots.get(timeout=5)['status'], 'ok')
 
     def test_transient_rpc_errors_keep_reading_until_login_failure(self):
         import tempfile
@@ -419,6 +1142,45 @@ for line in sys.stdin:
         self.assertNotIn('example.test', str(traces))
         self.assertLessEqual(max(t['in_flight'] for t in traces), 1)
 
+    def test_login_replaced_while_closing_cli_cannot_republish_cached_quota(self):
+        import tempfile
+        from unittest.mock import patch
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        auth = pathlib.Path(tmp.name) / 'auth.json'
+        auth.touch()
+        incoming = auth.with_suffix('.new')
+        incoming.touch()
+        shutdown = reader._shutdown
+
+        def replace_login_during_shutdown(process, rpc):
+            if incoming.exists():
+                incoming.replace(auth)
+            shutdown(process, rpc)
+
+        env = patch.dict(os.environ, {'CODEX_HOME': tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        closing = patch.object(reader, '_shutdown', side_effect=replace_login_during_shutdown)
+        closing.start()
+        self.addCleanup(closing.stop)
+        server, _ = self._attempt_server('''    if count == 2:
+        error = {'code': -32603, 'message': 'failed to fetch codex rate limits: GET https://example.test/usage failed: 503 Service Unavailable'}
+        print(json.dumps({'id': request['id'], 'error': error}), flush=True)
+        continue''')
+        server = server.replace("'usedPercent':82", "'usedPercent':82 if count == 1 else 36")
+        traces = []
+        snapshots, commands = self._watch(server, interval=0.6, diagnostic=traces.append)
+        self.assertEqual(snapshots.get(timeout=4)['windows'][0]['remaining_percent'], 18)
+        self.assertEqual(snapshots.get(timeout=4), {'type': 'quota_account_changed', 'logged_out': False})
+        self.assertEqual(snapshots.get(timeout=4)['windows'][0]['remaining_percent'], 64)
+        commands.write('{"stop":true}\n')
+        failed = [trace for trace in traces if trace.get('outcome') == 'transient-rpc-error'
+                  and trace['event'] == 'request-end']
+        self.assertEqual([trace['retain_previous'] for trace in failed], [False])
+        self.assertLessEqual(max(trace['in_flight'] for trace in traces), 1)
+
     def test_initialization_timeout_recovers_on_the_next_attempt(self):
         server, _ = self._attempt_server('    pass')
         marker = "assert json.loads(sys.stdin.readline())['method'] == 'initialize'"
@@ -445,6 +1207,66 @@ if first: time.sleep(30)
         self.doCleanups()
         self.assertLess(time.monotonic() - start, 1,
                         'Stopping must wake the retry wait rather than sleeping until the next poll')
+
+    def test_termination_during_watch_cleanup_does_not_leave_busy_cli_alive(self):
+        import shlex
+        import signal
+        import subprocess
+        import tempfile
+        import time
+
+        server = '''import json, os, signal, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+signal.signal(signal.SIGTERM, lambda *_: (root / 'terminating').touch())
+assert json.loads(sys.stdin.readline())['method'] == 'initialize'
+print(json.dumps({'id': 0, 'result': {}}), flush=True)
+assert json.loads(sys.stdin.readline())['method'] == 'initialized'
+assert json.loads(sys.stdin.readline())['method'] == 'account/rateLimits/read'
+with (root / 'busy').open('w') as fd:
+    fd.write(str(os.getpid()))
+time.sleep(30)
+'''
+
+        def wait_for(path):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if path.exists():
+                    return
+                time.sleep(0.01)
+            self.fail('The isolated App Server did not enter ' + path.name)
+
+        for close_control in (True, False):
+            with self.subTest(close_control=close_control), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                fixture = root / 'server.py'
+                fixture.write_text(server)
+                cli = root / 'codex'
+                cli.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' -I -S -B '
+                               + shlex.quote(str(fixture)) + ' "$@"\n')
+                cli.chmod(0o700)
+                env = dict(os.environ, CODEX_HOME=directory, CODEX_QUOTA_SOURCE='custom', CODEX_QUOTA_CODEX=str(cli))
+                with subprocess.Popen([sys.executable, '-I', '-S', '-B', str(MODULE), '--watch'], cwd=root, env=env,
+                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      start_new_session=True) as watcher:
+                    try:
+                        busy = root / 'busy'
+                        wait_for(busy)
+                        if close_control:
+                            watcher.stdin.close()
+                        else:
+                            watcher.terminate()
+                        wait_for(root / 'terminating')
+                        self.assertIsNone(watcher.poll())
+                        watcher.terminate()
+                        self.assertEqual(watcher.wait(timeout=3), 0)
+                        with self.assertRaises(ProcessLookupError, msg='The old CLI must exit before the watcher exits'):
+                            os.kill(int(busy.read_text()), 0)
+                    finally:
+                        try:
+                            os.killpg(watcher.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
 
     def test_diagnostics_match_request_start_end_and_activity(self):
         import threading

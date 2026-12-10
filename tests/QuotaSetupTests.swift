@@ -4,13 +4,20 @@ import Foundation
 struct QuotaSetupTests {
     static func status(trusted: Bool = true, active: Bool = true, aligned: Bool = true, visible: Bool = true,
                        blocked: Bool = false, hasQuota: Bool = true, unavailable: Bool = false) -> QuotaSetupStatus {
-        QuotaSetupStatus(trusted: trusted, codexActive: active, aligned: aligned, visible: visible,
-                         obstructed: blocked, hasQuota: hasQuota, quotaUnavailable: unavailable)
+        let placement = QuotaLaunchStatus.Placement(showsComposer: true, paused: false, trusted: trusted,
+                                                    codexActive: active, confirmedVisible: aligned && visible,
+                                                    obstructed: blocked)
+        return QuotaSetupStatus(placement: placement, hasQuota: hasQuota, quotaUnavailable: unavailable)
     }
 
-    static func main() {
+    static func main() throws {
         precondition(status(trusted: false) == .permission)
-        precondition(status(active: false) == .openCodex)
+        precondition(QuotaAccessibilitySettings.paneName(in: .english, osMajorVersion: 26) == "Accessibility")
+        precondition(QuotaAccessibilitySettings.paneName(in: .english, osMajorVersion: 27) == "Device Control and Data Access")
+        precondition(QuotaAccessibilitySettings.paneName(in: .chinese, osMajorVersion: 27) == "设备控制和数据访问")
+        precondition(status(active: false) == .ready,
+                     "A confirmed visible indicator remains ready when Codex is on another screen")
+        precondition(status(active: false, visible: false) == .openCodex)
         precondition(status(aligned: false, visible: true) == .findingComposer,
                      "A visible manual placement does not confirm setup")
         precondition(status(visible: false) == .findingComposer)
@@ -18,17 +25,255 @@ struct QuotaSetupTests {
         precondition(status(hasQuota: false) == .reading)
         precondition(status(hasQuota: false, unavailable: true) == .unavailable)
         precondition(status() == .ready)
+        testQuotaOverview()
+        testRecoveryControls()
+        testInstallationMessages()
+        try testLaunchReportRetry()
+        testTrendRetentionRequiresSameVerifiedAccountAndPeriod()
 
         let suite = "codex.quota.setup.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let invitation = "--first-run-setup=\(UUID().uuidString)"
-        precondition(!QuotaSetupInvitation.consume(arguments: [], defaults: defaults))
-        precondition(!QuotaSetupInvitation.consume(arguments: ["--first-run-setup=invalid"], defaults: defaults))
-        precondition(QuotaSetupInvitation.consume(arguments: ["overlay", invitation], defaults: defaults))
-        precondition(!QuotaSetupInvitation.consume(arguments: ["overlay", invitation], defaults: defaults))
-        precondition(QuotaSetupInvitation.consume(arguments: ["overlay", "--first-run-setup=\(UUID().uuidString)"], defaults: defaults),
+        let managed = QuotaLaunchStatus.prefix + UUID().uuidString
+        func presentation(_ flags: [String] = [], preview: Bool = false,
+                          automatic: Bool = false) -> QuotaSetupInvitation.Presentation {
+            QuotaSetupInvitation.presentation(arguments: ["overlay"] + flags, defaults: defaults,
+                                              preview: preview, automaticLaunch: automatic)
+        }
+        precondition(presentation() == .status, "A manual cold start must open the status window")
+        precondition(presentation([managed]) == .silent, "A LaunchAgent start must stay quiet")
+        precondition(presentation(automatic: true) == .silent, "An automatic legacy launch must stay quiet")
+        precondition(presentation([managed, "--first-run-setup=invalid"]) == .silent)
+        precondition(presentation([managed, invitation, "--show-setup"]) == .status)
+        precondition(presentation([managed, invitation], preview: true) == .silent)
+        precondition(presentation([managed, invitation]) == .firstRun, "Only the first installed launch offers choices")
+        precondition(presentation([managed, invitation]) == .silent)
+        precondition(presentation([managed, "--first-run-setup=\(UUID().uuidString)"]) == .firstRun,
                      "A clean reinstall can offer setup again")
         print("Quota setup state and one-time launch tests passed")
+    }
+
+    static func testTrendRetentionRequiresSameVerifiedAccountAndPeriod() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let account = String(repeating: "a", count: 64)
+        let otherAccount = String(repeating: "b", count: 64)
+        func window(_ quota: Int, reset: TimeInterval = 1_800_030_000) -> QuotaWindow {
+            QuotaWindow(bucket: "codex", label: nil, window_minutes: 10_080, remaining_percent: quota, resets_at: reset)
+        }
+        func reading(_ windows: [QuotaWindow], account: String? = nil) -> QuotaSnapshot {
+            QuotaSnapshot(status: "ok", fetched_at: now.timeIntervalSince1970, windows: windows,
+                          usage_request_id: 41, usage_account_key: account)
+        }
+        let original = window(64)
+        let trend = QuotaTrend(points: [.init(date: now, percent: 64, segment: 0)], observedToday: nil,
+                               usedThisCycle: 36, resetsAt: original.resetDate!, prediction: nil)
+        let displayed = [QuotaHistoryDisplayKey(original)!: trend]
+        let presentation = QuotaSetupPresentation()
+        presentation.showTrends(displayed, account: account)
+        presentation.retainTrends(for: reading([original], account: account), now: now)
+        precondition(presentation.trends == displayed, "A regular refresh must preserve the confirmed chart")
+        let adjusted = window(64, reset: 1_800_030_010)
+        let adjustedKey = QuotaHistoryDisplayKey(adjusted)!
+        presentation.retainTrends(for: reading([adjusted], account: account), now: now)
+        precondition(presentation.trends[adjustedKey]?.points == trend.points &&
+                     presentation.trends[adjustedKey]?.resetsAt == adjusted.resetDate,
+                     "A small reset correction must keep the confirmed chart while history refreshes")
+
+        let rejected = [reading([original], account: otherAccount), reading([original]),
+                        reading([original], account: "raw id"), reading([window(63)], account: account),
+                        reading([window(64, reset: 1_800_050_000)], account: account),
+                        reading([original, original], account: account)]
+        for snapshot in rejected {
+            presentation.showTrends(displayed, account: account)
+            presentation.retainTrends(for: snapshot, now: now)
+            precondition(presentation.trends.isEmpty, "An unconfirmed account, period, or reading must discard the previous chart")
+        }
+    }
+
+    static func testRecoveryControls() {
+        let suite = "quota-entry-points.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        precondition(QuotaDisplayMode.load(from: defaults) == .composer)
+        defaults.set("unrecognized", forKey: QuotaDisplayMode.preferenceKey)
+        precondition(QuotaDisplayMode.load(from: defaults) == .composer)
+        defaults.set("menuBar", forKey: QuotaDisplayMode.preferenceKey)
+        let menu = QuotaDisplayMode.load(from: defaults)
+        precondition(menu.showsMenuBar && !menu.showsComposer)
+        precondition(QuotaDisplayMode.both.showsMenuBar && QuotaDisplayMode.both.showsComposer)
+        let menuState = QuotaSetupOverview(trusted: false, codexActive: false, aligned: false, obstructed: false,
+                                           quotaFailure: "额度超时", mode: menu)
+        precondition(menuState.status == .menuBarOnly && menuState.readingLabel == "暂不可用")
+        precondition(!menuState.canRelocate)
+        let pendingAccount = QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                                                language: .english, quotaSource: "Bundled Codex CLI", checkingAccount: true)
+        precondition(pendingAccount.windows.isEmpty && pendingAccount.readingLabel == "Waiting for account sync")
+        let obstructed = QuotaSetupOverview(trusted: true, codexActive: true, aligned: false, obstructed: true)
+        precondition(obstructed.status == .blocked && obstructed.canRelocate)
+        let previouslyAligned = QuotaSetupOverview(trusted: false, codexActive: true, aligned: true, obstructed: false)
+        precondition(previouslyAligned.status == .permission && !previouslyAligned.aligned,
+                     "The status row must not treat an old placement as healthy after permission is revoked")
+        guard QuotaManualRelocation.alignmentFeedback(ordered: true, visible: false) == nil else {
+            fputs("Manual relocation reported success before the indicator was visible.\n", stderr)
+            exit(1)
+        }
+        precondition(QuotaManualRelocation.alignmentFeedback(ordered: true, visible: true) == .aligned)
+        precondition(QuotaManualRelocation.alignmentFeedback(ordered: true, visible: false, timedOut: true) == .obstructed)
+        precondition(QuotaManualRelocation.alignmentFeedback(ordered: false, visible: false) == .notFound)
+        var relocation = QuotaManualRelocation()
+        precondition(relocation.begin() && !relocation.begin())
+        let firstRequest = relocation.take()
+        precondition(firstRequest != nil && relocation.take() == nil)
+        precondition(!relocation.begin())
+        relocation.finish(.obstructed, matching: firstRequest)
+        precondition(relocation.feedback == .obstructed && relocation.begin())
+        precondition(!relocation.finish(.aligned, matching: firstRequest),
+                     "A previous request cannot complete a newer relocation")
+        relocation.finish(.interrupted)
+        precondition(relocation.take() == nil && relocation.feedback == .interrupted)
+        var click = QuotaClickTracker(origin: .zero)
+        click.update(to: NSPoint(x: 2, y: 1))
+        precondition(!click.dragged)
+        click.update(to: NSPoint(x: -3, y: -3))
+        precondition(click.dragged)
+        click.update(to: .zero)
+        precondition(click.dragged, "A drag returning to its origin must not open the overview")
+    }
+
+    static func testInstallationMessages() {
+        func launch(_ placement: QuotaLaunchStatus.Placement, _ reading: QuotaLaunchStatus.Reading) -> QuotaLaunchStatus {
+            QuotaLaunchStatus(token: UUID(), version: "1.6.13", pid: 123, reading: reading, placement: placement)
+        }
+        let covered = launch(.obstructed, .available)
+        precondition(covered.message(in: .chinese).contains("收起右侧会话"))
+        precondition(covered.detail(in: .english).contains("obstructed"))
+        let menuFailure = launch(.menuBarOnly, .unavailable)
+        precondition(menuFailure.message(in: .english).contains("sign-in"))
+        let menuChecking = launch(.menuBarOnly, .checking)
+        precondition(menuChecking.message(in: .chinese).contains("正在读取"))
+        let visible = launch(.aligned, .available)
+        precondition(visible.message(in: .chinese).contains("已正常显示"))
+    }
+
+    static func testLaunchReportRetry() throws {
+        let support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let target = QuotaLaunchStatus.file(in: support)
+        let token = UUID()
+        let checking = QuotaLaunchStatus(token: token, version: "1.6.73", pid: 123,
+                                        reading: .checking, placement: .needsPermission)
+        let available = QuotaLaunchStatus(token: token, version: "1.6.73", pid: 123,
+                                         reading: .available, placement: .aligned)
+
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let written = DispatchSemaphore(value: 0)
+        var failures = 0
+        let retry = QuotaLaunchStatusPublisher(write: { report in
+            do {
+                try report.write(in: support)
+                written.signal()
+            } catch {
+                try FileManager.default.removeItem(at: target)
+                throw error
+            }
+        }, onWriteFailure: { failures += 1 })
+        retry.publish(checking, until: ProcessInfo.processInfo.systemUptime + 4)
+        precondition(written.wait(timeout: .now() + 5) == .success,
+                     "The same startup status must reach disk after a temporary atomic write failure")
+        precondition(failures == 1 && QuotaLaunchStatus.read(in: support) == checking)
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let latestWritten = DispatchSemaphore(value: 0)
+        var attemptedChecking = false
+        let latest = QuotaLaunchStatusPublisher(write: { report in
+            if report == checking {
+                precondition(!attemptedChecking, "A superseded startup status must not be retried")
+                attemptedChecking = true
+                entered.signal()
+                precondition(release.wait(timeout: .now() + 3) == .success)
+                throw POSIXError(.EAGAIN)
+            }
+            precondition(report == available)
+            try report.write(in: support)
+            latestWritten.signal()
+        })
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        latest.publish(checking, until: deadline)
+        precondition(entered.wait(timeout: .now() + 3) == .success)
+        latest.publish(available, until: deadline)
+        release.signal()
+        precondition(latestWritten.wait(timeout: .now() + 5) == .success)
+        precondition(QuotaLaunchStatus.read(in: support) == available)
+
+        let afterExpiry = DispatchSemaphore(value: 0)
+        let expiry = QuotaLaunchStatusPublisher(write: { report in
+            precondition(report == available, "Do not start a receipt write past the launch deadline")
+            afterExpiry.signal()
+        })
+        expiry.publish(checking, until: ProcessInfo.processInfo.systemUptime - 1)
+        expiry.publish(available, until: ProcessInfo.processInfo.systemUptime + 4)
+        precondition(afterExpiry.wait(timeout: .now() + 5) == .success)
+        print("Launch receipt recovers from a temporary disk error and preserves the newest status")
+    }
+
+    static func testQuotaOverview() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080, remaining_percent: 13,
+                               resets_at: now.timeIntervalSince1970 + 302_400)
+        let fiveHour = QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 84,
+                                   resets_at: now.timeIntervalSince1970 + 7_200)
+        let expired = QuotaWindow(bucket: "reserve", label: "Reserve", window_minutes: 60, remaining_percent: 50,
+                                  resets_at: now.timeIntervalSince1970)
+        let snapshot = QuotaSnapshot(status: "ok", fetched_at: now.timeIntervalSince1970 - 4,
+                                     windows: [week, fiveHour, expired], plan_type: "prolite", reset_credits_available: 0)
+        let overview = QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                                         snapshot: snapshot, now: now)
+        precondition(overview.status == .ready && overview.placementLabel == "已定位")
+        precondition(overview.planTitle == "ChatGPT Pro Lite" && overview.resetsAvailable == 0)
+        precondition(overview.windows.map(\.title) == ["每周额度", "5 小时额度", "1小时额度"])
+        precondition(overview.windows[0].remainingTimePercent == 50 && overview.windows[0].abovePace)
+        precondition(overview.windows[0].timeUntilReset == "还有 3 天 12 小时")
+        precondition(overview.windows[1].remainingTimePercent == 40 && !overview.windows[1].abovePace)
+        precondition(overview.windows[2].resetDue && overview.windows[2].quotaPercent == nil)
+        precondition(overview.windows[2].bucketLabel == "Reserve" && overview.windows[2].timeUntilReset == "待刷新")
+        let cached = QuotaSetupOverview(trusted: true, codexActive: true, aligned: false, obstructed: true,
+                                       snapshot: snapshot, cached: true, quotaFailure: "读取超时", now: now)
+        precondition(cached.status == .blocked && cached.readingLabel == "使用上次读数")
+        precondition(cached.resetsAvailable == nil, "Reset opportunities can expire independently of cached quota")
+        let partial = QuotaOverviewWindow(QuotaWindow(bucket: "codex", label: nil, window_minutes: nil,
+                                                       remaining_percent: nil, resets_at: nil), now: now)
+        precondition(partial.remainingTimePercent == nil && partial.quotaPercent == nil)
+        precondition(partial.timeUntilReset == "重置时间未知")
+        let missingPercent = QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: nil, resets_at: nil)
+        let missingSnapshot = QuotaSnapshot(status: "ok", fetched_at: now.timeIntervalSince1970, windows: [missingPercent])
+        let missingOverview = QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                                                 snapshot: missingSnapshot, now: now)
+        precondition(!missingOverview.hasUsableQuota && missingOverview.readingLabel == "额度未知")
+        let unknown = QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 18, resets_at: nil)
+        let fixture = QuotaSnapshot(status: "ok", fetched_at: now.timeIntervalSince1970, windows: [expired, week, unknown])
+        for offset in [-1.0, 0, 1] {
+            let clock = now.addingTimeInterval(offset)
+            let model = QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                                          snapshot: fixture, now: clock)
+            let bar = QuotaFormatter.entries(fixture, now: clock)
+            precondition(model.windows.map(\.quotaPercent) == bar.map(\.remainingPercent))
+            precondition(model.windows[0].resetDue == (offset >= 0))
+            precondition(model.windows[1].quotaPercent == 13 && model.windows[2].quotaPercent == 18)
+            precondition(model.status == .ready && model.readingLabel == "已读取",
+                         "When the first period expires, the overview still has a confirmed reading for other periods")
+        }
+        let corrected = fixture.replacingWindows([expired.markingResetDue(), week, unknown])
+        let beforeReset = now.addingTimeInterval(-2)
+        let overviewAfterCorrection = QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                                                        snapshot: corrected, now: beforeReset, language: .english)
+        let entries = QuotaFormatter.entries(corrected, now: beforeReset, language: .english)
+        let first = overviewAfterCorrection.windows[0]
+        precondition(first.resetDue && first.timeUntilReset == "Awaiting update")
+        precondition(first.quotaPercent == nil && first.remainingTimePercent == nil && !first.abovePace)
+        precondition(overviewAfterCorrection.windows.map(\.quotaPercent) == entries.map(\.remainingPercent))
+        precondition(entries[0].titleText.contains("Awaiting update") && !entries[0].titleText.contains("50%"))
     }
 }

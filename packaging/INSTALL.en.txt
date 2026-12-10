@@ -1,0 +1,53 @@
+Codex Quota Overlay for macOS · Self-signed Beta
+
+This package targets Apple silicon Macs running macOS 13 or later. See the
+project README for tested versions. The installer and indicator are distinct
+apps. Both are self-signed Beta apps without Apple notarization and may have
+separate first-open prompts.
+
+1. Check the download against its published SHA-256. Open Install Codex Quota.app.
+   If macOS cannot verify the developer or check for malicious software, confirm
+   the download source and checksum. After trying to open the app, use Open
+   Anyway under System Settings → Privacy & Security if available. If macOS
+   reports damage or malware, or Open Anyway is unavailable, stop opening the app.
+   Keep system-wide security checks enabled.
+   See Apple’s guidance at https://support.apple.com/en-us/102445.
+2. Choose a Codex CLI and click Check sign-in. Use a CLI signed in with ChatGPT.
+   You can select the Codex CLI bundled with the desktop app, a standalone CLI,
+   or choose the executable yourself. On a first install, Automatic checks the
+   verified bundled CLI if the standalone CLI is missing, signed out, or using
+   an API key. The installer reuses saved settings during upgrades.
+3. Click Check and install. The indicator is installed in ~/Applications and
+   registered to start at login. The package includes a private Python runtime.
+   If the installer waits for first open, leave its window open. If macOS blocks
+   the indicator, verify its source and check Privacy & Security for Open Anyway
+   for that app. Then return to the installer and choose Open quota indicator.
+   Cancel if macOS reports damage or malware, or Open Anyway is unavailable.
+4. The first status window offers Composer only, Composer and menu bar, and
+   Menu bar only. For a composer option, select Enable Accessibility or Open
+   System Settings. Under Privacy & Security, open Accessibility (Device
+   Control and Data Access on macOS 27 and later), allow Codex Quota Overlay,
+   and return to a main Codex chat. Menu bar only can show quota immediately.
+   Use Show status in the installer to reopen the window.
+
+The indicator reads quota from the selected CLI. If the desktop app and CLI use
+separate logins, their accounts may differ. Use Show status to check the source
+and repair a missing CLI. If the ring is hidden or the indicator has quit, open
+Codex Quota Overlay from ~/Applications in Finder to see the status window.
+Normal quota queries run every 30 seconds in front and every 60 seconds in the
+background. Manual refresh has a five-second cooldown and follows the quota
+service’s retry schedule.
+
+An update signed with a different identity stops before replacing the installed
+app. If recovery reports a problem, keep the listed backups and reopen the installer.
+After a verified upgrade, the installer rotates the two newest automatic
+backups with verified directories and signatures. Manual backups, replaced
+directories, and backups tracked only by name in older versions are preserved.
+
+To uninstall, open Uninstall.command from the mounted disk image. The uninstaller
+verifies the app and its login entry before removing them. Appearance settings,
+signing material, and backups are kept. The private runtime
+is removed with the app. There is no change to your Python, Conda, or shell PATH.
+
+The project uses the MIT license. Bundled runtime licenses are included with the
+private Python. Share only sanitized diagnostics and review them before sending.

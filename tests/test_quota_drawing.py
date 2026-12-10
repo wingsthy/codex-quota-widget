@@ -1,5 +1,6 @@
 """Render the production view offscreen; no Codex UI or AX calls are used."""
 import pathlib
+import platform
 import shutil
 import subprocess
 import sys
@@ -13,10 +14,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 HARNESS = r'''
 final class QuotaController: NSObject {
     var isAutomaticallyAligned: Bool { true }
-    var automaticPlacementEnabled: Bool { true }
+    var automaticPlacementEnabled = true
+    func toggleQuotaOverview(relativeTo anchor: NSView) {}
     @objc func refreshNow() {}
-    @objc func openAppearanceConfig() {}
-    @objc func requestPlacementPermission() {}
+    @objc func openAppearanceEditor() {}
+    @objc func openPreferences() {}
+    @objc func openAccessibilitySettings() {}
     @objc func showSetup() {}
     @objc func quit() {}
     func recordDraw(startedAt: TimeInterval, cpuStart: UInt64) {}
@@ -25,6 +28,11 @@ final class QuotaController: NSObject {
     static func main() {
         _ = NSApplication.shared
         let view = QuotaView(frame: NSRect(x: 0, y: 0, width: 144, height: 28))
+        let controls = QuotaController()
+        let openSettings = #selector(QuotaController.openAccessibilitySettings)
+        precondition(view.shortcutMenu(for: controls).items.allSatisfy { $0.action != openSettings })
+        controls.automaticPlacementEnabled = false
+        precondition(view.shortcutMenu(for: controls).items.contains { $0.action == openSettings && $0.target === controls })
         func bitmap() -> NSBitmapImageRep {
             let width = Int(ceil(view.bounds.width)), height = Int(ceil(view.bounds.height))
             let result = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
@@ -90,6 +98,138 @@ final class QuotaController: NSObject {
                 exit(1)
             }
         }
+        for language in [QuotaLanguage.chinese, .english] {
+            view.language = language
+            view.showsPeriods = true
+            view.compactDates = true
+            let primary = QuotaDisplay(percentText: "82%", resetText: "11/20 17:01", detailText: "",
+                                       titleText: "", remainingPercent: 82, dateText: "11/20", periodText: "5h")
+            let weekly = QuotaDisplay(percentText: "18%", resetText: "11/22 19:00", detailText: "",
+                                      titleText: "", remainingPercent: 18, dateText: "11/22",
+                                      periodText: language.text("周", "Week"))
+            view.entries = [primary]
+            let singleWithDate = view.fittingSizes[0]
+            view.setFrameSize(singleWithDate)
+            let single = bitmap()
+            view.cacheDisplay(in: view.bounds, to: single)
+            var undated = primary
+            undated.dateText = nil
+            view.entries = [undated]
+            let withoutDate = bitmap()
+            view.cacheDisplay(in: view.bounds, to: withoutDate)
+            guard bytes(single) != bytes(withoutDate) else {
+                print("FAIL: the labeled single-with-date width must draw the date")
+                exit(1)
+            }
+
+            view.entries = [primary, weekly]
+            guard view.fittingSizes.contains(singleWithDate), view.fittingSizes[0].width > singleWithDate.width else {
+                print("FAIL: dual quota must retain a labeled single-with-date width before dropping the date")
+                exit(1)
+            }
+            let narrowed = bitmap()
+            view.cacheDisplay(in: view.bounds, to: narrowed)
+            guard bytes(narrowed) == bytes(single) else {
+                print("FAIL: at the labeled single-with-date width, dual mode must draw the primary percentage and date only")
+                exit(1)
+            }
+            view.setFrameSize(view.fittingSizes[0])
+            let wide = bitmap()
+            view.cacheDisplay(in: view.bounds, to: wide)
+            view.entries = [primary]
+            let wideSingle = bitmap()
+            view.cacheDisplay(in: view.bounds, to: wideSingle)
+            guard bytes(wide) != bytes(wideSingle) else {
+                print("FAIL: the larger width must still draw both quota periods")
+                exit(1)
+            }
+        }
+
+        // At a reset boundary the old colored progress must disappear from
+        // the actual AppKit drawing, with the valid weekly label retained.
+        let reset = 1_700_000_000.0
+        let oldFiveHour = QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 18, resets_at: reset)
+        let currentWeek = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10_080, remaining_percent: 64, resets_at: reset + 86400)
+        let oldReading = QuotaSnapshot(status: "ok", fetched_at: reset - 10, windows: [oldFiveHour, currentWeek])
+        func renderCycle(_ snapshot: QuotaSnapshot, at time: TimeInterval) -> (Data, Data) {
+            view.entries = QuotaFormatter.entries(snapshot, now: Date(timeIntervalSince1970: time), language: .english)
+            view.setFrameSize(view.fittingSizes[0])
+            let image = bitmap()
+            view.cacheDisplay(in: view.bounds, to: image)
+            var ringPixels = Data()
+            for y in 0..<image.pixelsHigh {
+                ringPixels.append(image.bitmapData! + y * image.bytesPerRow + 5 * 4, count: 14 * 4)
+            }
+            return (bytes(image), ringPixels)
+        }
+        let beforeReset = renderCycle(oldReading, at: reset - 1)
+        let atReset = renderCycle(oldReading, at: reset)
+        let afterReset = renderCycle(oldReading, at: reset + 1)
+        let expired = view.entries
+        let changedOld = oldReading.replacingWindows([
+            QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 75, resets_at: reset), currentWeek])
+        let changedWeek = oldReading.replacingWindows([oldFiveHour,
+            QuotaWindow(bucket: "codex", label: nil, window_minutes: 10_080, remaining_percent: 41, resets_at: reset + 86400)])
+        let newCycle = oldReading.replacingWindows([
+            QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 0, resets_at: reset + 10_800), currentWeek])
+        guard beforeReset.1 != atReset.1, atReset.0 == afterReset.0,
+              expired.first?.remainingPercent == nil, expired.last?.remainingPercent == 64,
+              expired.first?.titleText.contains("Awaiting update") == true,
+              atReset.0 == renderCycle(changedOld, at: reset).0,
+              atReset.0 != renderCycle(changedWeek, at: reset).0,
+              atReset.1 != renderCycle(newCycle, at: reset + 1).1 else {
+            print("FAIL: dual quota drawing must remove expired color and text, retain weekly quota, and distinguish real zero")
+            exit(1)
+        }
+        // A waiting primary has no date. At the width of both labels the
+        // still-current weekly reading must remain visible.
+        let compactDual = NSSize(width: view.layout.dualWidth, height: view.layout.panelSize.height)
+        view.setFrameSize(compactDual)
+        func renderNarrowCycle(_ snapshot: QuotaSnapshot) -> Data {
+            view.entries = QuotaFormatter.entries(snapshot, now: Date(timeIntervalSince1970: reset), language: .english)
+            let image = bitmap()
+            view.cacheDisplay(in: view.bounds, to: image)
+            return bytes(image)
+        }
+        let waitingWithWeek = renderNarrowCycle(oldReading)
+        guard waitingWithWeek != renderNarrowCycle(changedWeek), view.fittingSizes.contains(compactDual) else {
+            print("FAIL: a reset primary with no date must keep the weekly label where both labels fit")
+            exit(1)
+        }
+        let noResetDate = QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 18, resets_at: nil)
+        let undatedWithWeek = renderNarrowCycle(oldReading.replacingWindows([noResetDate, currentWeek]))
+        guard undatedWithWeek != renderNarrowCycle(oldReading.replacingWindows([noResetDate])),
+              undatedWithWeek != waitingWithWeek else {
+            print("FAIL: a missing reset timestamp must keep both values and remain distinct from a reset")
+            exit(1)
+        }
+        view.showsPeriods = false
+        view.compactDates = false
+        view.entries = [QuotaDisplay(percentText: "4%", resetText: "12/11 11:02", detailText: "",
+                                     titleText: "4%", remainingPercent: 4)]
+        for size in view.layout.fittingSizes {
+            view.setFrameSize(size)
+            view.refreshFeedback = nil
+            let before = bitmap()
+            view.cacheDisplay(in: view.bounds, to: before)
+            for feedback in [QuotaRefreshFeedback.refreshing, .updated, .cooldown, .attention("读取超时")] {
+                view.refreshFeedback = feedback
+                let during = bitmap()
+                view.cacheDisplay(in: view.bounds, to: during)
+                guard bytes(before) != bytes(during) else {
+                    print("FAIL: refresh feedback must be visible")
+                    exit(1)
+                }
+                for y in 0..<before.pixelsHigh {
+                    let start = y * before.bytesPerRow + 21 * 4
+                    let end = (y + 1) * before.bytesPerRow
+                    if memcmp(before.bitmapData! + start, during.bitmapData! + start, end - start) != 0 {
+                        print("FAIL: refresh feedback changed quota or reset text at panel width \(size.width)")
+                        exit(1)
+                    }
+                }
+            }
+        }
         print("Quota drawing tests passed")
     }
 }
@@ -108,9 +248,10 @@ class QuotaDrawingTests(unittest.TestCase):
             binary = directory / "drawing-tests"
             swift.write_text(view_source + HARNESS)
             build = subprocess.run([
-                "swiftc", "-parse-as-library", "-framework", "AppKit",
-                str(ROOT / "QuotaFormatter.swift"), str(ROOT / "QuotaAppearance.swift"),
-                str(swift), "-o", str(binary),
+                "swiftc", "-target", platform.machine() + "-apple-macosx13.0", "-parse-as-library", "-framework", "AppKit",
+                str(ROOT / "QuotaLanguage.swift"), str(ROOT / "QuotaFormatter.swift"), str(ROOT / "QuotaAppearance.swift"),
+                str(ROOT / "QuotaUsage.swift"), str(ROOT / "QuotaHistory.swift"), str(ROOT / "QuotaTrendView.swift"),
+                str(ROOT / "InstallLifecycle.swift"), str(ROOT / "QuotaSetup.swift"), str(swift), "-o", str(binary),
             ], capture_output=True, text=True, timeout=60)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)

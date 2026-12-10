@@ -30,6 +30,15 @@ struct AppearanceTests {
             let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
             let dateWidth = ("12/31" as NSString).size(withAttributes: [.font: font]).width
             precondition(layout.dateWidth >= dateWidth, "The compact date must not truncate")
+            let english = QuotaAppearanceLayout(fontSize: fontSize, isChinese: false)
+            let medium = NSFont.systemFont(ofSize: fontSize, weight: .medium)
+            for (label, availableWidth) in [("未知", layout.percentWidth), ("N/A", english.percentWidth)] {
+                precondition(availableWidth >= (label as NSString).size(withAttributes: [.font: medium]).width)
+            }
+            for title in ["5h Due  Week 100%", "5h 100%  Week Due", "5h 100%  Week 100%", "5h N/A  Week 100%"] {
+                let width = (title as NSString).size(withAttributes: [.font: medium]).width
+                precondition(english.dualWidth - 24 >= width, "Both English periods must fit at a reset boundary")
+            }
         }
 
         for invalid in [#"{"fontSize": 40}"#, ##"{"criticalColor": "#+12345"}"##, "{"] {
@@ -45,6 +54,14 @@ struct AppearanceTests {
         try QuotaAppearance.createDefaultFileIfNeeded(at: file)
         let edited = try QuotaAppearance.decode(Data(contentsOf: file))
         precondition(edited.fontSize == 17)
+        var saved = edited
+        saved.fontSize = 17.5
+        saved.normalColor = QuotaAppearance.colorCode(for: NSColor(srgbRed: 0.2, green: 0.4, blue: 0.8, alpha: 1))!
+        precondition(saved.normalColor == "#3366CC")
+        precondition(saved.warningColor == "systemOrange" && saved.percentTextColor == "label")
+        try saved.save(to: file)
+        let reloaded = try QuotaAppearance.decode(Data(contentsOf: file))
+        precondition(reloaded == saved)
         print("Appearance tests passed")
     }
 }
