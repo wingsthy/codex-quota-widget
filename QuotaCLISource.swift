@@ -509,31 +509,55 @@ struct CodexCLIConfiguration {
         }
     }
 
+    private static let directCLIKey = "directInstallVerifiedCodexPath"
+
+    static func directReaderEnvironment(_ inherited: [String: String], defaults: UserDefaults = .standard) -> [String: String] {
+        var environment = inherited
+        environment["CODEX_HOME"] = ""
+        if let path = defaults.string(forKey: directCLIKey), path.hasPrefix("/") {
+            environment[sourceKey] = "custom"
+            return withExecutable(path, in: environment)
+        }
+        environment[sourceKey] = "desktop"
+        environment.removeValue(forKey: "CODEX_QUOTA_CODEX")
+        return environment
+    }
+
     static func repair(executable: String, app: URL, home: URL) throws -> [String: String] {
-        try withInstalledAgent(app: app, home: home) { agent in
-            let selected = Self(selection: .custom(executable), previous: agent.environment,
-                                standalone: { nil }, desktop: { nil })
-            try selected.check()
-            let resources = app.appendingPathComponent("Contents/Resources")
-            let bundled = Bundle(url: app)?.object(forInfoDictionaryKey: "QuotaBundledPython") as? Bool == true
-            var environment = selected.environment
-            if !bundled { environment["CODEX_QUOTA_PYTHON"] = agent.environment["CODEX_QUOTA_PYTHON"] }
-            let runtime: PythonRuntime.Launch
-            do { runtime = try PythonRuntime.resolve(resources: resources, bundled: bundled, environment: environment) }
-            catch {
-                throw InstallFailure("无法找到额度读取所需的 Python，原额度来源已保留。",
-                                     "The Python runtime for reading quota could not be found. Your previous quota source was kept.")
-            }
-            let result = try CodexPreflight.run(runtime.executable.path,
-                runtime.arguments + [resources.appendingPathComponent("quota_reader.py").path, "--check-quota"],
-                environment: runtime.environment, timeout: 10)
-            guard result.status == 0, ["ok", "api-key"].contains(result.output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                throw InstallFailure("新来源暂时读不到额度。原配置已保留，请检查登录或网络后重试。",
-                                     "The new source could not read quota. Your previous selection is still active. Check sign-in or network access and try again.")
-            }
+        if QuotaDistribution.current == .direct {
+            let validated = try validatedSource(executable, app: app, previous: [:])
+            UserDefaults.standard.set(executable, forKey: directCLIKey)
+            return validated
+        }
+        return try withInstalledAgent(app: app, home: home) { agent in
+            let environment = try validatedSource(executable, app: app, previous: agent.environment)
             try agent.replaceEnvironment(environment)
             return environment
         }
+    }
+
+    private static func validatedSource(_ executable: String, app: URL, previous: [String: String]) throws -> [String: String] {
+        let selected = Self(selection: .custom(executable), previous: previous,
+                            standalone: { nil }, desktop: { nil })
+        try selected.check()
+        let resources = app.appendingPathComponent("Contents/Resources")
+        let bundled = Bundle(url: app)?.object(forInfoDictionaryKey: "QuotaBundledPython") as? Bool == true
+        var environment = selected.environment
+        if !bundled { environment["CODEX_QUOTA_PYTHON"] = previous["CODEX_QUOTA_PYTHON"] }
+        let runtime: PythonRuntime.Launch
+        do { runtime = try PythonRuntime.resolve(resources: resources, bundled: bundled, environment: environment) }
+        catch {
+            throw InstallFailure("无法找到额度读取所需的 Python，原额度来源已保留。",
+                                 "The Python runtime for reading quota could not be found. Your previous quota source was kept.")
+        }
+        let result = try CodexPreflight.run(runtime.executable.path,
+            runtime.arguments + [resources.appendingPathComponent("quota_reader.py").path, "--check-quota"],
+            environment: runtime.environment, timeout: 10)
+        guard result.status == 0, ["ok", "api-key"].contains(result.output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw InstallFailure("新来源暂时读不到额度。原配置已保留，请检查登录或网络后重试。",
+                                 "The new source could not read quota. Your previous selection is still active. Check sign-in or network access and try again.")
+        }
+        return environment
     }
 
     private static func withInstalledAgent<T>(app: URL, home: URL, _ work: (InstalledAgent) throws -> T) throws -> T {

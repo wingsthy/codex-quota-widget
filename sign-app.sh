@@ -78,6 +78,15 @@ if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hoste
   # the final path for the signing services used by the disposable runner.
   signing_step 'runner keychain registration' security list-keychains -d user -s "$KEYCHAIN_PATH"
 fi
+if [[ "$APP_PATH" == *.dmg && -f "$APP_PATH" ]]; then
+  # Pin a separate image identifier to the same local identity as the app.
+  image_id=com.wingsthy.codex.quotaoverlay.image
+  requirement="identifier \"$image_id\" and certificate leaf = H\"$fingerprint\""
+  signing_step 'beta image signing' /usr/bin/codesign --sign "$fingerprint" --keychain "$KEYCHAIN_PATH" \
+    --identifier "$image_id" --timestamp=none --requirements "=designated => $requirement" "$APP_PATH"
+  signing_step 'beta image verification' /usr/bin/codesign --verify --strict --test-requirement "=$requirement" "$APP_PATH"
+  exit 0
+fi
 # Runtime binaries are nested code; sign them before sealing the outer app.
 if [[ -d "$APP_PATH/Contents/Resources/Python" ]]; then
   python_bin="$(quota_find_python)"

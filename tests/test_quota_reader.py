@@ -163,6 +163,33 @@ class QuotaNormalizationTests(unittest.TestCase):
             reader.normalize_limits({'rateLimitsByLimitId': {'codex': {'primary': None, 'secondary': None}}}, 1)
 
 class QuotaRPCFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import shlex, subprocess, tempfile
+        # Starting a new executable for every fake CLI can take seconds on
+        # macOS. Validate one launcher per suite, outside the RPC deadlines.
+        # Each service still has its own path, process, script and CODEX_HOME.
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.launcher = pathlib.Path(directory.name) / 'codex'
+        python = os.environ.get('QUOTA_TEST_CLI_PYTHON') or sys.executable
+        cls.launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(python) +
+                                ' -I -S -B "$0.py" "$@"\n', encoding='utf-8')
+        cls.launcher.chmod(0o700)
+        cls.launcher.with_suffix('.py').write_text(
+            'import sys\nassert sys.argv[1:] == ["app-server"]\n'
+            'assert sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode\n')
+        subprocess.run([cls.launcher, 'app-server'], check=True, timeout=10)
+
+    def _write_fake_cli(self, path, script):
+        path.with_suffix('.py').write_text(script, encoding='utf-8')
+        if script:
+            os.link(self.launcher, path)
+        else:
+            # Invalid/moved executable tests deliberately modify this file.
+            import shutil
+            shutil.copy(self.launcher, path)
+
     def setUp(self):
         import tempfile
         from unittest.mock import patch
@@ -174,22 +201,10 @@ class QuotaRPCFixture(unittest.TestCase):
 
     def _server(self, script):
         import tempfile
-        import os
-        import sys
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path = pathlib.Path(directory.name) / 'codex'
-        # Use the test runner's interpreter, avoiding an unrelated PATH Python
-        # cold start inside a fixture's deliberately short handshake deadline.
-        # Private runtimes live in .app paths containing spaces; POSIX shebang
-        # interpreters cannot contain spaces. A shell exec keeps this fixture
-        # tied to the selected test interpreter without consulting PATH.
-        import shlex
-        body = path.with_suffix('.py')
-        body.write_text(script, encoding='utf-8')
-        path.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) +
-                        ' -I -S -B ' + shlex.quote(str(body)) + ' "$@"\n', encoding='utf-8')
-        os.chmod(path, 0o755)
+        self._write_fake_cli(path, script)
         return str(path)
 
 class QuotaRPCIntegrationTests(QuotaRPCFixture):
@@ -1214,6 +1229,27 @@ for line in sys.stdin:
         self.assertIs(snapshots.get(timeout=5).get('retain_previous'), False)
         self.assertEqual(snapshots.get(timeout=5)['status'], 'ok')
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'uses macOS login file notifications')
+    def test_first_login_reconnects_without_waiting_for_the_periodic_retry(self):
+        server, attempts = self._attempt_server("""    if count == 1:
+        print(json.dumps({'id':request['id'],'error':{'code':-32603,
+              'message':'codex account authentication required to read rate limits'}}), flush=True)
+        continue""")
+        snapshots, control = self._watch(server, interval=30, manual_interval=1)
+        self.assertEqual(snapshots.get(timeout=4)['message'], 'Codex 登录不可用')
+        control.write('{"active":false}\n')
+        home = pathlib.Path(os.environ['CODEX_HOME'])
+        for i in range(2):
+            pending = home / 'new-login'
+            pending.write_text(str(i))
+            pending.replace(home / 'auth.json')
+        self.assertEqual(snapshots.get(timeout=3), {'type':'quota_account_changed', 'logged_out':False})
+        self.assertEqual(snapshots.get(timeout=4)['windows'][0]['remaining_percent'], 18)
+        records = [json.loads(row) for row in attempts.read_text().splitlines()]
+        self.assertEqual(len(records), 2)
+        self.assertNotEqual(records[0]['pid'], records[1]['pid'])
+        self.assertGreaterEqual(records[1]['at'] - records[0]['at'], 0.95)
+
     def test_transient_rpc_errors_keep_reading_until_login_failure(self):
         import tempfile
         from unittest.mock import patch
@@ -1316,7 +1352,6 @@ if first: time.sleep(30)
                         'Stopping must wake the retry wait rather than sleeping until the next poll')
 
     def test_termination_during_watch_cleanup_does_not_leave_busy_cli_alive(self):
-        import shlex
         import signal
         import subprocess
         import tempfile
@@ -1346,12 +1381,8 @@ time.sleep(30)
         for close_control in (True, False):
             with self.subTest(close_control=close_control), tempfile.TemporaryDirectory() as directory:
                 root = pathlib.Path(directory)
-                fixture = root / 'server.py'
-                fixture.write_text(server)
                 cli = root / 'codex'
-                cli.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' -I -S -B '
-                               + shlex.quote(str(fixture)) + ' "$@"\n')
-                cli.chmod(0o700)
+                self._write_fake_cli(cli, server)
                 env = dict(os.environ, CODEX_HOME=directory, CODEX_QUOTA_SOURCE='custom', CODEX_QUOTA_CODEX=str(cli))
                 with subprocess.Popen([sys.executable, '-I', '-S', '-B', str(MODULE), '--watch'], cwd=root, env=env,
                                       stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import OSLog
+import ServiceManagement
 import Darwin
 
 private let targetBundleID = "com.openai.codex"
@@ -108,7 +109,7 @@ final class QuotaView: NSView {
         NSMenu.popUpContextMenu(shortcutMenu(for: controller), with: event, for: self)
     }
 
-    fileprivate func shortcutMenu(for controller: QuotaController) -> NSMenu {
+    fileprivate func shortcutMenu(for controller: QuotaController, showsComposer: Bool = true) -> NSMenu {
         let menu = NSMenu()
         let refreshTitle = refreshFeedback == .cooldown ? language.text("请稍后刷新", "Try Again Shortly") : language.text("立即刷新", "Refresh Now")
         let refresh = NSMenuItem(title: refreshTitle, action: #selector(QuotaController.refreshNow), keyEquivalent: "")
@@ -123,7 +124,7 @@ final class QuotaView: NSView {
         let settings = NSMenuItem(title: language.text("设置", "Setting"), action: #selector(QuotaController.openPreferences), keyEquivalent: "")
         settings.target = controller
         menu.addItem(settings)
-        if !controller.automaticPlacementEnabled {
+        if showsComposer && !controller.automaticPlacementEnabled {
             let enable = NSMenuItem(title: language.text("打开辅助功能设置…", "Open Accessibility Settings…"), action: #selector(QuotaController.openAccessibilitySettings), keyEquivalent: "")
             enable.target = controller
             menu.addItem(enable)
@@ -281,9 +282,9 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     private var pendingRelocationVisibility: RelocationVisibility?
     private var suppressPlacementQuotaHints = false
     private var repairingSource = false
-    private lazy var installedForSourceRepair = PythonRuntime.isInstalled(Bundle.main.bundleURL)
+    private lazy var installedForSourceRepair = QuotaDistribution.current == .direct || PythonRuntime.isInstalled(Bundle.main.bundleURL)
     private var sourceRepairMessage: String?
-    private let installLaunch = QuotaLaunchStatus.token(in: CommandLine.arguments)
+    private var installLaunch = QuotaLaunchStatus.token(in: CommandLine.arguments)
     private lazy var launchStatusPublisher: QuotaLaunchStatusPublisher = {
         let support = QuotaAppearance.url.deletingLastPathComponent()
         return QuotaLaunchStatusPublisher(write: { try $0.write(in: support) }, onWriteFailure: {
@@ -438,9 +439,15 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     @objc func requestPlacementPermission() {
-        guard !preview, composerTrackingEnabled else { return }
+        guard !preview, composerTrackingEnabled || overviewPresentation.awaitingComposerAccess else { return }
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    private func completeComposerRequest() {
+        guard !preview, displayMode == .menuBar, displayPause == .none,
+              overviewPresentation.completeComposerRequestIfReady(AXIsProcessTrusted) else { return }
+        changeDisplayMode(.both)
     }
 
     @objc func openAppearanceEditor() {
@@ -546,15 +553,23 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         let app = Bundle.main.bundleURL
         preferencesQueue.async { [weak self, weak settings] in
             let result = Result {
+                if QuotaDistribution.current == .direct {
+                    let service = SMAppService.mainApp
+                    if let enabled {
+                        if enabled { try service.register() } else { try service.unregister() }
+                    }
+                    let status = service.status
+                    return (status == .enabled || status == .requiresApproval, status == .requiresApproval)
+                }
                 if let enabled { try QuotaLoginStartup.set(enabled, home: home, app: app) }
-                return try QuotaLoginStartup.read(home: home, app: app)
+                return (try QuotaLoginStartup.read(home: home, app: app), false)
             }
             DispatchQueue.main.async {
                 guard let self, let settings, self.preferencesWindow === settings else { return }
                 switch result {
                 case .success(let value):
-                    self.loginStartup = value
-                    settings.showLoginStartup(value)
+                    self.loginStartup = value.0
+                    settings.showLoginStartup(value.0, needsApproval: value.1)
                 case .failure:
                     settings.showLoginStartup(self.loginStartup, error: enabled != nil)
                 }
@@ -653,6 +668,10 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         panel.setFrameOrigin(initialPosition())
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(foregroundChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(foregroundChanged), name: NSWorkspace.didWakeNotification, object: nil)
+        if QuotaDistribution.current == .direct && !preview {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(desktopLaunched(_:)),
+                                                              name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(backgroundSpaceChanged),
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.tick() }
@@ -705,6 +724,17 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     private func presentStartupWindow() {
+        if !preview, QuotaDistribution.current == .direct,
+           let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            let installer = QuotaImageInstall(home: FileManager.default.homeDirectoryForCurrentUser,
+                                              sharedApplications: URL(fileURLWithPath: "/Applications"))
+            if let token = installer.firstLaunchToken(at: Bundle.main.bundleURL, version: version),
+               installLaunch == nil || installLaunch == token {
+                installLaunch = token
+                overviewPresentation.showInstallTip = displayMode == .menuBar
+                installer.clearFirstLaunch(token)
+            }
+        }
         let openEvent = NSAppleEventManager.shared().currentAppleEvent
         let service = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"]
         let legacyLaunchAgent = service != nil && service == Bundle.main.bundleIdentifier
@@ -712,15 +742,41 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             openEvent?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem)) != nil ||
             openEvent?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsServiceItem)) != nil
         switch QuotaSetupInvitation.presentation(arguments: CommandLine.arguments, defaults: .standard,
-                                                  preview: preview, automaticLaunch: automaticLaunch) {
+                                                  preview: preview, automaticLaunch: automaticLaunch,
+                                                  imageHandoff: overviewPresentation.showInstallTip || CommandLine.arguments.contains(QuotaImageLauncher.handoff)) {
         case .silent: break
         case .firstRun: presentSetup(firstRun: true)
-        case .status: showSetup()
+        case .status: presentInstalledApp(statusRequested: CommandLine.arguments.contains("--show-setup"))
+        }
+    }
+
+    private func presentInstalledApp(statusRequested: Bool) {
+        if QuotaSetupInvitation.useMenuOverview(distribution: .current, mode: displayMode,
+                                               statusRequested: statusRequested || setupWindow != nil) {
+            DispatchQueue.main.async { [weak self] in self?.presentStartupOverview() }
+        } else {
+            showSetup()
+        }
+    }
+
+    // The system may attach the menu button after the app launch callback.
+    // A hidden or missing menu bar must not leave a first-time user with no UI.
+    private func presentStartupOverview(retries: Int = 3) {
+        guard setupWindow == nil, overviewPopover?.isShown != true else { return }
+        if let button = statusItem?.button, let window = button.window, window.isVisible,
+           QuotaSetupInvitation.usableMenuAnchor(window.convertToScreen(button.convert(button.bounds, to: nil)),
+                                                  on: NSScreen.screens.map(\.frame)) {
+            toggleQuotaOverview(relativeTo: button)
+            if overviewPopover?.isShown == true { return }
+        }
+        guard retries > 0 else { showSetup(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.presentStartupOverview(retries: retries - 1)
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        showSetup()
+        presentInstalledApp(statusRequested: false)
         return false
     }
 
@@ -747,6 +803,16 @@ final class QuotaController: NSObject, NSApplicationDelegate {
 
     private func performOverviewAction(_ action: QuotaSetupAction) {
         switch action {
+        case .enableComposer:
+            guard !preview, displayMode == .menuBar, displayPause == .none else { return }
+            switch overviewPresentation.requestComposer(AXIsProcessTrusted) {
+            case .enable: changeDisplayMode(.both)
+            case .prompt: requestPlacementPermission()
+            case .settings: openAccessibilitySettings()
+            case .ignore: break
+            }
+        case .cancelComposer:
+            overviewPresentation.cancelComposerRequest()
         case .prepareCreditDetails: overviewPresentation.prepareCreditDetails(load: loadCreditDetails)
         case .toggleCreditDetails: overviewPresentation.toggleCreditDetails(load: loadCreditDetails)
         case .refresh: startManualRefresh(showOnPill: false)
@@ -777,6 +843,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     func toggleQuotaOverview(relativeTo anchor: NSView) {
         guard anchor.window != nil else { return }
         if overviewPopover?.closeIfShown(relativeTo: anchor) == true { return }
+        completeComposerRequest()
         if overviewPopover == nil {
             overviewPopover = QuotaOverviewPopover(presentation: overviewPresentation) { [weak self] in
                 self?.performOverviewAction($0)
@@ -790,6 +857,12 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openMenuBarOverview(_ sender: NSStatusBarButton) {
+        if let event = NSApp.currentEvent, event.type == .rightMouseDown || event.modifierFlags.contains(.control) {
+            overviewPopover?.close()
+            let menu = view.shortcutMenu(for: self, showsComposer: composerTrackingEnabled)
+            NSMenu.popUpContextMenu(menu, with: event, for: sender)
+            return
+        }
         toggleQuotaOverview(relativeTo: sender)
     }
 
@@ -801,7 +874,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                 button?.imagePosition = .imageLeading
                 button?.target = self
                 button?.action = #selector(openMenuBarOverview(_:))
-                button?.sendAction(on: .leftMouseDown)
+                button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
                 button?.setAccessibilityLabel(preferences.language.text("Codex 额度", "Codex quota"))
                 statusItem = item
             }
@@ -860,6 +933,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     private func changeDisplayMode(_ mode: QuotaDisplayMode) {
+        overviewPresentation.cancelComposerRequest()
         guard mode != displayMode else { return }
         let previouslyEnabled = composerTrackingEnabled
         displayMode = mode
@@ -871,6 +945,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
 
     private func setDisplayPause(_ pause: QuotaDisplayPause) {
         guard pause != displayPause else { return }
+        overviewPresentation.cancelComposerRequest()
         let previouslyEnabled = composerTrackingEnabled
         displayPause = pause
         displayPause.save(to: .standard)
@@ -935,7 +1010,8 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     @objc fileprivate func openAccessibilitySettings() {
-        guard composerTrackingEnabled, !preview, !automaticPlacementEnabled else { return }
+        guard !preview, composerTrackingEnabled || overviewPresentation.awaitingComposerAccess,
+              !automaticPlacementEnabled else { return }
         let workspace = NSWorkspace.shared
         if !workspace.open(QuotaAccessibilitySettings.paneURL),
            let settings = workspace.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
@@ -1029,7 +1105,16 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         case .unavailable:
             snapshot = nil
             cached = false
-            failure = quotaReading.failure?.presentation(in: language)?.detail ?? language.text("请检查 ChatGPT 登录状态和网络，再刷新额度。", "Check your ChatGPT sign-in and network connection, then try again.")
+            if QuotaDistribution.current == .direct && quotaFeed.source == .desktop && quotaReading.failure == .login {
+                failure = language.text("请在 Codex 桌面版登录 ChatGPT，登录后将自动读取额度。",
+                                        "Sign in to ChatGPT in Codex Desktop. Quota will refresh automatically.")
+            } else if QuotaDistribution.current == .direct && quotaFeed.source == .desktop &&
+                        (quotaReading.failure == .cliMissing || quotaReading.failure == .cliLaunch) {
+                failure = language.text("请安装或更新 Codex 桌面版，打开后将自动重试。",
+                                        "Install or update Codex Desktop. The indicator will retry automatically.")
+            } else {
+                failure = quotaReading.failure?.presentation(in: language)?.detail ?? language.text("请检查 ChatGPT 登录状态和网络，再刷新额度。", "Check your ChatGPT sign-in and network connection, then try again.")
+            }
         }
         let overview = QuotaSetupOverview(
             trusted: automaticPlacementEnabled, codexActive: setupCodexIsActive,
@@ -1041,7 +1126,8 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             appearance: view.quotaAppearance, mode: displayMode, now: now,
             retryAt: quotaReading.estimatedRetry(at: now, uptime: ProcessInfo.processInfo.systemUptime),
             paused: displayPause != .none, language: language, quotaSource: quotaFeed.source.label(in: language),
-            historyEnabled: preferences.historyEnabled, checkingAccount: checkingAccount)
+            historyEnabled: preferences.historyEnabled, checkingAccount: checkingAccount,
+            needsDesktopSignIn: QuotaDistribution.current == .direct && quotaFeed.source == .desktop && quotaReading.failure == .login)
         overviewPresentation.update(overview)
         setupWindow?.layout(for: overview, on: panel.screen)
         if popoverShown { overviewPopover?.layout(windowCount: overview.windows.count) }
@@ -1735,6 +1821,12 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         requestPlacement()
     }
 
+    @objc private func desktopLaunched(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == targetBundleID else { return }
+        quotaFeed.desktopDidLaunch()
+    }
+
     @objc private func foregroundChanged() {
         defer {
             updateSetup()
@@ -1745,6 +1837,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         guard composerTrackingEnabled else {
             setupCodexIsActive = targetIsFrontmost()
             quotaFeed.setActive(setupCodexIsActive)
+            completeComposerRequest()
             return
         }
         primaryScreenMaxY = nil
@@ -1953,6 +2046,16 @@ struct QuotaOverlayApp {
                                                 installedApp: home.appendingPathComponent("Applications/Codex Quota Overlay.app"),
                                                 version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
                                                 arguments: CommandLine.arguments) { return }
+        let bundle = Bundle.main.bundleURL
+        if !quotaPreview, QuotaDistribution.current != .legacy, QuotaImageInstall.isImage(bundle) {
+            let installer = QuotaImageInstall(home: home, sharedApplications: URL(fileURLWithPath: "/Applications"))
+            QuotaImageLauncher.run(source: bundle, installer: installer)
+            return
+        }
+        if QuotaDistribution.current == .legacyAtOtherPath {
+            QuotaImageLauncher.showUpgrade(at: home.appendingPathComponent("Applications/Codex Quota Overlay.app"))
+            return
+        }
         let instance: OverlayInstance?
         do {
             instance = quotaPreview ? nil : try OverlayInstance(in: QuotaAppearance.url.deletingLastPathComponent())

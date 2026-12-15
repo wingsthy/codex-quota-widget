@@ -12,14 +12,33 @@ if [[ -n "$previous_app" && "$previous_app" != /* ]]; then previous_app="$PWD/$p
 cd "$PROJECT_DIR"
 source scripts/environment.sh
 python_bin="$(quota_find_python)"
-INSTALLER="$PROJECT_DIR/build/distribution/image/Install Codex Quota.app"
-APP="$INSTALLER/Contents/Resources/Payload/Codex Quota Overlay.app"
-[[ -d "$APP" ]] || { printf 'Build the package first: ./package.sh\n' >&2; exit 1; }
-"$python_bin" -B packaging/verify_runtime.py "$APP" --installer "$INSTALLER"
+ROOT="${CODEX_QUOTA_VERIFY_IMAGE_ROOT:-$PROJECT_DIR/build/distribution/image}"
+APP="$ROOT/Codex Quota Overlay.app"
+[[ -d "$APP" ]] || { printf 'Build the disk image first: ./package.sh\n' >&2; exit 1; }
+"$python_bin" -I -B - "$ROOT" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+help_dir = root / '安装帮助 · Help'
+assert {p.name for p in root.iterdir() if not p.name.startswith('.')} == {'Codex Quota Overlay.app', help_dir.name}
+for name in ['LICENSE', 'PRIVACY.md', '安装说明.txt', 'Installation Guide.txt']:
+    assert (help_dir / name).is_file(), name
+PY
+if [[ -z "${CODEX_QUOTA_VERIFY_IMAGE_ROOT:-}" ]]; then
+  cmp packaging/FIRST_OPEN.txt "$ROOT/安装帮助 · Help/00 打不开？ · Can't Open.txt"
+fi
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :QuotaDragInstall' "$APP/Contents/Info.plist")" == true ]]
+"$python_bin" -B packaging/verify_runtime.py "$APP"
+if [[ -z "${CODEX_QUOTA_VERIFY_IMAGE_ROOT:-}" ]]; then
+  "$python_bin" -I -B tests/verify_beta_update.py "$APP"
+fi
+swiftc QuotaLanguage.swift InstallLifecycle.swift QuotaUpdates.swift QuotaImageInstall.swift tests/QuotaImageInstallTests.swift -o build/image-install-tests
+build/image-install-tests "$APP"
 swiftc QuotaLanguage.swift InstallLifecycle.swift QuotaCLISource.swift PythonRuntime.swift packaging/InstallerCore.swift tests/InstallerCoreTests.swift -o build/installer-core-tests
 build/installer-core-tests "$APP"
 # Existing fake-CLI tests exercise protocol, timeout, retries, single-flight and
 # foreground/background transitions. No real credentials or network are used.
+QUOTA_TEST_CLI_PYTHON="$("$python_bin" -c 'import sys; print(sys.executable)')" \
 "$APP/Contents/Resources/Python/bin/python3" -I -S -B -c 'import sys, unittest; suite=unittest.defaultTestLoader.discover(sys.argv[1], pattern="test_quota_reader.py"); result=unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(not result.wasSuccessful())' "$PROJECT_DIR/tests"
 if [[ "$mode" == --launchd ]]; then
     "$python_bin" - "$APP" "${previous_app:-$APP}" <<'PY'
@@ -45,5 +64,5 @@ with TemporaryDirectory(prefix='quota-launchd-verify-') as directory:
             raise RuntimeError(f'Could not remove isolated launchd job {target}')
 PY
 fi
-/usr/bin/codesign --verify --deep --strict "$INSTALLER"
+/usr/bin/codesign --verify --deep --strict "$APP"
 printf 'Package validation passed.\n'

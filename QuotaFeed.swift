@@ -406,6 +406,7 @@ final class QuotaFeed {
                                          previous: [String: String], failed: CodexCLIConfiguration.FailedDesktopExecutable?)
     private var desktopRecovery: DesktopRecovery?
     private var desktopRetryAt: TimeInterval?
+    private var waitingForDesktop = false
     private var input: FileHandle?
     private var epoch = UUID()
     private var enabled = false
@@ -473,6 +474,15 @@ final class QuotaFeed {
         }
     }
 
+    // Only an unsuccessful local discovery may be retried early. A live
+    // reader owns all network cooldowns, including after a sign-in change.
+    func desktopDidLaunch() {
+        guard enabled, waitingForDesktop, process == nil, !resolvingDesktop else { return }
+        restart?.cancel()
+        restart = nil
+        launch()
+    }
+
     func refresh() {
         recordRefresh(manual: false)
         send(["refresh": true, "manual": false])
@@ -523,6 +533,7 @@ final class QuotaFeed {
         enabled = false
         epoch = UUID()
         resolvingDesktop = false
+        waitingForDesktop = false
         failedDesktopExecutable = nil
         desktopRecovery = nil
         desktopRetryAt = nil
@@ -563,6 +574,7 @@ final class QuotaFeed {
 
     private func launch() {
         guard enabled, process == nil, !resolvingDesktop else { return }
+        waitingForDesktop = false
         let retryingDesktopEarly = active && desktopRetryAt != nil
             && Self.retryDelay(active: active, launchedAt: launchedAt, now: ProcessInfo.processInfo.systemUptime) > 0
         desktopRetryAt = nil
@@ -570,15 +582,16 @@ final class QuotaFeed {
         let inherited = ProcessInfo.processInfo.environment
         // A choice saved in the running app replaces the launcher’s initial environment.
         let useSavedSelection = hasRepairedSource || QuotaLaunchStatus.token(in: CommandLine.arguments) != nil
-        let environment = PythonRuntime.installedReaderEnvironment(inherited, bundle: Bundle.main.bundleURL,
-                                                                   useSavedSelection: useSavedSelection)
-        source = Source(environment: environment)
-        let failed = failedDesktopExecutable.flatMap { $0.matches(environment) ? $0 : nil }
+        let readerEnvironment = QuotaDistribution.current == .direct
+            ? CodexCLIConfiguration.directReaderEnvironment(inherited)
+            : PythonRuntime.installedReaderEnvironment(inherited, bundle: Bundle.main.bundleURL, useSavedSelection: useSavedSelection)
+        source = Source(environment: readerEnvironment)
+        let failed = failedDesktopExecutable.flatMap { $0.matches(readerEnvironment) ? $0 : nil }
         failedDesktopExecutable = nil
         if source == .desktop {
             resolvingDesktop = true
             let token = epoch
-            let savedPath = environment["CODEX_QUOTA_CODEX"]
+            let savedPath = readerEnvironment["CODEX_QUOTA_CODEX"]
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let discovered = CodexCLIConfiguration.installedDesktopCLI(preferredExecutable: savedPath, excluding: failed)
                 DispatchQueue.main.async { [weak self] in
@@ -589,24 +602,25 @@ final class QuotaFeed {
                         self.scheduleReconnect()
                     } else if let candidate {
                         let confirmedPath = savedPath.flatMap { candidate.matchesExecutable(at: $0) ? $0 : nil }
-                        let trusted = candidate.readerEnvironment(executable: confirmedPath ?? candidate.path, previous: environment)
+                        let trusted = candidate.readerEnvironment(executable: confirmedPath ?? candidate.path, previous: readerEnvironment)
                         var recovery: DesktopRecovery?
-                        if confirmedPath == nil {
+                        if confirmedPath == nil && QuotaDistribution.current != .direct {
                             let displaced = savedPath.flatMap(CodexCLIConfiguration.ExecutableStamp.read).flatMap {
-                                CodexCLIConfiguration.FailedDesktopExecutable(environment: environment, stamp: $0)
+                                CodexCLIConfiguration.FailedDesktopExecutable(environment: readerEnvironment, stamp: $0)
                             }
-                            recovery = (candidate, environment, failed ?? displaced)
+                            recovery = (candidate, readerEnvironment, failed ?? displaced)
                         }
                         self.launch(bundled: bundled, environment: trusted, desktopRecovery: recovery)
                     } else {
                         self.launchedAt = ProcessInfo.processInfo.systemUptime
+                        self.waitingForDesktop = true
                         self.onUpdate(.failure(retainPrevious: false, reason: .cliMissing))
                         self.scheduleReconnect()
                     }
                 }
             }
         } else {
-            launch(bundled: bundled, environment: environment)
+            launch(bundled: bundled, environment: readerEnvironment)
         }
     }
 

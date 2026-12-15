@@ -64,6 +64,11 @@ struct QuotaOverviewWindowTests {
             testStatusWindowOrdering()
             return
         }
+        if arguments.first == "--menu-opt-in" {
+            app.finishLaunching()
+            testMenuOptIn()
+            return
+        }
         if arguments.first == "--quick-overview" {
             app.finishLaunching()
             testQuickContent(screen: screen)
@@ -85,6 +90,7 @@ struct QuotaOverviewWindowTests {
         }
         testNonactivatingOverview(app, screen: screen)
         app.finishLaunching()
+        testMenuOptIn()
         testQuickContent(screen: screen)
         testStatusWindowOrdering()
         testMenuBarSetup()
@@ -221,6 +227,72 @@ struct QuotaOverviewWindowTests {
         print("Background composer and menu bar overviews preserved the foreground app and handled Escape, outside clicks and anchor movement")
     }
 
+    private static func testMenuOptIn() {
+        let menu = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        defer { NSStatusBar.system.removeStatusItem(menu) }
+        guard let button = menu.button else { fail("Missing menu anchor for opt-in") }
+        button.title = "Quota Test"
+        waitUntil("Menu anchor must be ready") { button.window != nil }
+        let presentation = QuotaSetupPresentation()
+        let now = Date().timeIntervalSince1970
+        let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080, remaining_percent: 14, resets_at: now + 6360)
+        var detailReads = 0
+        let overview = QuotaOverviewPopover(presentation: presentation) { action in
+            switch action {
+            case .cancelComposer: presentation.cancelComposerRequest()
+            case .prepareCreditDetails:
+                presentation.prepareCreditDetails { id in
+                    detailReads += 1
+                    presentation.finishCreditDetails(id, result: .loaded([]))
+                }
+            default: fail("The opt-in test must not open system settings or prompt for access")
+            }
+        }
+        defer { overview.close() }
+        let reading = QuotaSnapshot(status: "ok", fetched_at: now, windows: [week],
+                                    plan_type: "plus", reset_credits_available: 2)
+        presentation.update(QuotaSetupOverview(trusted: false, codexActive: true, aligned: false,
+                                              obstructed: false, snapshot: reading, mode: .menuBar, language: .english))
+        overview.show(relativeTo: button, preferredEdge: .minY, windowCount: 1)
+        waitUntil("Menu-only popover must be visible") { overview.isShown }
+        let workspace = NSWorkspace.shared
+        // A delayed first activation may arrive after the startup overview is visible.
+        workspace.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: workspace,
+                                          userInfo: [NSWorkspace.applicationUserInfoKey: NSRunningApplication.current])
+        require(overview.isShown, "A late activation of this indicator must not close the startup overview")
+        let windows = NSApp.windows.filter { $0.isVisible && $0.level == .popUpMenu && $0 is NSPanel }
+        guard windows.count == 1, let window = windows.first else { fail("Expected a single menu popover") }
+        window.title = "Menu permission test"
+        let initialFrame = window.frame
+        _ = waitForContent(in: window.title, containing: ["14%"], exact: ["Show Status"])
+        require(presentation.requestComposer({ false }) == .prompt, "New user requests access once")
+        let pending = waitForContent(in: window.title, containing: ["Access needed", "14%"],
+                                     exact: ["Open Settings", "Cancel", "Show Status"])
+        guard let cancel = pending.first(where: { $0.label == "Cancel" && $0.role == kAXButtonRole }) else {
+            fail("Missing cancel action while waiting")
+        }
+        require(AXUIElementPerformAction(cancel.element, kAXPressAction as CFString) == .success,
+                "Cancel must work without touching system permissions")
+        waitUntil("Cancel keeps the menu quota and clears the pending action") {
+            !presentation.awaitingComposerAccess && presentation.overview.mode == .menuBar
+        }
+        require(window.frame == initialFrame && detailReads == 1, "No window jump or repeat read while requesting access")
+        guard let other = workspace.runningApplications.first(where: { $0.processIdentifier != getpid() }) else {
+            fail("An independent application is required to simulate a foreground transition")
+        }
+        workspace.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: workspace,
+                                          userInfo: [NSWorkspace.applicationUserInfoKey: other])
+        require(!overview.isShown, "Switching to another application must dismiss the menu")
+        presentation.showInstallTip = true
+        overview.show(relativeTo: button, preferredEdge: .minY, windowCount: 1)
+        _ = waitForContent(in: window.title, containing: ["Click the menu bar ring", "14%"])
+        overview.close()
+        overview.show(relativeTo: button, preferredEdge: .minY, windowCount: 1)
+        _ = waitForContent(in: window.title, containing: ["14%"])
+        require(!presentation.showInstallTip && window.frame == initialFrame, "Install tip must disappear after the first dismissal")
+        print("Menu permission pending and cancellation preserved quota, layout and credit reads")
+    }
+
     private static func testQuickContent(screen: NSRect) {
         let now = Date().timeIntervalSince1970
         let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080, remaining_percent: 14, resets_at: now + 6360)
@@ -237,11 +309,11 @@ struct QuotaOverviewWindowTests {
                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         host.orderFrontRegardless()
         var detailReads = 0
+        func load(_ id: UUID) {
+            detailReads += 1
+            presentation.finishCreditDetails(id, result: .loaded([QuotaResetCredit(expiresAt: 2000000000, grantedAt: 1700000000), QuotaResetCredit(expiresAt: 2100000000)]))
+        }
         let fullStatus = QuotaSetupWindow(presentation: presentation) { action in
-            func load(_ id: UUID) {
-                detailReads += 1
-                presentation.finishCreditDetails(id, result: .loaded([QuotaResetCredit(expiresAt: 2000000000, grantedAt: 1700000000), QuotaResetCredit(expiresAt: 2100000000)]))
-            }
             switch action {
             case .prepareCreditDetails: presentation.prepareCreditDetails(load: load)
             case .toggleCreditDetails: presentation.toggleCreditDetails(load: load)
@@ -250,6 +322,7 @@ struct QuotaOverviewWindowTests {
         }
         weak var quick: QuotaOverviewPopover?
         let overview = QuotaOverviewPopover(presentation: presentation) { action in
+            if case .prepareCreditDetails = action { presentation.prepareCreditDetails(load: load); return }
             guard case .showStatus = action else { fail("Expected the full status action") }
             quick?.close()
             fullStatus.layout(for: presentation.overview, on: host.screen)
@@ -277,14 +350,14 @@ struct QuotaOverviewWindowTests {
         menuButton.title = "Quota Test"
         waitUntil("Menu anchor must be ready") { menuButton.window != nil }
         overview.show(relativeTo: menuButton, preferredEdge: .minY, windowCount: 1)
-        let menuControls = waitForContent(in: window.title, containing: essentials + ["ChatGPT Plus"], exact: ["Show Status"])
+        let menuControls = waitForContent(in: window.title, containing: essentials + ["ChatGPT Plus", "Credit 1", "Credit 2", "2033", "2036", "Expires in"], exact: ["Show Status"])
         require(!menuControls.contains { $0.role == kAXButtonRole && $0.label == "Setting" },
                 "The menu bar footer should only offer Show Status")
         let menuLabels = menuControls.map(\.label).joined(separator: "\n")
         for detail in ["Composer position", "Fixture CLI", "Quota history", "Show expiration dates"] {
             require(!menuLabels.contains(detail), "Menu bar summary must leave \(detail) in Show Status")
         }
-        require(window.frame.height <= 400, "A single-period menu summary should fit its content")
+        require(window.frame.height <= 490, "A single-period menu summary should fit its content")
         update([QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 81, resets_at: now - 1), week])
         overview.show(relativeTo: host.contentView!, preferredEdge: .maxY, windowCount: 2)
         let controls = waitForContent(in: window.title, containing: essentials + ["Awaiting update"])

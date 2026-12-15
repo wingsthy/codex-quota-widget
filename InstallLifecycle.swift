@@ -53,6 +53,24 @@ final class QuotaInstallLock {
     deinit { close(descriptor) }
 }
 
+// The older installer keeps the account selection and login settings in its
+// LaunchAgent. A Finder upgrade must stay at the path that agent starts.
+enum QuotaDistribution: Equatable {
+    case legacy, direct, legacyAtOtherPath
+
+    static let current = resolve(
+        dragInstall: Bundle.main.object(forInfoDictionaryKey: "QuotaDragInstall") as? Bool == true,
+        app: Bundle.main.bundleURL, home: FileManager.default.homeDirectoryForCurrentUser)
+
+    static func resolve(dragInstall: Bool, app: URL, home: URL) -> Self {
+        guard dragInstall else { return .legacy }
+        let existing = home.appendingPathComponent("Applications/Codex Quota Overlay.app")
+        let agent = home.appendingPathComponent("Library/LaunchAgents/com.wingsthy.codex.quotaoverlay.plist")
+        guard FileManager.default.fileExists(atPath: agent.path) else { return .direct }
+        return app.resolvingSymlinksInPath().path == existing.resolvingSymlinksInPath().path ? .legacy : .legacyAtOtherPath
+    }
+}
+
 enum QuotaLoginStartup {
     static func enabled(in plist: [String: Any]?) -> Bool {
         plist?["RunAtLoad"] as? Bool ?? true

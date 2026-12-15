@@ -58,6 +58,19 @@ struct InstallerCoreTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("quota-install-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let backend = UserInstallation(home: root, manageService: false)
+        let globalApp = URL(fileURLWithPath: "/Applications/Codex Quota Overlay.app")
+        precondition(QuotaDistribution.resolve(dragInstall: true, app: globalApp, home: root) == .direct)
+        let legacyHome = root.appendingPathComponent("old-user")
+        let legacyAgent = legacyHome.appendingPathComponent("Library/LaunchAgents/com.wingsthy.codex.quotaoverlay.plist")
+        try FileManager.default.createDirectory(at: legacyAgent.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: legacyAgent)
+        precondition(QuotaDistribution.resolve(dragInstall: true, app: globalApp, home: legacyHome) == .legacyAtOtherPath)
+        precondition(QuotaDistribution.resolve(dragInstall: true, app: legacyHome.appendingPathComponent("Applications/Codex Quota Overlay.app"), home: legacyHome) == .legacy)
+        let suite = "quota-direct-source-tests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let selection = CodexCLIConfiguration.directReaderEnvironment(["CODEX_QUOTA_CODEX": "/old", "CODEX_HOME": "/old/account"], defaults: defaults)
+        precondition(selection["CODEX_QUOTA_SOURCE"] == "desktop" && selection["CODEX_QUOTA_CODEX"] == nil && selection["CODEX_HOME"] == "")
         let payload = URL(fileURLWithPath: CommandLine.arguments[1])
         if CommandLine.arguments.dropFirst(2).first == "--saved-desktop-trust-only" {
             do { try testSavedDesktopCLITrust(in: root) }

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ServiceManagement
 
 final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
     private enum Page: Hashable { case general, quota, appearance, advanced, about }
@@ -10,6 +11,7 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
         @Published var loginStartup: Bool?
         @Published var writingLogin = false
         @Published var loginError = false
+        @Published var loginNeedsApproval = false
         @Published var portalDraft = ""
         @Published var page = Page.general
         @Published var pause: QuotaDisplayPause = .none
@@ -125,8 +127,13 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
                         Toggle(t("登录 macOS 后启动", "Start at login"),
                                isOn: Binding(get: { login }, set: changeStartup))
                             .disabled(model.writingLogin)
-                        Text(t("从下次登录生效。", "Takes effect on your next login."))
-                            .font(.caption).foregroundStyle(.secondary)
+                        if model.loginNeedsApproval {
+                            Button(t("在登录项中允许启动", "Allow in Login Items")) { SMAppService.openSystemSettingsLoginItems() }
+                                .buttonStyle(.link)
+                        } else {
+                            Text(t("从下次登录生效。", "Takes effect on your next login."))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     } else {
                         Text(t("登录启动由已安装的组件管理。", "Install the app to manage login startup."))
                             .font(.caption).foregroundStyle(.secondary)
@@ -185,7 +192,7 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button(t("检查更新", "Check for updates")) { updates.check(ifDue: false) }
-                            .disabled(updates.status == .checking)
+                            .disabled(updates.status == .checking || updates.delivery.busy)
                         Button("GitHub Releases", action: releases)
                     }
                     switch updates.status {
@@ -202,13 +209,39 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
                                 Link("SHA-256", destination: installer.checksum)
                             }
                         }
+                        if updates.availableUpdate != nil {
+                            HStack(spacing: 8) {
+                                if updates.delivery.busy {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Button(t("下载更新", "Download Update")) { updates.downloadUpdate() }
+                                        .buttonStyle(.borderedProminent)
+                                }
+                                Group {
+                                    switch updates.delivery {
+                                    case .idle:
+                                        Text(t("自动校验，确认后更新并重启。", "Verifies first. Confirm to update and restart."))
+                                    case .downloading:
+                                        Text(t("正在下载更新…", "Downloading update…"))
+                                    case .verifying:
+                                        Text(t("正在验证签名并打开更新…", "Checking signatures and opening update…"))
+                                    case .networkError:
+                                        Text(t("下载未完成，请稍后重试。", "Download interrupted. Try again later."))
+                                    case .invalid:
+                                        Text(t("无法验证更新，已停止。", "Verification failed. Update stopped."))
+                                    case .openError:
+                                        Text(t("未能完成更新，请查看系统提示。", "Check macOS alerts and retry."))
+                                    }
+                                }.font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         if release.installer == nil {
                             Text(t("有新版本，暂未提供适用于本机且附带校验文件的安装包。", "A newer release is available. A matching installer with a checksum is not available yet."))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         if !release.summary.isEmpty {
                             ScrollView { Text(verbatim: release.summary).font(.caption).textSelection(.enabled) }
-                                .frame(maxHeight: 95)
+                                .frame(maxHeight: updates.availableUpdate == nil ? 95 : 52)
                         }
                     }
                 }.padding(20)
@@ -269,7 +302,8 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
         if model.displayMode != mode { model.displayMode = mode }
     }
 
-    func showLoginStartup(_ enabled: Bool?, busy: Bool = false, error: Bool = false) {
+    func showLoginStartup(_ enabled: Bool?, busy: Bool = false, error: Bool = false, needsApproval: Bool = false) {
+        model.loginNeedsApproval = needsApproval
         model.loginStartup = enabled
         model.writingLogin = busy
         model.loginError = error

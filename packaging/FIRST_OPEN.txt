@@ -1,0 +1,36 @@
+第一次安装
+双击深色底、绿色圆环的「Codex 额度圆环」。不需要再拖到 Applications。
+装好后在屏幕顶部菜单栏查看额度。菜单栏模式无需辅助功能权限。
+
+打不开「Codex 额度圆环」？
+
+仅适用于自签名 Beta 提示「Apple 无法验证」的情况。
+来源不明、校验值不符、提示已损坏或包含恶意软件时，请停止打开。
+
+1. 点「完成」。核对发布来源和安装包的 SHA-256。
+2. 确认可信后，打开「系统设置 → 隐私与安全性」，向下滚动。
+3. 找到「Codex Quota Overlay」对应的「仍要打开」，按系统提示确认。
+
+若已完成复制，打开应用后等待窗口将自动收起（最长 2 分钟）。若仍未打开，点「重新打开」或从 ~/Applications 打开。
+如果圆环已在菜单栏出现，无需再安装。公司设备没有此选项时，请联系管理员。
+
+https://support.apple.com/zh-cn/102445
+
+First installation
+Double-click Codex Quota Overlay, the green ring on a dark background. No drag is needed.
+Look for your quota in the menu bar. Menu bar mode needs no Accessibility access.
+
+Can't open Codex Quota Overlay?
+
+Only for the unverified developer warning on the self-signed Beta.
+Stop if the source is unknown, the checksum differs or macOS reports damage or malware.
+
+1. Choose Done. Verify the source and the DMG's SHA-256.
+2. If you trust the download, open System Settings → Privacy & Security and scroll down.
+3. Find Codex Quota Overlay, choose Open Anyway and follow the macOS prompts.
+
+After copying, setup waits up to 2 minutes for the app to open. If needed, choose Try Again or open the copy in ~/Applications.
+Once the indicator appears in the menu bar, no reinstall is needed.
+If your organization manages your Mac and the option is missing, contact your administrator.
+
+https://support.apple.com/en-us/102445

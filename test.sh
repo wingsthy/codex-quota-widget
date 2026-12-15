@@ -27,6 +27,7 @@ suites = {
     'QuotaSetup': setup,
     'QuotaGatewayUsage': ['QuotaGatewayUsage.swift'],
     'QuotaUpdates': ['QuotaUpdates.swift'],
+    'QuotaImageInstall': ['InstallLifecycle.swift', 'QuotaUpdates.swift', 'QuotaImageInstall.swift'],
     'QuotaUsage': ['QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift'],
     'QuotaUsageNotifications': ['QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift', 'QuotaUsageNotifications.swift'],
     'QuotaHistory': ['QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift', 'QuotaHistory.swift'],
@@ -63,6 +64,9 @@ with tempfile.TemporaryDirectory(prefix='codex-quota-tests-') as directory:
         binary = str(pathlib.Path(directory) / name)
         print('Testing ' + name, flush=True)
         subprocess.run(swiftc + sources + ['tests/' + name + 'Tests.swift', '-o', binary], cwd=root, check=True)
+        if name == 'QuotaImageInstall':
+            subprocess.run([binary, payload], check=True, timeout=90)
+            continue
         if name == 'InstallerCore':
             for case in ('--first-install-sources-only', '--saved-desktop-trust-only', '--first-open-only'):
                 subprocess.run([binary, payload, case], env=dict(os.environ, QUOTA_TEST_SOURCE_PAYLOAD='1'), check=True, timeout=90)

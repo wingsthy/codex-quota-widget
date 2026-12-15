@@ -56,6 +56,28 @@ struct QuotaSetupTests {
         model.finishCreditDetails(reads[4], result: .loaded(rows([later, nil])))
         model.observeCreditCount(1)
         precondition(model.creditDetails == .idle)
+
+        let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080, remaining_percent: 63, resets_at: nil)
+        let summary = QuotaSnapshot(status: "ok", fetched_at: now.timeIntervalSince1970, windows: [week])
+        func overview(cached: Bool) -> QuotaSetupOverview {
+            QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false, snapshot: summary, cached: cached)
+        }
+        model.clearCreditDetails()
+        model.update(overview(cached: false))
+        model.prepareCreditDetails(load: load)
+        precondition(reads.count == 5)
+        model.menuBarOpen = true
+        model.prepareCreditDetails(load: load)
+        model.prepareCreditDetails(load: load)
+        precondition(reads.count == 6)
+        model.finishCreditDetails(reads[5], result: .loaded(rows([nearExpiry, later])), now: now)
+        model.update(overview(cached: true))
+        precondition(model.menuCreditCount == 2 && !model.canReadMenuCredits)
+        model.update(overview(cached: false))
+        model.prepareCreditDetails(load: load)
+        precondition(reads.count == 6)
+        model.observeCreditCount(0)
+        precondition(model.creditDetails == .idle && model.menuCreditCount == nil)
     }
 
     private static func testGatewayUsage() throws {
@@ -173,6 +195,23 @@ struct QuotaSetupTests {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         precondition(QuotaDisplayMode.load(from: defaults) == .composer)
+        precondition(QuotaDisplayMode.load(from: defaults, distribution: .direct) == .menuBar)
+        precondition(QuotaSetupInvitation.useMenuOverview(distribution: .direct, mode: .menuBar, statusRequested: false))
+        precondition(!QuotaSetupInvitation.useMenuOverview(distribution: .direct, mode: .menuBar, statusRequested: true))
+        precondition(!QuotaSetupInvitation.useMenuOverview(distribution: .direct, mode: .both, statusRequested: false))
+        precondition(!QuotaSetupInvitation.useMenuOverview(distribution: .legacy, mode: .menuBar, statusRequested: false))
+        let handoff = [QuotaLaunchStatus.prefix + UUID().uuidString]
+        let screens = [CGRect(x: -1200, y: 0, width: 1200, height: 800), CGRect(x: 0, y: 0, width: 1440, height: 900)]
+        precondition(!QuotaSetupInvitation.usableMenuAnchor(nil, on: screens))
+        precondition(!QuotaSetupInvitation.usableMenuAnchor(.zero, on: screens))
+        precondition(!QuotaSetupInvitation.usableMenuAnchor(CGRect(x: 2000, y: 880, width: 40, height: 20), on: screens))
+        precondition(QuotaSetupInvitation.usableMenuAnchor(CGRect(x: -350, y: 780, width: 40, height: 20), on: screens))
+        precondition(QuotaSetupInvitation.presentation(arguments: handoff, defaults: defaults, preview: false,
+                                                       automaticLaunch: true, imageHandoff: true) == .status)
+        precondition(QuotaSetupInvitation.presentation(arguments: handoff, defaults: defaults, preview: false,
+                                                       automaticLaunch: false) == .silent)
+        defaults.set("both", forKey: QuotaDisplayMode.preferenceKey)
+        precondition(QuotaDisplayMode.load(from: defaults, distribution: .direct) == .both)
         defaults.set("unrecognized", forKey: QuotaDisplayMode.preferenceKey)
         precondition(QuotaDisplayMode.load(from: defaults) == .composer)
         defaults.set("menuBar", forKey: QuotaDisplayMode.preferenceKey)
@@ -183,6 +222,36 @@ struct QuotaSetupTests {
                                            quotaFailure: "额度超时", mode: menu)
         precondition(menuState.status == .menuBarOnly && menuState.readingLabel == "暂不可用")
         precondition(!menuState.canRelocate)
+        let access = QuotaSetupPresentation()
+        access.update(menuState)
+        var trustChecks = 0
+        var granted = false
+        func checkTrust() -> Bool { trustChecks += 1; return granted }
+        precondition(!access.completeComposerRequestIfReady(checkTrust) && trustChecks == 0)
+        precondition(access.requestComposer(checkTrust) == .prompt)
+        precondition(access.awaitingComposerAccess && access.overview == menuState)
+        precondition(access.requestComposer(checkTrust) == .settings)
+        precondition(!access.completeComposerRequestIfReady(checkTrust))
+        access.cancelComposerRequest()
+        granted = true
+        precondition(!access.completeComposerRequestIfReady(checkTrust))
+        precondition(access.requestComposer(checkTrust) == .enable && !access.awaitingComposerAccess)
+        granted = false
+        precondition(access.requestComposer(checkTrust) == .prompt)
+        granted = true
+        precondition(access.completeComposerRequestIfReady(checkTrust))
+        precondition(!access.completeComposerRequestIfReady(checkTrust) && access.overview == menuState)
+        granted = false
+        precondition(access.requestComposer(checkTrust) == .prompt)
+        access.update(QuotaSetupOverview(trusted: false, codexActive: false, aligned: false,
+                                         obstructed: false, mode: .menuBar, paused: true))
+        precondition(!access.awaitingComposerAccess && access.requestComposer(checkTrust) == .ignore)
+        access.update(menuState)
+        precondition(access.requestComposer(checkTrust) == .prompt)
+        access.update(QuotaSetupOverview(trusted: false, codexActive: false, aligned: false,
+                                         obstructed: false, mode: .composer))
+        precondition(!access.awaitingComposerAccess && access.requestComposer(checkTrust) == .ignore)
+        precondition(QuotaDisplayMode.load(from: defaults) == .menuBar)
         let pendingAccount = QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
                                                 language: .english, quotaSource: "Bundled Codex CLI", checkingAccount: true)
         precondition(pendingAccount.windows.isEmpty && pendingAccount.readingLabel == "Waiting for account sync")

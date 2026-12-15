@@ -46,6 +46,7 @@ final class QuotaController: NSObject {
         precondition(view.shortcutMenu(for: controls).items.allSatisfy { $0.action != openSettings })
         controls.automaticPlacementEnabled = false
         precondition(view.shortcutMenu(for: controls).items.contains { $0.action == openSettings && $0.target === controls })
+        precondition(!view.shortcutMenu(for: controls, showsComposer: false).items.contains { $0.action == openSettings })
         func bitmap() -> NSBitmapImageRep {
             let width = Int(ceil(view.bounds.width)), height = Int(ceil(view.bounds.height))
             let result = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,

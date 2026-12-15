@@ -1,52 +1,19 @@
-Codex Quota Overlay for macOS · Self-signed Beta
+Codex Quota Overlay · Apple silicon · macOS 13 or later · Beta
 
-This package targets Apple silicon Macs running macOS 13 or later. See the
-project README for tested versions. The installer and indicator are distinct
-apps. Both are self-signed Beta apps without Apple notarization and may have
-separate first-open prompts.
+First use
+1. Verify and open the downloaded DMG. Double-click Codex Quota Overlay. It copies itself to ~/Applications and opens automatically. No drag is needed.
+2. If you’re signed in to ChatGPT in Codex Desktop, check your menu bar for quota. Otherwise, sign in there. No separate CLI or Python install is needed. If the menu bar is unavailable, the status window opens. The first-use tip disappears when you dismiss the menu overview.
+3. Menu bar mode needs no Accessibility access. To add the ring, choose Show in Composer… and allow Codex Quota Overlay when prompted. Return to Codex to see the ring. If there is no prompt, choose Open Settings in the menu bar overview. Cancel keeps menu bar mode.
 
-1. Check the download against its published SHA-256. Open Install Codex Quota.app.
-   If macOS cannot verify the developer or check for malicious software, confirm
-   the download source and checksum. After trying to open the app, use Open
-   Anyway under System Settings → Privacy & Security if available. If macOS
-   reports damage or malware, or Open Anyway is unavailable, stop opening the app.
-   Keep system-wide security checks enabled.
-   See Apple’s guidance at https://support.apple.com/en-us/102445.
-2. Sign in to the Codex desktop app and click Install with Codex Desktop.
-   The installer checks sign-in for you. For an upgrade, click Update using
-   existing settings. To use a standalone CLI or a custom executable, expand
-   Other installation options.
-3. The indicator is installed in ~/Applications and
-   registered to start at login. The package includes a private Python runtime.
-   If the installer waits for first open, leave its window open. If macOS blocks
-   the indicator, verify its source and check Privacy & Security for Open Anyway
-   for that app. Then return to the installer and choose Open quota indicator.
-   Cancel if macOS reports damage or malware, or Open Anyway is unavailable.
-4. The first status window offers Composer only, Composer and menu bar, and
-   Menu bar only. For a composer option, select Enable Accessibility or Open
-   System Settings. Under Privacy & Security, open Accessibility (Device
-   Control and Data Access on macOS 27 and later), allow Codex Quota Overlay,
-   and return to a main Codex chat. Menu bar only can show quota immediately.
-   Use Show status in the installer to reopen the window.
+If macOS cannot verify the developer
+Files ending in self-signed-beta.dmg are self-signed and not notarized. Verify the source and SHA-256, then read the “Can't Open” guide in “安装帮助 · Help” on the disk image.
+Confirm macOS prompts yourself. The waiting window closes when the installed copy starts (up to 2 minutes). If the app does not start, choose Try Again or open it from ~/Applications.
+If macOS cannot verify the developer of a notarized download, or reports damage or malware, stop and contact the distributor.
+https://support.apple.com/en-us/102445
 
-The indicator reads quota from the selected CLI. If the desktop app and CLI use
-separate logins, their accounts may differ. Use Show status to check the source
-and repair a missing CLI. If the ring is hidden or the indicator has quit, open
-Codex Quota Overlay from ~/Applications in Finder to see the status window.
-Normal quota queries run every 30 seconds in front and every 60 seconds in the
-background. Manual refresh has a five-second cooldown and follows the quota
-service’s retry schedule.
-
-An update signed with a different identity stops before replacing the installed
-app. If recovery reports a problem, keep the listed backups and reopen the installer.
-After a verified upgrade, the installer keeps only the most recent automatic
-backup with a verified directory and signature for rollback. Manual backups, replaced
-directories, and backups tracked only by name in older versions are preserved.
-
-To uninstall, open Uninstall.command from the mounted disk image. The uninstaller
-verifies the app and its login entry before removing them. Appearance settings,
-signing material, and backups are kept. The private runtime
-is removed with the app. There is no change to your Python, Conda, or shell PATH.
-
-The project uses the MIT license. Bundled runtime licenses are included with the
-private Python. Share only sanitized diagnostics and review them before sending.
+Updates and removal
+Starting with 1.6.110, self-signed Betas in ~/Applications can use Settings → About → Check for updates → Download Update. After verification, choose Update and Open. Automatic checks only look for releases. macOS may still ask for confirmation.
+Stay on the same signing channel. If signing identities differ, keep the installed copy and do not replace it.
+Double-click the app in the new DMG. For an existing copy in ~/Applications, choose Update and Open. Your settings are kept. If replacement fails after quitting the old copy, or the new version exits during startup, the app tries to restore and reopen the previous version. Keep any backup shown in Finder until you confirm the running version.
+For a shared copy in /Applications, choose Show in Finder, quit the app, replace it in the same folder and reopen it. An older or identical DMG opens your installed copy. Keep the previous DMG for rollback.
+To start at login, opt in under Settings → General. To remove the app, turn that option off, quit and move it to Trash. For a legacy installation, use its original uninstaller to remove the old LaunchAgent.

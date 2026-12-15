@@ -5,8 +5,8 @@ enum QuotaDisplayMode: String, CaseIterable {
     case composer, menuBar, both
 
     static let preferenceKey = "quotaDisplayMode"
-    static func load(from defaults: UserDefaults) -> Self {
-        defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .composer
+    static func load(from defaults: UserDefaults, distribution: QuotaDistribution = .current) -> Self {
+        defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? (distribution == .direct ? .menuBar : .composer)
     }
 
     var showsComposer: Bool { self != .menuBar }
@@ -82,10 +82,21 @@ struct QuotaManualRelocation {
 enum QuotaSetupInvitation {
     enum Presentation: Equatable { case silent, firstRun, status }
 
+    static func useMenuOverview(distribution: QuotaDistribution, mode: QuotaDisplayMode,
+                                statusRequested: Bool) -> Bool {
+        distribution == .direct && mode == .menuBar && !statusRequested
+    }
+
+    static func usableMenuAnchor(_ rect: CGRect?, on screens: [CGRect]) -> Bool {
+        guard let rect, !rect.isEmpty else { return false }
+        return screens.contains { $0.contains(CGPoint(x: rect.midX, y: rect.midY)) }
+    }
+
     static func presentation(arguments: [String], defaults: UserDefaults, preview: Bool,
-                             automaticLaunch: Bool) -> Presentation {
+                             automaticLaunch: Bool, imageHandoff: Bool = false) -> Presentation {
         if preview { return .silent }
-        if arguments.contains("--show-setup") { return .status }
+        // A receipt requested by a user opening the DMG must not hide the overview.
+        if imageHandoff || arguments.contains("--show-setup") { return .status }
         if consume(arguments: arguments, defaults: defaults) { return .firstRun }
         return automaticLaunch || QuotaLaunchStatus.token(in: arguments) != nil ? .silent : .status
     }
@@ -219,6 +230,7 @@ struct QuotaSetupOverview: Equatable {
     let retryAt: Date?
     let checkingAccount: Bool
     let canRepairSource: Bool
+    let needsDesktopSignIn: Bool
     let mode: QuotaDisplayMode
     let paused: Bool
     let appearance: QuotaAppearance
@@ -230,7 +242,7 @@ struct QuotaSetupOverview: Equatable {
          snapshot: QuotaSnapshot? = nil, cached: Bool = false, quotaFailure: String? = nil, apiKeyBilling: Bool = false, canRepairSource: Bool = false,
          appearance: QuotaAppearance = .standard, mode: QuotaDisplayMode = .composer, now: Date = Date(),
          retryAt: Date? = nil, paused: Bool = false, language: QuotaLanguage = .chinese, quotaSource: String? = nil,
-         historyEnabled: Bool = false, checkingAccount: Bool = false) {
+         historyEnabled: Bool = false, checkingAccount: Bool = false, needsDesktopSignIn: Bool = false) {
         self.trusted = trusted
         self.codexActive = codexActive
         placement = QuotaLaunchStatus.Placement(showsComposer: mode.showsComposer, paused: paused,
@@ -242,6 +254,7 @@ struct QuotaSetupOverview: Equatable {
         self.retryAt = retryAt
         self.checkingAccount = checkingAccount
         self.canRepairSource = canRepairSource
+        self.needsDesktopSignIn = needsDesktopSignIn
         self.mode = mode
         self.paused = paused
         self.appearance = appearance
@@ -333,7 +346,36 @@ final class QuotaSetupPresentation: ObservableObject {
         case idle, loading(UUID), loaded([QuotaResetCredit]?), failed
     }
     @Published var choosingDisplayMode = false
+    @Published var showInstallTip = false
     @Published var statusWindowOpen = false
+    @Published var menuBarOpen = false
+    @Published private(set) var awaitingComposerAccess = false
+
+    // Only the explicit menu action can begin a request. Until access is
+    // granted the saved mode stays menu-only and no placement work starts.
+    enum ComposerRequest { case prompt, settings, enable, ignore }
+
+    func requestComposer(_ trusted: () -> Bool) -> ComposerRequest {
+        guard overview.mode == .menuBar, !overview.paused else { return .ignore }
+        if trusted() {
+            cancelComposerRequest()
+            return .enable
+        }
+        if awaitingComposerAccess { return .settings }
+        awaitingComposerAccess = true
+        return .prompt
+    }
+
+    func completeComposerRequestIfReady(_ trusted: () -> Bool) -> Bool {
+        guard awaitingComposerAccess, trusted() else { return false }
+        cancelComposerRequest()
+        return true
+    }
+
+    func cancelComposerRequest() {
+        if awaitingComposerAccess { awaitingComposerAccess = false }
+    }
+
     @Published private(set) var creditDetails = CreditDetails.idle
     @Published private(set) var creditDetailsExpanded = false
 
@@ -352,28 +394,40 @@ final class QuotaSetupPresentation: ObservableObject {
     }
 
     func observeCreditCount(_ count: Int?, now: Date = Date()) {
-        guard (count ?? 0) > 0 else { clearCreditDetails(); return }
-        guard let previous = detailCount else { return }
-        if count != previous {
-            if case .loading = creditDetails, let count, count > 0 {
+        if count == 0 { clearCreditDetails(); return }
+        if let count, let previous = detailCount, count != previous {
+            if case .loading = creditDetails {
                 // The detailed query publishes its new count immediately before its rows.
                 detailCount = count
             } else {
-                clearCreditDetails(collapse: (count ?? 0) == 0)
+                clearCreditDetails(collapse: false)
             }
         } else if case .loaded = creditDetails, now >= reuseUntil {
             clearCreditDetails(collapse: false)
+        } else if let count {
+            detailCount = count
         }
     }
 
+    var menuCreditCount: Int? {
+        if let count = overview.resetsAvailable { return count }
+        if case .loaded(let rows?) = creditDetails, !rows.isEmpty { return detailCount ?? rows.count }
+        return nil
+    }
+
+    var canReadMenuCredits: Bool {
+        !overview.windows.isEmpty && !overview.cached && overview.resetsAvailable != 0
+    }
+
     func prepareCreditDetails(now: Date = Date(), load: (UUID) -> Void) {
-        guard let count = overview.resetsAvailable, count > 0 else { return }
+        let count = overview.resetsAvailable
+        guard (count ?? 0) > 0 || (menuBarOpen && canReadMenuCredits) else { return }
         observeCreditCount(count, now: now)
         switch creditDetails {
         case .loading, .loaded: return
         case .idle, .failed:
             let id = UUID()
-            detailCount = count
+            if let count { detailCount = count }
             creditDetails = .loading(id)
             load(id)
         }
@@ -388,6 +442,7 @@ final class QuotaSetupPresentation: ObservableObject {
     func finishCreditDetails(_ id: UUID, result: CreditDetails, now: Date = Date()) {
         guard creditDetails == .loading(id) else { return }
         if case .loaded(let dates) = result {
+            if detailCount == nil, let dates, !dates.isEmpty { detailCount = dates.count }
             let firstExpiry = dates?.compactMap { $0.expiresAt }.min().map { Date(timeIntervalSince1970: TimeInterval($0)) }
             reuseUntil = min(now.addingTimeInterval(600), firstExpiry ?? .distantFuture)
         }
@@ -403,6 +458,7 @@ final class QuotaSetupPresentation: ObservableObject {
     private var trendAccount: String?
 
     func update(_ value: QuotaSetupOverview) {
+        if value.mode != .menuBar || value.paused { cancelComposerRequest() }
         observeCreditCount(value.resetsAvailable)
         guard overview != value else { return }
         if overview.status != value.status { openError = false }
@@ -454,7 +510,7 @@ final class QuotaSetupPresentation: ObservableObject {
 }
 
 enum QuotaSetupAction {
-    case prepareCreditDetails, toggleCreditDetails
+    case prepareCreditDetails, toggleCreditDetails, enableComposer, cancelComposer
     case refresh, authorize, openAccessibilitySettings, openCodex, preferences, repairSource, relocate, showStatus, displayMode(QuotaDisplayMode), resume
 }
 
@@ -478,6 +534,14 @@ private struct QuotaSetupView: View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, compact ? 12 : 20).padding(.vertical, compact ? 8 : 15)
             Divider()
+            if location == .menuBar && presentation.showInstallTip {
+                Label(t("点击菜单栏圆环查看额度。只有在输入框旁显示圆环时，才需要辅助功能权限。",
+                        "Click the menu bar ring to check quota. Only the composer ring needs Accessibility access."),
+                      systemImage: "menubar.rectangle")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                Divider()
+            }
             if firstRun {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(t("显示方式", "Show quota in")).font(.subheadline).foregroundStyle(.secondary)
@@ -600,17 +664,30 @@ private struct QuotaSetupView: View {
                 if !Task.isCancelled, presentation.statusWindowOpen, presentation.creditDetails == .idle { action(.prepareCreditDetails) }
             }
         } else {
-            HStack {
-                Label(t("可用重置次数", "Resets available"), systemImage: "arrow.counterclockwise.circle")
-                Spacer()
-                if let count = overview.resetsAvailable {
-                    Text(verbatim: t("\(count) 次", "\(count)")).monospacedDigit().fontWeight(.semibold)
-                } else {
-                    Text(overview.cached ? t("待更新", "Awaiting update") : t("未提供", "Not provided"))
-                        .foregroundStyle(.secondary)
+            let menu = location == .menuBar
+            let count = menu ? presentation.menuCreditCount : overview.resetsAvailable
+            let showDates = menu && count != 0 && (presentation.canReadMenuCredits || count != nil)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label(t("可用重置次数", "Resets available"), systemImage: "arrow.counterclockwise.circle")
+                    Spacer()
+                    if let count {
+                        Text(verbatim: t("\(count) 次", "\(count)")).monospacedDigit().fontWeight(.semibold)
+                    } else if !showDates {
+                        Text(overview.cached ? t("待更新", "Awaiting update") : t("未提供", "Not provided"))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if showDates {
+                    Divider()
+                    creditDates
                 }
             }
             .padding(13).background(surface, in: RoundedRectangle(cornerRadius: 11))
+            .task(id: menu && presentation.menuBarOpen && presentation.canReadMenuCredits && presentation.creditDetails == .idle) {
+                if !Task.isCancelled, menu, presentation.menuBarOpen, presentation.canReadMenuCredits,
+                   presentation.creditDetails == .idle { action(.prepareCreditDetails) }
+            }
         }
     }
 
@@ -618,7 +695,7 @@ private struct QuotaSetupView: View {
         switch presentation.creditDetails {
         case .idle, .loading:
             VStack(spacing: 6) {
-                ForEach(0..<min(overview.resetsAvailable ?? 0, 2), id: \.self) { _ in
+                ForEach(0..<min(overview.resetsAvailable ?? 1, 2), id: \.self) { _ in
                     HStack {
                         Capsule().frame(width: 87, height: 7)
                         Spacer()
@@ -658,7 +735,7 @@ private struct QuotaSetupView: View {
                             Spacer(minLength: 0)
                             Text(relative).font(.caption).foregroundStyle(.secondary)
                         }
-                        if let granted = credit.grantedAt {
+                        if location == .statusWindow, let granted = credit.grantedAt {
                             let date = Date(timeIntervalSince1970: TimeInterval(granted)).formatted(date: .abbreviated, time: .omitted)
                             Text(t("发放于 \(date)", "Granted \(date)")).font(.caption).foregroundStyle(.secondary)
                         }
@@ -693,8 +770,14 @@ private struct QuotaSetupView: View {
             if location != .menuBar, overview.checkingAccount {
                 Text(t("正在等所选 Codex CLI 返回当前账号的读数。", "Waiting for the selected Codex CLI to return quota for its current account."))
                     .font(.subheadline).foregroundStyle(.secondary)
-            } else if location != .menuBar, let detail = overview.quotaFailure {
+            } else if location != .menuBar || QuotaDistribution.current == .direct, let detail = overview.quotaFailure {
                 Text(detail).font(.subheadline).foregroundStyle(.secondary)
+            }
+            if overview.needsDesktopSignIn && (location != .statusWindow || overview.status != .openCodex) {
+                Button(t("打开 Codex", "Open Codex")) { action(.openCodex) }
+                if location != .statusWindow && presentation.openError {
+                    Text(t("请从「应用程序」打开 Codex。", "Open Codex from Applications.")).font(.caption)
+                }
             }
             if location != .menuBar, overview.canRepairSource {
                 Button(t("重新选择额度来源…", "Choose quota source…")) { action(.repairSource) }
@@ -866,7 +949,12 @@ private struct QuotaSetupView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            if let time = overview.updatedAt {
+            let waiting = location == .menuBar && presentation.awaitingComposerAccess
+            if waiting {
+                Label(t("等待辅助功能授权", "Access needed"), systemImage: "accessibility")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help(QuotaSetupStatus.permission.message(in: overview.language))
+            } else if let time = overview.updatedAt {
                 let prefix = overview.cached ? t("上次成功", "Last successful read") : t("更新于", "Updated")
                 Text("\(prefix) \(time.formatted(.dateTime.hour().minute().second()))")
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
@@ -916,8 +1004,20 @@ private struct QuotaSetupView: View {
                 .accessibilityLabel(t("偏好设置", "Settings"))
                 .help(t("偏好设置", "Settings"))
             } else {
+                if waiting {
+                    Button(t("取消", "Cancel")) { action(.cancelComposer) }
+                        .font(.caption).buttonStyle(.borderless)
+                    Button(t("前往设置", "Open Settings")) { action(.enableComposer) }
+                        .controlSize(.small).buttonStyle(.borderedProminent)
+                } else if location == .menuBar, overview.mode == .menuBar, !overview.paused,
+                          QuotaDistribution.current == .direct {
+                    Button(t("也在输入框旁显示…", "Show in Composer…")) { action(.enableComposer) }
+                        .font(.caption).controlSize(.small)
+                        .help(t("需要辅助功能权限来定位主输入框。授权后切回 Codex 即可。", "Uses Accessibility to locate the main composer. Return to Codex after granting access."))
+                }
                 Button(t("显示状态", "Show Status")) { action(.showStatus) }
                     .font(.caption).foregroundStyle(.secondary)
+                    .controlSize(waiting ? .small : .regular)
             }
         }
     }
@@ -1059,6 +1159,7 @@ final class QuotaOverviewPopover: NSObject, NSAnimationDelegate {
         if opening && !wasVisible { previousKeyWindow = NSApp.keyWindow }
         if opening || anchor?.window !== window { observeAnchor(window) }
         anchor = view
+        presentation.menuBarOpen = surface == .menuBar
         setContent(for: surface)
         prefersAbove = (preferredEdge == .maxY) != view.isFlipped
         layout(windowCount: windowCount)
@@ -1117,8 +1218,11 @@ final class QuotaOverviewPopover: NSObject, NSAnimationDelegate {
         let composer = location == .composer
         let idealHeight = windowCount == 0 ? (composer ? 192 : 220)
             : (composer ? 144 : 200) + 198 * min(2, windowCount)
+        let creditHeight = !composer && windowCount > 0 && (presentation.canReadMenuCredits || presentation.menuCreditCount != nil)
+            ? 44 * min(2, presentation.menuCreditCount ?? 2) : 0
         let width = min(composer ? 352 : 420, bounds.width)
-        let height = min(CGFloat(idealHeight), bounds.height)
+        let tipHeight = !composer && presentation.showInstallTip ? 54 : 0
+        let height = min(CGFloat(idealHeight + creditHeight + tipHeight), bounds.height)
         let above = bounds.maxY - target.maxY - gap
         let below = target.minY - bounds.minY - gap
         let preferred = prefersAbove ? above : below
@@ -1145,7 +1249,7 @@ final class QuotaOverviewPopover: NSObject, NSAnimationDelegate {
     }
 
     private func observeDismissal() {
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(foregroundChanged),
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(foregroundChanged(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
         let buttons: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         if let outside = NSEvent.addGlobalMonitorForEvents(matching: buttons, handler: { [weak self] event in
@@ -1181,7 +1285,14 @@ final class QuotaOverviewPopover: NSObject, NSAnimationDelegate {
         close()
     }
 
-    @objc private func foregroundChanged() { close() }
+    @objc private func foregroundChanged(_ notification: Notification) {
+        // Our own activation can arrive after the startup overview is on screen.
+        if let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           application.processIdentifier == getpid() {
+            return
+        }
+        close()
+    }
 
     func close() { dismiss(animate: false) }
 
@@ -1192,6 +1303,7 @@ final class QuotaOverviewPopover: NSObject, NSAnimationDelegate {
         clickMonitors.removeAll()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        presentation.menuBarOpen = false
         anchor = nil
         if animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.ignoresMouseEvents = true
@@ -1205,6 +1317,7 @@ final class QuotaOverviewPopover: NSObject, NSAnimationDelegate {
         let previous = previousKeyWindow
         previousKeyWindow = nil
         panel.orderOut(nil)
+        if presentation.showInstallTip { presentation.showInstallTip = false }
         if NSApp.isActive, NSApp.keyWindow == nil, let previous, previous.isVisible, previous.canBecomeKey {
             previous.makeKey()
         }

@@ -85,6 +85,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     private let check = NSButton()
     private let cliHelp = NSButton()
     private let install = NSButton()
+    private let privacySettings = NSButton()
     private let openIndicator = NSButton()
     private let cancelInstall = NSButton()
     private var firstOpenRequest: (app: URL, token: UUID, cancel: DispatchSemaphore)?
@@ -102,7 +103,13 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         window.isReleasedWhenClosed = false
         let title = NSTextField(labelWithString: language.text("Codex 额度圆环", "Codex Quota Overlay"))
         title.font = .systemFont(ofSize: 24, weight: .semibold)
-        let detail = NSTextField(wrappingLabelWithString: language.text("自签名 Beta · Apple 芯片 · macOS 13+ · 未公证\n\n安装到 ~/Applications，并设置当前用户登录启动。\n内置私有 Python。要在输入框旁显示圆环，请允许辅助功能。\n安装时会自动检查 Codex 登录状态。", "Self-signed Beta · Apple silicon · macOS 13+ · Not notarized\n\nInstalls in ~/Applications and starts at login. Python is included.\nAllow Accessibility access to place the indicator next to the Codex composer.\nSign-in is checked during installation."))
+        let instructions = installation.packagedDefaultSelection == .desktop
+            ? language.text("先在 Codex 桌面版登录，再点击安装。装好后可在菜单栏查看额度，也可以开启辅助功能，让圆环跟随输入框。",
+                            "Sign in to the Codex desktop app, then click Install. After setup, view quota in the menu bar or allow Accessibility to show the ring beside the composer.")
+            : language.text("升级会沿用当前额度来源和显示设置。", "The update uses your current quota source and display settings.")
+        let detail = NSTextField(wrappingLabelWithString: instructions + "\n\n" +
+            language.text("安装到 ~/Applications，登录时启动。自签名 Beta · Apple 芯片 · macOS 13+ · 未公证",
+                          "Installs in ~/Applications and starts at login. Self-signed Beta · Apple silicon · macOS 13+ · Not notarized"))
         detail.font = .systemFont(ofSize: 13)
         detail.textColor = .secondaryLabelColor
         options.title = language.text("其他安装方式", "Other installation options")
@@ -149,6 +156,10 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         openIndicator.bezelStyle = .rounded
         openIndicator.target = self
         openIndicator.action = #selector(openForApproval)
+        privacySettings.title = language.text("打开隐私与安全性", "Open Privacy & Security")
+        privacySettings.bezelStyle = .rounded
+        privacySettings.target = self
+        privacySettings.action = #selector(openPrivacySettings)
         cancelInstall.title = language.text("取消安装", "Cancel installation")
         cancelInstall.bezelStyle = .rounded
         cancelInstall.target = self
@@ -160,7 +171,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         sourceOptions.addArrangedSubview(advancedActions)
         options.state = initialSelection == nil ? .off : .on
         updateSourceControls()
-        let actions = NSStackView(views: [install, options, openIndicator, cancelInstall])
+        let actions = NSStackView(views: [install, options, openIndicator, privacySettings, cancelInstall])
         actions.spacing = 8
         showFirstOpenActions(false)
         let stack = NSStackView(views: [title, detail, actions, sourceOptions, statusScroll])
@@ -207,7 +218,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         sourceOptions.isHidden = options.state == .off
         if options.state == .off {
             install.title = installation.packagedDefaultSelection == .desktop
-                ? language.text("使用 Codex 桌面版安装", "Install with Codex Desktop")
+                ? language.text("安装额度圆环", "Install Quota Indicator")
                 : language.text("沿用现有配置升级", "Update using existing settings")
         } else {
             install.title = language.text("检查并安装", "Check and install")
@@ -256,6 +267,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         options.isHidden = visible
         sourceOptions.isHidden = visible || options.state == .off
         openIndicator.isHidden = !visible
+        privacySettings.isHidden = !visible
         cancelInstall.isHidden = !visible
     }
 
@@ -296,7 +308,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         guard !busy else { return }
         let selection = selectedSource
         setBusy(true)
-        showStatus(language.text("正在检查 Codex CLI、登录和应用签名…", "Checking the Codex CLI, sign-in, and app signature…"))
+        showStatus(language.text("正在检查登录状态并验证安装包…", "Checking sign-in and verifying the installation package…"))
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let result = Result { try installation.install(payload: payload, selection: selection, firstOpen: awaitFirstOpen) }
             DispatchQueue.main.async { [self] in
@@ -350,8 +362,8 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
     @objc private func openForApproval() {
         guard let request = firstOpenRequest, openIndicator.isEnabled else { return }
         openIndicator.isEnabled = false
-        showStatus(language.text("等待 macOS 确认首次打开。若系统提示无法验证，在核对来源后打开「系统设置 → 隐私与安全性」，查看是否有「仍要打开」。系统确认后，若此页仍在等待，请回到此处再点「打开额度圆环」完成本次安装确认。如系统提示已损坏或有害，请取消安装。",
-                                 "Waiting for macOS to confirm the first open. If macOS can’t verify the app, confirm its source, then check System Settings → Privacy & Security for Open Anyway. If this page still shows Waiting after system approval, return here and select Open quota indicator again to confirm this installation. Cancel the installation if macOS says the app is damaged or harmful."))
+        showStatus(language.text("正在等待 macOS 打开「Codex Quota Overlay」。如果提示无法验证开发者，请核对下载来源与校验值，点「打开隐私与安全性」，找到该圆环并选择「仍要打开」。若安装器仍在等待，请返回点「打开额度圆环」。若系统报告已损坏或含恶意软件，请取消安装。",
+                                 "Waiting for macOS to open Codex Quota Overlay. If the developer can’t be verified, check the download source and checksum. Choose Open Privacy & Security, find Codex Quota Overlay, and select Open Anyway. If setup is still waiting, return and click Open quota indicator. Cancel if macOS reports damage or malware."))
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.arguments = [QuotaFirstOpen.argument(for: request.token)]
         configuration.addsToRecentItems = false
@@ -361,6 +373,14 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
             guard let self, self.firstOpenRequest?.cancel === request.cancel else { return }
             self.openIndicator.isEnabled = true
+        }
+    }
+
+    @objc private func openPrivacySettings() {
+        let privacy = URL(string: "x-apple.systempreferences:com.apple.preference.security")!
+        if !NSWorkspace.shared.open(privacy) {
+            showStatus(language.text("请从苹果菜单打开「系统设置 → 隐私与安全性」，找到 Codex Quota Overlay 的首次打开提示。",
+                                     "Open System Settings from the Apple menu, choose Privacy & Security, and look for the first-open notice for Codex Quota Overlay."))
         }
     }
 

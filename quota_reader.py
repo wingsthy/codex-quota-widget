@@ -719,6 +719,7 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
     process, rpc = None, None
     active, next_read, next_connect, request_id, previous = True, 0, 0, 1, {}
     last_attempt, last_connect, failed = None, None, False
+    waiting_for_sign_in = False
     last_success_at = None
     last_success_login, request_login = None, None
     connection_login = None
@@ -837,6 +838,11 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
                     emit(feedback)
             if detail_id is not None and manual_id == detail_id and not failed:
                 next_read = min(next_read, earliest_refresh)
+            # A new saved login resolves an authentication failure. Keep the
+            # normal per-request cooldown and never shorten a rate-limit retry.
+            if waiting_for_sign_in and account_read_at is not None and observed_login is not None:
+                next_connect = account_read_at
+                waiting_for_sign_in = failed = False
             if account_read_at is not None and not failed:
                 next_read = account_read_at
                 next_reason = 'notification'
@@ -849,6 +855,7 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
                             credential_changed()
                         continue
                     stage = 'initialize'
+                    waiting_for_sign_in = False
                     last_connect = time.monotonic()
                     trace('connection-start')
                     connection_login = _credential_file_version()
@@ -1084,6 +1091,7 @@ def watch_limits(codex_path=None, timeout=4, interval=FOREGROUND_INTERVAL, backg
                     last_success_login = None
                 process, rpc = None, None
                 previous, failed = {}, True
+                waiting_for_sign_in = outcome == 'auth-unavailable' and not rate_limit_count
                 cadence = interval if active else background_interval
                 delay = retry_interval(cadence, background_interval, timeout_episode.count, rate_limit_count)
                 attempt_at = last_attempt if stage == 'read' else last_connect
