@@ -1595,7 +1595,8 @@ esac
         run(['/usr/bin/swiftc', 'QuotaLanguage.swift', 'InstallLifecycle.swift', 'QuotaCLISource.swift', 'PythonRuntime.swift',
              'packaging/InstallerCore.swift', str(source), '-o', str(probe)], cwd=project, check=True)
         safe_preferences = ['-quotaLanguage', 'english', '-quotaAlertsEnabled', 'NO',
-                            '-quotaLocalHistory', 'NO', '-quotaAutoCheckUpdates', 'NO']
+                            '-quotaLocalHistory', 'NO', '-quotaAutoCheckUpdates', 'NO',
+                            '-quotaUpdateFrequency', 'never']
         preferences = ['-quotaDisplayMode', 'menuBar', *safe_preferences]
         isolation = ['--startup-only'] if (args.startup_only or args.startup_receipt_retry
                                          or args.desktop_source_recovery or args.npm_cli_startup

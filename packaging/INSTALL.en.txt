@@ -8,11 +8,13 @@ First use
 If macOS cannot verify the developer
 Files ending in self-signed-beta.dmg are self-signed and not notarized. Verify the source and SHA-256, then read the “Can't Open” guide in “安装帮助 · Help” on the disk image.
 Confirm macOS prompts yourself. The waiting window closes when the installed copy starts (up to 2 minutes). If the app does not start, choose Try Again or open it from ~/Applications.
+For updates started from 1.6.115 or later, check Settings → About if the installer did not open. Only for an unverified self-signed Beta whose source and checksum you trust, look for Open Anyway beside the app in Privacy & Security. If the temporary image has ejected, download and verify the DMG manually before opening it.
 If macOS cannot verify the developer of a notarized download, or reports damage or malware, stop and contact the distributor.
 https://support.apple.com/en-us/102445
 
 Updates and removal
-Starting with 1.6.110, self-signed Betas in ~/Applications can use Settings → About → Check for updates → Download Update. After verification, choose Update and Open. Automatic checks only look for releases. macOS may still ask for confirmation.
+Starting with 1.6.114, self-signed Betas in ~/Applications check for updates and download and verify compatible packages in the background. New installations check daily. Upgrades preserve your previous choice. In Settings → About, choose Daily, Weekly, Monthly, or Never. Check for Updates also works with Never selected. Choose Update Now in the overview or About to restart the indicator. macOS may still ask for confirmation.
+When upgrading from 1.6.110–1.6.113, choose Download Update, then Update and Open.
 Stay on the same signing channel. If signing identities differ, keep the installed copy and do not replace it.
 Double-click the app in the new DMG. For an existing copy in ~/Applications, choose Update and Open. Your settings are kept. If replacement fails after quitting the old copy, or the new version exits during startup, the app tries to restore and reopen the previous version. Keep any backup shown in Finder until you confirm the running version.
 For a shared copy in /Applications, choose Show in Finder, quit the app, replace it in the same folder and reopen it. An older or identical DMG opens your installed copy. Keep the previous DMG for rollback.

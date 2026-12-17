@@ -9,7 +9,47 @@ struct FormatterTests {
         }
     }
 
+    static func testMenuWarning() {
+        let now = Date(timeIntervalSince1970: 1000)
+        func period(_ percent: Int, _ minutes: Int = 300, reset: Double = 2000) -> QuotaWindow {
+            QuotaWindow(bucket: "codex", label: nil, window_minutes: minutes, remaining_percent: percent, resets_at: reset)
+        }
+        var warning = MenuBarQuotaWarning()
+        func observe(_ windows: [QuotaWindow], _ uptime: Double, cached: Bool = false) -> Bool {
+            warning.observe(windows, now: now, uptime: uptime, cached: cached)
+        }
+        precondition(!observe([period(10)], 0), "Starting at a low percentage is not a crossing")
+        precondition(!observe([period(11), period(12, 10080)], 1))
+        precondition(observe([period(10), period(12, 10080)], 2))
+        precondition(warning.redIndices(at: 2) == IndexSet(integer: 0))
+        precondition(!observe([period(9), period(12, 10080)], 2.2))
+        precondition(observe([period(9), period(8, 10080)], 2.5), "A skipped threshold still counts")
+        precondition(warning.redIndices(at: 2.6) == IndexSet([0, 1]))
+        precondition(warning.redIndices(at: 3.2) == IndexSet(integer: 1))
+        precondition(warning.redIndices(at: 3.71).isEmpty)
+        precondition(!observe([period(0), period(7, 10080)], 4))
+        precondition(!observe([period(11)], 5))
+        precondition(!observe([period(10, reset: 3000)], 6), "A new cycle is not a crossing")
+        precondition(!observe([period(15)], 7))
+        precondition(!observe([period(9)], 8, cached: true))
+        precondition(!observe([period(9)], 9))
+        precondition(!observe([period(14)], 10))
+        precondition(observe([period(10)], 11))
+        precondition(!observe([period(11)], 11.1))
+        precondition(warning.redIndices(at: 11.1).isEmpty)
+        precondition(!observe([period(8, reset: 1000)], 12))
+        precondition(!observe([period(15)], 13))
+        precondition(!observe([period(0)], 14), "Zero stays red without scheduling a transient pulse")
+        let mixed = QuotaSnapshot(status: "ok", fetched_at: 1000, windows: [period(0), period(10, 10080)])
+        let entries = QuotaFormatter.entries(mixed, now: now)
+        let title = QuotaFormatter.menuBarTitle(entries)
+        precondition(title.string == "0% / 10%")
+        precondition(title.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .systemRed)
+        precondition(title.attribute(.foregroundColor, at: 5, effectiveRange: nil) as? NSColor == .white)
+    }
+
     static func main() {
+        testMenuWarning()
         let zone = TimeZone(secondsFromGMT: 8 * 3600)!
         let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080, remaining_percent: 54, resets_at: 86400)
         let other = QuotaWindow(bucket: "other", label: "Other", window_minutes: 300, remaining_percent: 80, resets_at: nil)
@@ -90,18 +130,23 @@ struct FormatterTests {
         let regularIcon = QuotaFormatter.menuBarIcon([])
         precondition(regularIcon?.isTemplate == true)
         precondition(QuotaFormatter.menuBarIcon(english) === regularIcon, "An expired window does not trigger a low-quota warning")
-        for percent in [100, 11, 10, 6, 0] {
+        for percent in [100, 11, 10, 6, 1, 0] {
             let low = QuotaDisplay(percentText: "\(percent)%", resetText: "", detailText: "", titleText: "", remainingPercent: percent)
             for entries in [[low], [low, ordered[0]], [ordered[0], low]] {
                 let icon = QuotaFormatter.menuBarIcon(entries)
                 precondition(icon != nil && (icon === regularIcon) == (percent > 10))
                 precondition(icon?.isTemplate == (percent > 10))
+                precondition(icon?.size == regularIcon?.size, "A low-quota icon must not move the percentage")
                 let title = QuotaFormatter.menuBarTitle(entries)
                 check(title.string, entries.map(\.percentText).joined(separator: " / "), "menu bar percentages")
                 let range = (title.string as NSString).range(of: low.percentText)
+                let pulse = QuotaFormatter.menuBarTitle(entries, redIndices: IndexSet(integer: entries.firstIndex(of: low)!))
                 for i in 0..<title.length {
                     let color = title.attribute(.foregroundColor, at: i, effectiveRange: nil) as? NSColor
-                    precondition(color == (percent <= 10 && NSLocationInRange(i, range) ? .systemRed : nil))
+                    let lowDigit = percent <= 10 && NSLocationInRange(i, range)
+                    precondition(color == (lowDigit ? (percent == 0 ? .systemRed : .white) : nil))
+                    let pulseColor = pulse.attribute(.foregroundColor, at: i, effectiveRange: nil) as? NSColor
+                    precondition(pulseColor == (lowDigit ? .systemRed : nil))
                     if NSLocationInRange(i, range) {
                         precondition(title.attribute(.font, at: i, effectiveRange: nil) as? NSFont == menuBarFont)
                     }

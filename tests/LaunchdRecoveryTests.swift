@@ -45,7 +45,8 @@ struct LaunchdRecoveryTests {
         }
 
         func displayArguments(mode: String = "menuBar") -> [String] {
-            let preferences = ["-quotaAlertsEnabled", "NO", "-quotaLocalHistory", "NO", "-quotaAutoCheckUpdates", "NO"]
+            let preferences = ["-quotaAlertsEnabled", "NO", "-quotaLocalHistory", "NO",
+                               "-quotaAutoCheckUpdates", "NO", "-quotaUpdateFrequency", "never"]
             guard startupOnly else { return ["-quotaDisplayMode", mode] + preferences }
             let until = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
             return ["-quotaDisplayMode", "composer", "-quotaPauseUntil", "<date>\(until)</date>"] + preferences

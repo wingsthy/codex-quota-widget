@@ -10,6 +10,28 @@ spec.loader.exec_module(export)
 
 
 class DiagnosticsExportTests(unittest.TestCase):
+    def test_restart_cache_status_contains_no_quota_or_identity(self):
+        record = export.sanitize({'type':'quota-overlay-event', 'event':'quota-status', 'state':'restored',
+                                  'remaining_percent':42, 'userId':'PRIVATE'})
+        self.assertNotIn('remaining_percent', record)
+        self.assertNotIn('userId', record)
+        self.assertIn('已恢复上次额度', next(export.text_event_lines([record], False)))
+        self.assertIn('Previous reading restored', next(export.text_event_lines([record], True)))
+
+    def test_slow_placement_summary_is_sanitized_and_localized(self):
+        event = {'type':'quota-overlay-event', 'event':'placement-gap', 'state':'realigned',
+                 'reason':'anchor-missing', 'attempt':3, 'episode_ms':2900, 'title':'PRIVATE', 'x':75}
+        record = export.sanitize(event)
+        self.assertIsNotNone(record)
+        self.assertNotIn('title', record)
+        self.assertNotIn('x', record)
+        self.assertNotIn('reason', export.sanitize(dict(event, reason='PRIVATE')))
+        for english, expected in [(False, '重新对齐'), (True, 'Realigned')]:
+            line = next(export.text_event_lines([record], english))
+            self.assertIn(expected, line)
+            self.assertIn('2900 ms', line)
+            self.assertIn('3', line)
+
     def test_export_drops_private_fields_and_raw_debug(self):
         event = {'type': 'quota-overlay-event', 'event': 'timeout-source', 'select_ms': '4000',
                  'stage': 'read', 'source_hint': 'no-stdout-reply', 'server_running': 'true',

@@ -271,6 +271,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     private var composerTrackingEnabled: Bool { displayMode.showsComposer && displayPause == .none }
     private var statusItem: NSStatusItem?
     private var statusItemSpokenReading: String?
+    private var menuWarning = MenuBarQuotaWarning()
     private var manualRelocation = QuotaManualRelocation()
     private struct RelocationVisibility {
         let request: UUID
@@ -307,11 +308,13 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         if !self.preview { self.quotaHistory.maintain(at: Date().timeIntervalSince1970) }
         if case .accountChanged = value {
             self.periodSelection.reset()
+            self.menuWarning = MenuBarQuotaWarning()
             self.overviewPresentation.clearCreditDetails()
         }
         if case .failure(false, _, _) = value { self.overviewPresentation.clearCreditDetails() }
         if case .snapshot(let snapshot) = value {
-            self.overviewPresentation.observeCreditCount(snapshot.reset_credits_available)
+            self.overviewPresentation.observeCreditCount(snapshot.reset_credits_available,
+                sampledAt: Date(timeIntervalSince1970: snapshot.fetched_at))
             self.sourceRepairMessage = nil
             self.overviewPresentation.showSourceRepair(nil, busy: false)
             self.overviewPresentation.retainTrends(for: snapshot, now: Date())
@@ -418,6 +421,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     private var provisionalEpoch = UUID()
     private var recoverySchedule = PlacementRecoverySchedule()
     private var lastPresentation = ""
+    private var placementGap = PlacementGapMonitor()
     private let recoveryCapture = PlacementRecoveryCapture(deadline: DiagnosticConfiguration.current.placementRecoveryDeadline)
     private var recoveryTraceSession: PlacementRecoveryCapture.Session?
     private var recoveryTraceStart: TimeInterval?
@@ -518,7 +522,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         var updated = requested
         guard updated != preferences else { return }
         let previousSizes = view.fittingSizes
-        let beginAutomaticUpdates = updated.autoCheckUpdates && !preferences.autoCheckUpdates
+        let changeUpdateFrequency = updated.updateFrequency != preferences.updateFrequency
         let changeAlerts = updated.alerts != preferences.alerts
         let enableAlerts = updated.alerts.enabled && !preferences.alerts.enabled
         let changeHistory = updated.historyEnabled != preferences.historyEnabled
@@ -534,7 +538,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         view.compactDates = updated.compactDates
         view.language = updated.language
         preferencesWindow?.update(preferences: updated, mode: displayMode)
-        if beginAutomaticUpdates && !preview { updates.check(ifDue: true) }
+        if changeUpdateFrequency && !preview { updates.setFrequency(updated.updateFrequency) }
         if changeAlerts && !preview {
             quotaAlerts.configure(updated.alerts, activatedAt: updated.alertActivation, requestPermission: enableAlerts)
         }
@@ -713,6 +717,15 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             quotaAlerts.configure(preferences.alerts, activatedAt: preferences.alertActivation)
             quotaHistory.configure(enabled: preferences.historyEnabled)
             quotaHistory.maintain(at: Date().timeIntervalSince1970)
+            updates.onReadyChange = { [weak self] version, installing in
+                self?.overviewPresentation.readyUpdate = version
+                self?.overviewPresentation.installingUpdate = installing
+            }
+            updates.onInstallFailure = { [weak self] in
+                self?.openPreferences()
+                self?.preferencesWindow?.showUpdateDetails()
+            }
+            updates.setFrequency(preferences.updateFrequency)
         }
         quotaFeed.start(active: targetIsFrontmost())
         foregroundChanged()
@@ -816,6 +829,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         case .prepareCreditDetails: overviewPresentation.prepareCreditDetails(load: loadCreditDetails)
         case .toggleCreditDetails: overviewPresentation.toggleCreditDetails(load: loadCreditDetails)
         case .refresh: startManualRefresh(showOnPill: false)
+        case .installUpdate: updates.installNow()
         case .authorize: requestPlacementPermission()
         case .openAccessibilitySettings: openAccessibilitySettings()
         case .openCodex: openCodexForSetup()
@@ -840,20 +854,36 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func currentOverview() -> QuotaOverviewPopover {
+        if let overviewPopover { return overviewPopover }
+        let popover = QuotaOverviewPopover(presentation: overviewPresentation) { [weak self] in
+            self?.performOverviewAction($0)
+        }
+        overviewPopover = popover
+        return popover
+    }
+
+    @objc(mouseEntered:) private func prepareFirstMenu(_ event: NSEvent) {
+        guard let button = statusItem?.button, let area = event.trackingArea,
+              button.trackingAreas.contains(where: { $0 === area }) else { return }
+        button.removeTrackingArea(area)
+        guard overviewPopover == nil else { return }
+        updateSetup(showing: true)
+        currentOverview().prepareMenu(for: button)
+    }
+
+    // A matching exit may already be queued when the one-shot area is removed.
+    @objc(mouseExited:) private func menuTrackingEnded(_ event: NSEvent) {}
+
     func toggleQuotaOverview(relativeTo anchor: NSView) {
         guard anchor.window != nil else { return }
         if overviewPopover?.closeIfShown(relativeTo: anchor) == true { return }
         completeComposerRequest()
-        if overviewPopover == nil {
-            overviewPopover = QuotaOverviewPopover(presentation: overviewPresentation) { [weak self] in
-                self?.performOverviewAction($0)
-            }
-        }
         updateSetup(showing: true)
         let above = anchor === view
         let edge: NSRectEdge = above == anchor.isFlipped ? .minY : .maxY
-        overviewPopover?.show(relativeTo: anchor, preferredEdge: edge,
-                              windowCount: overviewPresentation.overview.windows.count)
+        currentOverview().show(relativeTo: anchor, preferredEdge: edge,
+                               windowCount: overviewPresentation.overview.windows.count)
     }
 
     @objc private func openMenuBarOverview(_ sender: NSStatusBarButton) {
@@ -875,6 +905,10 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                 button?.target = self
                 button?.action = #selector(openMenuBarOverview(_:))
                 button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+                if overviewPopover == nil {
+                    button?.addTrackingArea(NSTrackingArea(rect: .zero,
+                        options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+                }
                 button?.setAccessibilityLabel(preferences.language.text("Codex 额度", "Codex quota"))
                 statusItem = item
             }
@@ -884,6 +918,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
             statusItemSpokenReading = nil
+            menuWarning = MenuBarQuotaWarning()
         }
     }
 
@@ -892,7 +927,8 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         let apiKey = quotaReading.failure == .apiKey
         let icon = QuotaFormatter.menuBarIcon(apiKey ? [] : view.entries)
         if button.image !== icon { button.image = icon }
-        let title = apiKey ? NSAttributedString(string: "API Key") : QuotaFormatter.menuBarTitle(view.entries)
+        let red = menuWarning.redIndices(at: ProcessInfo.processInfo.systemUptime)
+        let title = apiKey ? NSAttributedString(string: "API Key") : QuotaFormatter.menuBarTitle(view.entries, redIndices: red)
         if !button.attributedTitle.isEqual(to: title) { button.attributedTitle = title }
         if statusItemSpokenReading != view.quotaLabel {
             statusItemSpokenReading = view.quotaLabel
@@ -976,6 +1012,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             cancelProvisionalPlacement()
             cancelPlacementRetry(traceReason: "display-mode")
             placementStatus = nil
+            placementGap.reset()
             manualRelocation.reset()
             pendingRelocationVisibility = nil
             overviewPresentation.relocation = nil
@@ -1120,6 +1157,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             trusted: automaticPlacementEnabled, codexActive: setupCodexIsActive,
             aligned: confirmedComposerVisible,
             obstructed: placementStatus == .obstructed, snapshot: snapshot, cached: cached,
+            lastResetCount: cached ? quotaReading.snapshot?.reset_credits_available : nil,
             quotaFailure: failure, apiKeyBilling: quotaReading.failure == .apiKey,
             canRepairSource: installedForSourceRepair &&
                 (quotaReading.failure == .cliMissing || quotaReading.failure == .cliLaunch),
@@ -1390,6 +1428,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             return
         }
         guard let app = frontmostTarget("lookup-entry") else {
+            placementGap.reset()
             finishRelocation(.interrupted)
             if let traceAttempt { traceRecovery("skipped", "attempt=\(traceAttempt) reason=not-frontmost") }
             horizontalTracking.cancel()
@@ -1397,6 +1436,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             return
         }
         guard automaticPlacementEnabled else {
+            placementGap.reset()
             if observingPID != nil {
                 windowGeneration &+= 1
                 requireApplicationWindow = true
@@ -1452,6 +1492,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             if manual, case .retainingAlignment? = lookup { location = .mainIndicatorUnavailable }
             else { location = lookup }
             let recoveryFields = capture != nil && runLookup ? locator.recoveryTraceFields(startedAt: beganAt) : nil
+            let rejection = runLookup ? locator.placementRejection : nil
             let nativeAnchor = locator.hasVisibleTrackingAnchor
             let windowSource = runLookup ? locator.windowReadSource : "none"
             let ring = runLookup ? locator.ringSample.flatMap { $0.at >= beganAt ? $0 : nil } : nil
@@ -1570,6 +1611,17 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                         self.applyPlacement(location, mayDeferRetainedMovement: mayDeferRetainedMovement)
                     })
                     self.backgroundVisibility?.remember(backgroundAnchor)
+                    switch location {
+                    case .indicatorUnavailable, .mainIndicatorUnavailable:
+                        self.placementGap.miss(at: deliveredAt, reason: rejection,
+                            retry: reason == "recovery" || reason == "anchor-watch",
+                            durationMS: Int((deliveredAt - queuedAt) * 1000))
+                    case .aligned, .retainingAlignment:
+                        if let summary = self.placementGap.check(at: deliveredAt, realigned: true) {
+                            self.placementLog.notice(summary)
+                        }
+                    default: self.placementGap.reset()
+                    }
                     switch location {
                     case .aligned: outcome = "aligned"
                     case .retainingAlignment: outcome = "retained"
@@ -1828,11 +1880,11 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func foregroundChanged() {
+        placementGap.reset()
         defer {
             updateSetup()
             publishLaunchStatus()
         }
-        if preferences.autoCheckUpdates && !preview { updates.check(ifDue: true) }
         if case .until(let date) = displayPause, date <= Date() { setDisplayPause(.none) }
         guard composerTrackingEnabled else {
             setupCodexIsActive = targetIsFrontmost()
@@ -1873,8 +1925,15 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     }
 
     private func tick() {
+        if placementGap.isTracking, setupCodexIsActive,
+           let summary = placementGap.check(at: ProcessInfo.processInfo.systemUptime) {
+            placementLog.notice(summary)
+        }
         guard overviewPopover?.isShown == true ||
-            (composerTrackingEnabled && (targetIsFrontmost() || backgroundVisibility?.isShowing == true)) else { return }
+            (composerTrackingEnabled && (targetIsFrontmost() || backgroundVisibility?.isShowing == true)) else {
+            if setupWindow?.window?.isVisible == true { updateSetup() }
+            return
+        }
         render()
     }
 
@@ -1973,6 +2032,13 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                 displayCache.entries(data, now: now, dateStyle: preferences.dateStyle, language: language)
             })
             let indices = periodSelection.indices(for: data.windows, policy: preferences.policy, now: now)
+            if statusItem != nil, menuWarning.observe(indices.map { data.windows[$0] }, now: now,
+                                                       uptime: ProcessInfo.processInfo.systemUptime, cached: cached) {
+                // Only restore the title color. Never query quota or reposition the composer.
+                DispatchQueue.main.asyncAfter(deadline: .now() + MenuBarQuotaWarning.duration) { [weak self] in
+                    self?.updateMenuBarReading()
+                }
+            }
             let selected = indices.isEmpty && preferences.policy == .fiveHour
                 ? [QuotaFormatter.missingFiveHour(in: language)] : indices.map { display.entries[$0] }
             measureMainStep(display.reused ? "render.assign.cached-format" : "render.assign.new-format", {
@@ -1994,6 +2060,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
                 view.setAccessibilityHelp(status + language.text("。", ". ") + help)
             })
         } else {
+            menuWarning = MenuBarQuotaWarning()
             measureMainStep("render.entries", { view.entries = [] })
             view.cachedReading = false
             if quotaReading.snapshot == nil { periodSelection.reset() }

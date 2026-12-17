@@ -39,7 +39,9 @@ struct QuotaSetupTests {
         model.collapseCreditDetails()
         model.toggleCreditDetails(load: load)
         precondition(reads.count == 1 && model.creditDetails == .loaded(rows([nearExpiry, later])))
-        model.prepareCreditDetails(now: Date(timeIntervalSince1970: TimeInterval(nearExpiry)), load: load)
+        model.observeCreditCount(nil, now: Date(timeIntervalSince1970: TimeInterval(nearExpiry)))
+        precondition(model.creditDetails == .loaded(rows([later])) && model.creditCount == 1)
+        model.prepareCreditDetails(now: now.addingTimeInterval(600), load: load)
         precondition(reads.count == 2)
         model.clearCreditDetails()
         model.finishCreditDetails(reads[1], result: .loaded(rows([later])), now: now)
@@ -72,12 +74,118 @@ struct QuotaSetupTests {
         precondition(reads.count == 6)
         model.finishCreditDetails(reads[5], result: .loaded(rows([nearExpiry, later])), now: now)
         model.update(overview(cached: true))
-        precondition(model.menuCreditCount == 2 && !model.canReadMenuCredits)
+        precondition(model.creditCount == 2 && !model.canReadCredits)
         model.update(overview(cached: false))
         model.prepareCreditDetails(load: load)
         precondition(reads.count == 6)
         model.observeCreditCount(0)
-        precondition(model.creditDetails == .idle && model.menuCreditCount == nil)
+        precondition(model.creditDetails == .idle && model.creditCount == nil)
+    }
+
+    private static func testCreditTimeoutRecovery() {
+        let model = QuotaSetupPresentation()
+        model.menuBarOpen = true
+        let now = Date()
+        let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080,
+                               remaining_percent: 63, resets_at: now.timeIntervalSince1970 + 3600)
+        func update(cached: Bool, count: Int?) {
+            let data = QuotaSnapshot(status: "ok", fetched_at: now.timeIntervalSince1970, windows: [week],
+                                     reset_credits_available: cached ? nil : count)
+            model.update(QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                snapshot: data, cached: cached, lastResetCount: cached ? count : nil,
+                retryAt: cached ? now.addingTimeInterval(235) : nil, language: .english))
+        }
+        var reads: [UUID] = []
+        func load(_ id: UUID) { reads.append(id) }
+        update(cached: false, count: 2)
+        model.prepareCreditDetails(load: load)
+        model.finishCreditDetails(reads[0], result: .failed)
+        update(cached: true, count: 2)
+        precondition(model.overview.resetsAvailable == nil && model.lastKnownResets == 2)
+        model.prepareCreditDetails(load: load)
+        precondition(reads.count == 1 && !model.hasCreditDates)
+        update(cached: false, count: 2)
+        precondition(model.creditDetails == .idle && model.lastKnownResets == nil)
+        model.prepareCreditDetails(load: load)
+        model.prepareCreditDetails(load: load)
+        precondition(reads.count == 2)
+        let expiry = Int(now.timeIntervalSince1970) + 60
+        model.finishCreditDetails(reads[1], result: .loaded([QuotaResetCredit(expiresAt: expiry)]), now: now)
+        update(cached: true, count: 2)
+        precondition(model.hasCreditDates && model.lastKnownResets == 2)
+        model.observeCreditCount(nil, now: now.addingTimeInterval(61))
+        precondition(!model.hasCreditDates)
+        model.clearCreditDetails()
+        update(cached: true, count: nil)
+        precondition(model.lastKnownResets == nil && model.overview.creditRetryLabel.hasPrefix("Retry around "))
+        update(cached: false, count: 0)
+        precondition(model.creditCount == 0 && model.lastKnownResets == nil)
+    }
+
+    private static func testCreditRetriesAndIndependentExpiry() {
+        let model = QuotaSetupPresentation()
+        let now = Date()
+        let expiry = Int(now.timeIntervalSince1970) + 90
+        let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080,
+                               remaining_percent: 50, resets_at: now.timeIntervalSince1970 + 3600)
+        func show(_ count: Int?, cached: Bool = false, at seconds: Double = 0) {
+            let date = now.addingTimeInterval(seconds)
+            let data = QuotaSnapshot(status: "ok", fetched_at: date.timeIntervalSince1970,
+                                     windows: [week], reset_credits_available: cached ? nil : count)
+            model.update(QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                snapshot: data, cached: cached, lastResetCount: cached ? count : nil), now: date)
+        }
+        var ids: [UUID] = []
+        func load(_ id: UUID) { ids.append(id) }
+        model.menuBarOpen = true
+        show(2)
+        model.prepareCreditDetails(now: now, load: load)
+        model.finishCreditDetails(ids[0], result: .failed, now: now)
+        show(2, at: 5)
+        precondition(model.creditDetails == .failed)
+        show(2, at: 30)
+        precondition(model.creditDetails == .idle)
+        model.prepareCreditDetails(now: now.addingTimeInterval(30), load: load)
+        model.finishCreditDetails(ids[1], result: .loaded(nil), now: now.addingTimeInterval(30))
+        show(2, at: 89)
+        precondition(model.creditDetails == .loaded(nil))
+        show(2, at: 90)
+        precondition(model.creditDetails == .idle)
+        model.prepareCreditDetails(now: now.addingTimeInterval(90), load: load)
+        let later = QuotaResetCredit(expiresAt: expiry + 3600)
+        model.finishCreditDetails(ids[2], result: .loaded([QuotaResetCredit(expiresAt: expiry + 10), later]),
+                                  now: now.addingTimeInterval(90))
+        show(nil, at: 91)
+        model.menuBarOpen = false
+        model.statusWindowOpen = true
+        model.toggleCreditDetails(load: load)
+        precondition(model.creditDetailsExpanded && model.creditCount == 2 && ids.count == 3)
+        show(2, cached: true, at: 101)
+        precondition(model.lastKnownResets == 1 && model.creditDetails == .loaded([later]))
+        show(1, at: 120)
+        precondition(model.creditCount == 1 && model.creditDetails == .loaded([later]))
+        show(0, at: 150)
+        precondition(model.creditCount == 0 && !model.hasCreditDates && !model.creditDetailsExpanded)
+
+        // An empty server reply is short-lived. A last row expiring locally
+        // must not revive the old snapshot's count after that same interval.
+        show(1, at: 160)
+        let previous = model.overview
+        model.prepareCreditDetails(now: now.addingTimeInterval(160), load: load)
+        model.finishCreditDetails(ids[3], result: .loaded([]), now: now.addingTimeInterval(160))
+        model.update(previous, now: now.addingTimeInterval(219))
+        precondition(model.creditCount == 1 && model.creditDetails == .loaded([]))
+        model.update(previous, now: now.addingTimeInterval(220))
+        precondition(model.creditDetails == .idle)
+        model.prepareCreditDetails(now: now.addingTimeInterval(220), load: load)
+        model.finishCreditDetails(ids[4], result: .loaded([QuotaResetCredit(expiresAt: expiry + 140)]),
+                                  now: now.addingTimeInterval(220))
+        model.update(previous, now: now.addingTimeInterval(231))
+        precondition(model.creditCount == 0)
+        model.update(previous, now: now.addingTimeInterval(292))
+        precondition(model.creditCount == 0 && !model.canReadCredits)
+        show(1, at: 300)
+        precondition(model.creditCount == 1 && model.canReadCredits)
     }
 
     private static func testGatewayUsage() throws {
@@ -124,6 +232,8 @@ struct QuotaSetupTests {
         precondition(status() == .ready)
         testQuotaOverview()
         testCreditDetailsReuse()
+        testCreditTimeoutRecovery()
+        testCreditRetriesAndIndependentExpiry()
         try testGatewayUsage()
         testRecoveryControls()
         testInstallationMessages()

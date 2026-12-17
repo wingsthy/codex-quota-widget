@@ -24,7 +24,7 @@ struct QuotaPreferences: Equatable {
     var dateStyle: QuotaDateStyle = .monthFirst
     var compactDates = false
     var language: QuotaLanguage = .system
-    var autoCheckUpdates = false
+    var updateFrequency: QuotaUpdateFrequency
     var alerts = QuotaAlertOptions()
     var alertActivation: Date?
     var historyEnabled = false
@@ -34,7 +34,13 @@ struct QuotaPreferences: Equatable {
         dateStyle = defaults.string(forKey: "quotaResetDateStyle").flatMap(QuotaDateStyle.init(rawValue:)) ?? .monthFirst
         compactDates = defaults.bool(forKey: "quotaCompactDates")
         language = defaults.string(forKey: "quotaLanguage").flatMap(QuotaLanguage.init(rawValue:)) ?? .system
-        autoCheckUpdates = defaults.bool(forKey: "quotaAutoCheckUpdates")
+        if let saved = defaults.string(forKey: "quotaUpdateFrequency").flatMap(QuotaUpdateFrequency.init(rawValue:)) {
+            updateFrequency = saved
+        } else {
+            let enabled = (defaults.object(forKey: "quotaAutoCheckUpdates") as? Bool) ??
+                (QuotaDistribution.current == .direct && QuotaUpdates.bundledHelper != nil)
+            updateFrequency = enabled ? .daily : .never
+        }
         alerts.enabled = defaults.bool(forKey: "quotaAlertsEnabled")
         if let thresholds = defaults.array(forKey: "quotaAlertThresholds") as? [Int] {
             alerts.thresholds = Set(thresholds.compactMap(QuotaThreshold.init(rawValue:)))
@@ -49,7 +55,9 @@ struct QuotaPreferences: Equatable {
         defaults.set(dateStyle.rawValue, forKey: "quotaResetDateStyle")
         defaults.set(compactDates, forKey: "quotaCompactDates")
         defaults.set(language.rawValue, forKey: "quotaLanguage")
-        defaults.set(autoCheckUpdates, forKey: "quotaAutoCheckUpdates")
+        defaults.set(updateFrequency.rawValue, forKey: "quotaUpdateFrequency")
+        // Older builds only understand the switch when rolling back.
+        defaults.set(updateFrequency != .never, forKey: "quotaAutoCheckUpdates")
         defaults.set(alerts.enabled, forKey: "quotaAlertsEnabled")
         defaults.set(alerts.thresholds.map(\.rawValue).sorted(), forKey: "quotaAlertThresholds")
         defaults.set(alerts.cycleReset, forKey: "quotaAlertCycleReset")

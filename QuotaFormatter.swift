@@ -157,7 +157,7 @@ struct QuotaDisplay: Equatable {
     var compactResetText: String? = nil
 
     var compactAmount: String { percentText.isEmpty ? (compactResetText ?? resetText) : percentText }
-    var isLowInMenuBar: Bool { remainingPercent.map { $0 <= 10 } ?? false }
+    var isLowInMenuBar: Bool { remainingPercent.map { $0 <= MenuBarQuotaWarning.threshold } ?? false }
     var labeledPercent: String { periodText.isEmpty ? compactAmount : "\(periodText) \(compactAmount)" }
 }
 
@@ -254,12 +254,50 @@ struct QuotaDisplayCache {
     }
 }
 
+// Match the same quota cycle even when a dual-period selection changes order.
+// A repaint can carry an existing pulse forward, but cannot extend it.
+struct MenuBarQuotaWarning {
+    static let threshold = 10
+    static let duration: TimeInterval = 1.2
+
+    private var previous: [QuotaWindow] = []
+    private var deadlines: [Int: TimeInterval] = [:]
+
+    mutating func observe(_ windows: [QuotaWindow], now: Date, uptime: TimeInterval, cached: Bool) -> Bool {
+        var next: [Int: TimeInterval] = [:]
+        var started = false
+        for (index, window) in windows.enumerated() {
+            guard let percent = window.displayState(at: now).remainingPercent, percent > 0, percent <= Self.threshold,
+                  let prior = previous.firstIndex(where: {
+                      $0.bucket == window.bucket && $0.window_minutes == window.window_minutes &&
+                      $0.resets_at == window.resets_at
+                  }) else { continue }
+            if let deadline = deadlines[prior], deadline > uptime {
+                next[index] = deadline
+            } else if !cached, let old = previous[prior].displayState(at: now).remainingPercent, old > Self.threshold {
+                next[index] = uptime + Self.duration
+                started = true
+            }
+        }
+        previous = windows
+        deadlines = next
+        return started
+    }
+
+    func redIndices(at uptime: TimeInterval) -> IndexSet {
+        IndexSet(deadlines.compactMap { $0.value > uptime ? $0.key : nil })
+    }
+}
+
 enum QuotaFormatter {
     private static let menuBarPercentFont = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
     private static let menuBarGauge = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: nil)
     private static let lowMenuBarGauge: NSImage? = {
-        let image = menuBarGauge?.withSymbolConfiguration(.init(paletteColors: [.systemRed]))
-        image?.isTemplate = false
+        let style = NSImage.SymbolConfiguration(pointSize: 14, weight: .bold)
+            .applying(.init(paletteColors: [.systemRed]))
+        guard let gauge = menuBarGauge, let image = gauge.withSymbolConfiguration(style) else { return nil }
+        image.size = gauge.size
+        image.isTemplate = false
         return image
     }()
 
@@ -273,15 +311,18 @@ enum QuotaFormatter {
         entries.contains(where: \.isLowInMenuBar) ? lowMenuBarGauge : menuBarGauge
     }
 
-    static func menuBarTitle(_ entries: [QuotaDisplay]) -> NSAttributedString {
+    static func menuBarTitle(_ entries: [QuotaDisplay], redIndices: IndexSet = []) -> NSAttributedString {
         guard !entries.isEmpty else { return NSAttributedString(string: "—") }
         let title = NSMutableAttributedString(string: "")
-        for entry in entries {
+        for (index, entry) in entries.enumerated() {
             if title.length > 0 { title.append(NSAttributedString(string: " / ")) }
             var attributes: [NSAttributedString.Key: Any] = [:]
             if entry.remainingPercent != nil {
                 attributes[.font] = menuBarPercentFont
-                if entry.isLowInMenuBar { attributes[.foregroundColor] = NSColor.systemRed }
+                if entry.isLowInMenuBar {
+                    let red = entry.remainingPercent == 0 || redIndices.contains(index)
+                    attributes[.foregroundColor] = red ? NSColor.systemRed : NSColor.white
+                }
             }
             title.append(NSAttributedString(string: entry.compactAmount, attributes: attributes))
         }

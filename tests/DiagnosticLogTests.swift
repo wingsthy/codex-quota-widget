@@ -2,7 +2,36 @@ import Foundation
 
 @main
 struct DiagnosticLogTests {
+    static func testPlacementGap() {
+        var gap = PlacementGapMonitor()
+        gap.miss(at: 10, reason: .editorMissing, retry: false, durationMS: 42)
+        precondition(gap.check(at: 12) == nil)
+        precondition(gap.check(at: 12, realigned: true) == nil)
+        precondition(gap.check(at: 13) == nil)
+        gap.miss(at: 20, reason: .axInterrupted, retry: false, durationMS: 24)
+        gap.miss(at: 21, reason: .anchorMissing, retry: true, durationMS: 97)
+        let first = PublicDiagnosticEvent.from(gap.check(at: 22.5)! + " title=PRIVATE x=10")!
+        precondition(first["state"] == "missing" && first["episode_ms"] == "2500")
+        precondition(first["reason"] == "anchor-missing" && first["attempt"] == "1")
+        precondition(first["count"] == "2" && first["duration_max_ms"] == "97" && first["title"] == nil && first["x"] == nil)
+        precondition(gap.check(at: 27) == nil)
+        let end = PublicDiagnosticEvent.from(gap.check(at: 28, realigned: true)!)!
+        precondition(end["state"] == "realigned" && end["episode_ms"] == "8000")
+        for reason in [PlacementRejection.sidebarCovered, .menuCovered, .noFreeGap] {
+            gap.miss(at: 30, reason: .editorMissing, retry: false, durationMS: 1)
+            gap.miss(at: 31, reason: reason, retry: true, durationMS: 2)
+            precondition(gap.check(at: 35) == nil)
+        }
+        gap.miss(at: 40, reason: nil, retry: false, durationMS: 1)
+        gap.reset()
+        precondition(gap.check(at: 60, realigned: true) == nil)
+        gap.miss(at: 70, reason: nil, retry: false, durationMS: 1)
+        precondition(gap.check(at: 72.01, realigned: true) != nil)
+        precondition(gap.check(at: 80) == nil)
+    }
+
     static func main() throws {
+        testPlacementGap()
         let config = DiagnosticConfiguration(values: ["level": "debug", "debugMinutes": 1], uptime: 100)
         precondition(config.debugEnabled(at: 159))
         precondition(!config.debugEnabled(at: 160))
@@ -56,7 +85,10 @@ struct DiagnosticLogTests {
         precondition(backoff?["event"] == "quota-backoff" && backoff?["state"] == "rate-limited")
         precondition(backoff?["backoff_ms"] == "60000" && backoff?["request_id"] == nil && backoff?["body"] == nil)
         precondition(PublicDiagnosticEvent.from("Quota trace: event=retry-scheduled outcome=timeout") == nil)
-        let cadence = PublicDiagnosticEvent.from("Quota connection started: foreground_interval_s=30 background_interval_s=60 request_timeout_s=4")
+        precondition(PublicDiagnosticEvent.from("Quota restart cache restored")?["state"] == "restored")
+        precondition(PublicDiagnosticEvent.from("Quota restart cache restored PRIVATE") == nil)
+        let cadence = PublicDiagnosticEvent.from("Quota connection started: foreground_interval_s=30 background_interval_s=60 request_timeout_s=6 first_read_timeout_s=10")
+        precondition(cadence?["first_read_timeout_s"] == "10" && cadence?["request_timeout_s"] == "6")
         precondition(cadence?["foreground_interval_s"] == "30" && cadence?["background_interval_s"] == "60")
         precondition(PublicDiagnosticEvent.from("Overlay placement: aligned")?["state"] == "aligned")
         precondition(PublicDiagnosticEvent.from("Overlay placement reason: no-free-gap")?["state"] == "no-free-gap")

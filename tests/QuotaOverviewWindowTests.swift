@@ -198,8 +198,12 @@ struct QuotaOverviewWindowTests {
         defer { NSStatusBar.system.removeStatusItem(statusItem) }
         guard let button = statusItem.button else { fail("The menu bar fixture must have a button") }
         button.title = "Quota Test"
-        waitUntil("The menu bar button must be attached to a window") { button.window != nil }
+        waitForMenuButton(button)
+        let normalFeedback = (button.cell as? NSButtonCell)?.showsStateBy
         checkEscape(from: button, on: .minY, named: "menu bar")
+        require(!button.isHighlighted && button.state == .off, "Escape must clear menu button selection")
+        require((button.cell as? NSButtonCell)?.showsStateBy == normalFeedback,
+                "After dismissal, right-clicks should use the original button feedback")
         let action = StatusButtonAction(overview)
         button.target = action
         button.action = #selector(StatusButtonAction.press(_:))
@@ -207,7 +211,10 @@ struct QuotaOverviewWindowTests {
             button.performClick(nil)
             require(overview.isShown, "First menu bar press must open")
             guard let menuPanel = app.keyWindow else { fail("The menu overview must own its key window") }
-            waitUntil("The menu overview must finish revealing its content") { menuPanel.alphaValue == 1 }
+            waitUntil("The menu overview must finish revealing its content") {
+                guard let visible = menuPanel.contentView?.layer?.presentation() else { return false }
+                return menuPanel.alphaValue == 1 && visible.opacity == 1 && CATransform3DIsIdentity(visible.transform)
+            }
             let settledFrame = menuPanel.frame
             let buttonRect = button.window!.convertToScreen(button.convert(button.bounds, to: nil))
             let menuPoint = NSPoint(x: buttonRect.midX, y: buttonRect.midY)
@@ -221,10 +228,75 @@ struct QuotaOverviewWindowTests {
             require(overview.isShown && menuPanel.isVisible && !menuPanel.ignoresMouseEvents
                     && menuPanel.alphaValue == 1 && menuPanel.frame == settledFrame,
                     "An interrupted fade-out must leave the original panel visible, interactive and anchored")
+            require(button.state == .on && (button.cell as? NSButtonCell)?.showsStateBy.isEmpty == false,
+                    "The menu button must stay highlighted after release while the overview is open")
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                checkMenuReversal(overview, button: button, panel: menuPanel)
+            }
             overview.dismissForClick(.leftMouseDown, at: NSPoint(x: buttonRect.maxX + 1, y: menuPoint.y), in: nil)
             require(!overview.isShown, "An adjacent menu bar click must dismiss the overview")
+            require(!button.isHighlighted && button.state == .off, "An outside click must release menu button feedback immediately")
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                require(menuPanel.isVisible && menuPanel.ignoresMouseEvents,
+                        "An outside click must start the same click-through exit as pressing the button again")
+            }
+            waitUntil("The exit must remove the panel") { !menuPanel.isVisible }
+            overview.show(relativeTo: button, preferredEdge: .minY, windowCount: 1)
+            require(button.isHighlighted && button.state == .on, "The button must show selection even for a programmatic opening")
+            overview.show(relativeTo: anchor, preferredEdge: .maxY, windowCount: 0)
+            require(!button.isHighlighted && button.state == .off && overview.anchorView === anchor,
+                    "Switching to the composer must clear menu selection without closing the overview")
+            overview.close()
         }
         print("Background composer and menu bar overviews preserved the foreground app and handled Escape, outside clicks and anchor movement")
+    }
+
+    private static func checkMenuReversal(_ overview: QuotaOverviewPopover, button: NSStatusBarButton, panel: NSWindow) {
+        guard let layer = panel.contentView?.layer else { fail("Missing menu content") }
+        let frame = panel.frame
+        // Slow only the fixture's layer clock so the test can interrupt a real
+        // transition without depending on the display's refresh rate.
+        let speed = layer.speed
+        layer.speed = 0.2
+        defer { layer.speed = speed }
+        // A reversal may start less than a pixel from full size. Check the
+        // readable phase on an uninterrupted, full-distance reveal instead.
+        overview.close()
+        overview.show(relativeTo: button, preferredEdge: .minY, windowCount: 1)
+        waitUntil("Text should be fully readable while the opening motion gently settles") {
+            guard let visible = layer.presentation() else { return false }
+            return visible.opacity == 1 && visible.transform.m11 < 0.9999 && visible.transform.m11 > 0.98
+        }
+        waitUntil("A full reveal must settle at the original frame (expected=\(frame), actual=\(panel.frame), open=\(overview.isShown), scale=\(layer.presentation()?.transform.m11 ?? -1))") {
+            guard let visible = layer.presentation() else { return false }
+            return visible.opacity == 1 && CATransform3DIsIdentity(visible.transform) && panel.frame == frame
+        }
+        require(overview.closeIfShown(relativeTo: button), "A second press must start dismissal")
+        waitUntil("The menu should shrink toward the button as it fades, without moving its window") {
+            guard let visible = layer.presentation() else { return false }
+            return visible.opacity < 0.65 && visible.opacity > 0.35 && visible.transform.m11 < 1 &&
+                visible.transform.m11 > 0.95 && panel.frame == frame && panel.ignoresMouseEvents
+        }
+        guard let before = layer.presentation()?.opacity else { fail("Missing dismissal in progress") }
+        overview.show(relativeTo: button, preferredEdge: .minY, windowCount: 1)
+        require(overview.isShown && panel.isVisible && !panel.ignoresMouseEvents && panel.frame == frame,
+                "Reversing must restore input immediately in the same window")
+        CATransaction.flush()
+        guard let after = layer.presentation()?.opacity else { fail("The transition lost its presentation layer") }
+        require(abs(before - after) < 0.15, "Reopening must not restart from clear or jump straight to opaque")
+        waitUntil("A cancelled dismissal must settle at full size without a stale close") {
+            guard let visible = layer.presentation() else { return false }
+            return visible.opacity == 1 && CATransform3DIsIdentity(visible.transform) && panel.isVisible && overview.isShown
+        }
+    }
+
+    private static func waitForMenuButton(_ button: NSStatusBarButton) {
+        waitUntil("The menu button must be on a display before its first press") {
+            guard let window = button.window, window.isVisible, let screen = window.screen,
+                  !window.frame.isEmpty, screen.frame.intersects(window.frame) else { return false }
+            return QuotaSetupInvitation.usableMenuAnchor(window.convertToScreen(button.convert(button.bounds, to: nil)),
+                                                        on: [screen.frame])
+        }
     }
 
     private static func testMenuOptIn() {
@@ -232,7 +304,7 @@ struct QuotaOverviewWindowTests {
         defer { NSStatusBar.system.removeStatusItem(menu) }
         guard let button = menu.button else { fail("Missing menu anchor for opt-in") }
         button.title = "Quota Test"
-        waitUntil("Menu anchor must be ready") { button.window != nil }
+        waitForMenuButton(button)
         let presentation = QuotaSetupPresentation()
         let now = Date().timeIntervalSince1970
         let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080, remaining_percent: 14, resets_at: now + 6360)
@@ -253,6 +325,16 @@ struct QuotaOverviewWindowTests {
                                     plan_type: "plus", reset_credits_available: 2)
         presentation.update(QuotaSetupOverview(trusted: false, codexActive: true, aligned: false,
                                               obstructed: false, snapshot: reading, mode: .menuBar, language: .english))
+        let key = NSApp.keyWindow
+        overview.prepareMenu(for: button)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+        require(!presentation.menuBarOpen && overview.anchorView == nil && button.state == .off &&
+                !overview.isShown && NSApp.keyWindow === key && detailReads == 0,
+                "Preparing a menu must not show it, select the button, take focus or fetch credit dates")
+        let prepared = NSApp.windows.filter { !$0.isVisible && $0.level == .popUpMenu && $0 is NSPanel && $0.frame.width > 0 }
+            .compactMap(\.contentViewController)
+        require(!prepared.isEmpty, "The hidden menu must have content ready before the first press")
+        waitForMenuButton(button)
         overview.show(relativeTo: button, preferredEdge: .minY, windowCount: 1)
         waitUntil("Menu-only popover must be visible") { overview.isShown }
         let workspace = NSWorkspace.shared
@@ -262,8 +344,14 @@ struct QuotaOverviewWindowTests {
         require(overview.isShown, "A late activation of this indicator must not close the startup overview")
         let windows = NSApp.windows.filter { $0.isVisible && $0.level == .popUpMenu && $0 is NSPanel }
         guard windows.count == 1, let window = windows.first else { fail("Expected a single menu popover") }
+        require(prepared.contains { $0 === window.contentViewController },
+                "The first press must reuse the prepared content")
         window.title = "Menu permission test"
         let initialFrame = window.frame
+        if let screen = button.window?.screen, screen.visibleFrame.maxY < screen.frame.maxY {
+            require(abs(initialFrame.maxY - (screen.visibleFrame.maxY - 8)) <= 1,
+                    "The menu must start directly below the menu bar, even while the status item is sliding in")
+        }
         _ = waitForContent(in: window.title, containing: ["14%"], exact: ["Show Status"])
         require(presentation.requestComposer({ false }) == .prompt, "New user requests access once")
         let pending = waitForContent(in: window.title, containing: ["Access needed", "14%"],
@@ -276,13 +364,15 @@ struct QuotaOverviewWindowTests {
         waitUntil("Cancel keeps the menu quota and clears the pending action") {
             !presentation.awaitingComposerAccess && presentation.overview.mode == .menuBar
         }
-        require(window.frame == initialFrame && detailReads == 1, "No window jump or repeat read while requesting access")
+        require(window.frame == initialFrame && detailReads == 1,
+                "No window jump or repeat read while requesting access (initial=\(initialFrame) current=\(window.frame) reads=\(detailReads))")
         guard let other = workspace.runningApplications.first(where: { $0.processIdentifier != getpid() }) else {
             fail("An independent application is required to simulate a foreground transition")
         }
         workspace.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: workspace,
                                           userInfo: [NSWorkspace.applicationUserInfoKey: other])
         require(!overview.isShown, "Switching to another application must dismiss the menu")
+        require(!button.isHighlighted && button.state == .off, "Switching applications must release the menu button")
         presentation.showInstallTip = true
         overview.show(relativeTo: button, preferredEdge: .minY, windowCount: 1)
         _ = waitForContent(in: window.title, containing: ["Click the menu bar ring", "14%"])
@@ -297,11 +387,13 @@ struct QuotaOverviewWindowTests {
         let now = Date().timeIntervalSince1970
         let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080, remaining_percent: 14, resets_at: now + 6360)
         let presentation = QuotaSetupPresentation()
-        func update(_ windows: [QuotaWindow], credits: Int? = 2) {
+        func update(_ windows: [QuotaWindow], credits: Int? = 2, cached: Bool = false) {
             let snapshot = QuotaSnapshot(status: "ok", fetched_at: now, windows: windows,
-                                         plan_type: "plus", reset_credits_available: credits)
+                                         plan_type: "plus", reset_credits_available: cached ? nil : credits)
             presentation.update(QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
-                                                  snapshot: snapshot, now: Date(timeIntervalSince1970: now),
+                                                  snapshot: snapshot, cached: cached, lastResetCount: cached ? credits : nil,
+                                                  now: Date(timeIntervalSince1970: now),
+                                                  retryAt: cached ? Date().addingTimeInterval(235) : nil,
                                                   language: .english, quotaSource: "Fixture CLI", historyEnabled: true))
         }
         update([week])
@@ -309,7 +401,14 @@ struct QuotaOverviewWindowTests {
                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         host.orderFrontRegardless()
         var detailReads = 0
+        var failedReads = 0
+        var updateClicks = 0
         func load(_ id: UUID) {
+            if failedReads == 0 {
+                failedReads += 1
+                presentation.finishCreditDetails(id, result: .failed, now: Date(timeIntervalSince1970: now))
+                return
+            }
             detailReads += 1
             presentation.finishCreditDetails(id, result: .loaded([QuotaResetCredit(expiresAt: 2000000000, grantedAt: 1700000000), QuotaResetCredit(expiresAt: 2100000000)]))
         }
@@ -323,6 +422,12 @@ struct QuotaOverviewWindowTests {
         weak var quick: QuotaOverviewPopover?
         let overview = QuotaOverviewPopover(presentation: presentation) { action in
             if case .prepareCreditDetails = action { presentation.prepareCreditDetails(load: load); return }
+            if case .installUpdate = action {
+                updateClicks += 1
+                presentation.readyUpdate = nil
+                presentation.installingUpdate = true
+                return
+            }
             guard case .showStatus = action else { fail("Expected the full status action") }
             quick?.close()
             fullStatus.layout(for: presentation.overview, on: host.screen)
@@ -343,14 +448,23 @@ struct QuotaOverviewWindowTests {
         _ = waitForContent(in: window.title, containing: ["Resets available", "Not provided", "14%"])
         update([week], credits: 0)
         _ = waitForContent(in: window.title, containing: ["Resets available"], exact: ["0"])
+        update([week], credits: nil, cached: true)
+        _ = waitForContent(in: window.title, containing: ["Resets available", "Retry around", "14%"])
+        update([week], cached: true)
+        _ = waitForContent(in: window.title, containing: ["Last known resets"], exact: ["2"])
         update([week])
         let menu = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         defer { NSStatusBar.system.removeStatusItem(menu) }
         guard let menuButton = menu.button else { fail("Missing test menu bar button") }
         menuButton.title = "Quota Test"
-        waitUntil("Menu anchor must be ready") { menuButton.window != nil }
+        waitForMenuButton(menuButton)
         overview.show(relativeTo: menuButton, preferredEdge: .minY, windowCount: 1)
+        _ = waitForContent(in: window.title, containing: ["Dates unavailable", "Retry"])
+        require(failedReads == 1 && detailReads == 0, "The menu must not retry on every redraw")
+        // Simulate a tick after cooldown without clicking Retry or reopening the menu.
+        presentation.update(presentation.overview, now: Date(timeIntervalSince1970: now + 31))
         let menuControls = waitForContent(in: window.title, containing: essentials + ["ChatGPT Plus", "Credit 1", "Credit 2", "2033", "2036", "Expires in"], exact: ["Show Status"])
+        require(detailReads == 1, "The mounted menu must recover with one automatic request")
         require(!menuControls.contains { $0.role == kAXButtonRole && $0.label == "Setting" },
                 "The menu bar footer should only offer Show Status")
         let menuLabels = menuControls.map(\.label).joined(separator: "\n")
@@ -358,9 +472,22 @@ struct QuotaOverviewWindowTests {
             require(!menuLabels.contains(detail), "Menu bar summary must leave \(detail) in Show Status")
         }
         require(window.frame.height <= 490, "A single-period menu summary should fit its content")
-        update([QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 81, resets_at: now - 1), week])
+        require(!menuLabels.contains("Update Now"), "A pending download must not offer installation")
+        presentation.readyUpdate = "4.0.1"
+        let readyMenu = waitForContent(in: window.title, containing: ["Update Now", "Show Status", "Credit 1"])
+        guard let install = readyMenu.first(where: { $0.role == kAXButtonRole && $0.label == "Update Now" }) else {
+            fail("Verified update must be actionable directly in the menu")
+        }
+        require(AXUIElementPerformAction(install.element, kAXPressAction as CFString) == .success, "Update must respond")
+        _ = waitForContent(in: window.title, containing: ["Updating", "Show Status"])
+        require(updateClicks == 1, "Update Now should dispatch exactly once")
+        presentation.installingUpdate = false
+        update([week], cached: true)
+        _ = waitForContent(in: window.title, containing: ["Last known resets", "Credit 1", "Credit 2", "Expires in"])
+        require(detailReads == 1, "Cached dates must not trigger a network request")
+        update([QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 81, resets_at: now - 1), week], credits: nil)
         overview.show(relativeTo: host.contentView!, preferredEdge: .maxY, windowCount: 2)
-        let controls = waitForContent(in: window.title, containing: essentials + ["Awaiting update"])
+        let controls = waitForContent(in: window.title, containing: essentials + ["Awaiting update"], exact: ["2"])
         let labels = controls.map(\.label).joined(separator: "\n")
         require(!labels.contains("81%") && !labels.contains("Composer position") && !labels.contains("Fixture CLI") && !labels.contains("Show expiration dates"),
                 "Moving back to the composer must hide expired quota and detailed diagnostics")
@@ -588,14 +715,24 @@ struct QuotaOverviewWindowTests {
         }
         let presentation = QuotaSetupPresentation()
         presentation.update(overview(.composer))
+        var creditLoads = 0
+        var modeChanges = 0
         let setup = QuotaSetupWindow(presentation: presentation) { action in
-            guard case .displayMode(.menuBar) = action else { fail("The menu bar action must only change the display mode") }
-            presentation.update(overview(.menuBar))
+            switch action {
+            case .prepareCreditDetails:
+                presentation.prepareCreditDetails { _ in creditLoads += 1 }
+            case .displayMode(.menuBar):
+                modeChanges += 1
+                presentation.update(overview(.menuBar))
+            default: fail("Unexpected status window action: \(action)")
+            }
         }
         defer { setup.close() }
         setup.layout(for: presentation.overview, on: NSScreen.screens.first)
         setup.showWindow(nil)
         waitUntil("The independent status window must be visible") { setup.window?.isVisible == true }
+        waitUntil("Opening status must prepare reset details before the button is pressed") { creditLoads == 1 }
+        require(modeChanges == 0, "Preparing reset details must not change the display mode")
         var pressed = false
         DispatchQueue.global().async {
             let controls = setupElements()
@@ -626,6 +763,7 @@ struct QuotaOverviewWindowTests {
             }
         }
         waitUntil("The status window must reflect menu bar mode") { statusUpdated }
+        require(modeChanges == 1 && creditLoads == 1, "One press must only change the display mode once")
         print("First-run status offers menu bar only and keeps the current reading without calling the permission action")
     }
 

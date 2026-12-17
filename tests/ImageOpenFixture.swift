@@ -13,6 +13,8 @@ struct ImageOpenFixture {
         func record(_ name: String, _ value: String) {
             try! Data(value.utf8).write(to: root.appendingPathComponent(name), options: .atomic)
         }
+        var consent: QuotaUpdateConsent?
+        defer { withExtendedLifetime(consent) {} }
         if QuotaImageInstall.isImage(source) {
             if flag("confirmation") {
                 Task { @MainActor in
@@ -37,6 +39,19 @@ struct ImageOpenFixture {
                 QuotaImageLauncher.run(source: source, installer: installer)
                 return
             }
+            if flag("one_click") {
+                let owner = pid_t(try String(contentsOf: root.appendingPathComponent("owner"), encoding: .utf8))!
+                let args = CommandLine.arguments
+                guard !QuotaUpdateConsent.consume(arguments: args, version: "2.0.1", installedPID: owner),
+                      !QuotaUpdateConsent.consume(arguments: args, version: version, installedPID: getpid()),
+                      !QuotaUpdateConsent.consume(arguments: [QuotaUpdateConsent.prefix + UUID().uuidString],
+                                                  version: version, installedPID: owner) else {
+                    record("result", "invalid consent accepted")
+                    return
+                }
+                QuotaImageLauncher.run(source: source, installer: installer)
+                return
+            }
             // Use the same transaction as the confirmation button without interacting with other apps.
             Task { @MainActor in
                 do {
@@ -51,8 +66,18 @@ struct ImageOpenFixture {
             }
         } else {
             guard source.path == installer.target.path else { return }
+            if flag("one_click"), version == "1.0.0" {
+                consent = QuotaUpdateConsent(version: "2.0.0")
+                record("owner", String(getpid()))
+                record("approval", consent!.id.uuidString)
+            }
             record("started-" + version, String(getpid()))
             if version == "2.0.0", flag("fail") { return }
+            if version == "2.0.0", flag("no_receipt") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 22) { app.terminate(nil) }
+                app.run()
+                return
+            }
             if let token = QuotaLaunchStatus.token(in: CommandLine.arguments) ?? installer.firstLaunchToken(at: source, version: version) {
                 let report = QuotaLaunchStatus(token: token, version: version, pid: getpid(),
                                                reading: .unavailable, placement: .menuBarOnly)
@@ -60,6 +85,14 @@ struct ImageOpenFixture {
                 record("receipt", version)
                 if version == "2.0.0", flag("early_exit") {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { app.terminate(nil) }
+                }
+                if version == "2.0.0", flag("changed_receipt") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        let other = QuotaLaunchStatus(token: UUID(), version: version, pid: getpid(),
+                                                      reading: .unavailable, placement: .menuBarOnly)
+                        try! other.write(in: installer.support)
+                        record("changed", "yes")
+                    }
                 }
             }
             let delay: Double = version == "1.0.0" && !CommandLine.arguments.contains(QuotaImageLauncher.handoff) ? 24 : 1.5

@@ -3,7 +3,8 @@
 # indicator while Launch Services runs the normal image installer.
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-[[ $# == 3 && ( "$3" == --verify-only || "$3" == --open ) ]] || exit 10
+[[ ( $# == 3 && "$3" == --verify-only ) ||
+   ( $# == 4 && "$3" == --open && "$4" =~ ^[A-F0-9-]{36}$ ) ]] || exit 10
 installed=$1
 version=$2
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -f update.dmg && ! -L update.dmg ]] || exit 10
@@ -41,5 +42,5 @@ plist="$app/Contents/Info.plist"
    "$(/usr/libexec/PlistBuddy -c 'Print :QuotaDragInstall' "$plist")" == true &&
    "$(/usr/libexec/PlistBuddy -c 'Print :QuotaBundledPython' "$plist")" == true ]] || exit 11
 if [[ "$3" == --open ]]; then
-  /usr/bin/open -n -W "$app" || exit 13
+  /usr/bin/open -n -W "$app" --args "--quota-update-consent=$4" || exit 13
 fi

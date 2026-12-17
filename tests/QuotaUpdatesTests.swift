@@ -104,16 +104,171 @@ struct QuotaUpdatesTests {
         } catch is URLError {}
 
         let now = Date(timeIntervalSince1970: 200_000)
-        precondition(QuotaUpdates.automaticCheckDue(lastCheck: nil, now: now))
-        precondition(QuotaUpdates.automaticCheckDue(lastCheck: now.addingTimeInterval(-86_400), now: now))
-        precondition(!QuotaUpdates.automaticCheckDue(lastCheck: now.addingTimeInterval(-86_399), now: now))
-        precondition(!QuotaUpdates.automaticCheckDue(lastCheck: now.addingTimeInterval(10), now: now))
+        for (frequency, seconds) in [(QuotaUpdateFrequency.daily, 86_400.0), (.weekly, 604_800.0)] {
+            precondition(frequency.isDue(lastCheck: nil, now: now))
+            precondition(frequency.isDue(lastCheck: now.addingTimeInterval(-seconds), now: now))
+            precondition(!frequency.isDue(lastCheck: now.addingTimeInterval(1 - seconds), now: now))
+            precondition(!frequency.isDue(lastCheck: now.addingTimeInterval(10), now: now))
+        }
+        let calendar = Calendar(identifier: .gregorian)
+        func localDate(_ year: Int, _ month: Int, _ day: Int) -> Date {
+            calendar.date(from: DateComponents(year: year, month: month, day: day, hour: 10))!
+        }
+        for (start, next) in [(localDate(2024, 1, 31), localDate(2024, 2, 29)),
+                              (localDate(2025, 1, 31), localDate(2025, 2, 28)),
+                              (localDate(2025, 12, 31), localDate(2026, 1, 31))] {
+            precondition(!QuotaUpdateFrequency.monthly.isDue(lastCheck: start, now: next.addingTimeInterval(-1)))
+            precondition(QuotaUpdateFrequency.monthly.isDue(lastCheck: start, now: next))
+        }
+        precondition(!QuotaUpdateFrequency.never.isDue(lastCheck: nil, now: now))
+        precondition(!QuotaUpdateFrequency.never.isDue(lastCheck: .distantPast, now: now))
         precondition(fetch("small") == Data("[]".utf8))
         precondition(fetch("rate-limited") == nil)
         precondition(fetch("declared-oversize") == nil)
         precondition(fetch("streamed-oversize") == nil)
         for scenario in 1...5 { try testDownload(scenario) }
+        try testBackgroundUpdate()
         print("Quota update policy tests passed")
+    }
+
+    private static func testBackgroundUpdate() throws {
+        let name = "QuotaUpdateTests-\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        // Exercise both modes without opening the real installer.
+        let helper = folder.appendingPathComponent("open-update.sh")
+        let script = """
+        set -eu
+        [[ "$2" == 4.0.1 && -f update.dmg ]] || exit 11
+        if [[ "$3" == --verify-only ]]; then
+          [[ ! -e "$1/reject" ]] || exit 11
+        elif [[ "$3" == --open && -n "$4" ]]; then
+          echo opened >> "$1/opens"
+          if [[ -f "$1/result" ]]; then exit "$(cat "$1/result")"; fi
+          exit 13
+        else
+          exit 10
+        fi
+        """
+        try Data(script.utf8).write(to: helper)
+        func make() -> QuotaUpdates {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [UpdateFixture.self]
+            return QuotaUpdates(defaults: defaults, installed: "4.0.0", architecture: "arm64",
+                                app: folder, helper: helper, configuration: config)
+        }
+        func until(_ condition: () -> Bool) {
+            let end = Date().addingTimeInterval(8)
+            while !condition() && Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+            precondition(condition(), "Update state timed out")
+        }
+        let opens = folder.appendingPathComponent("opens")
+        var manager = make()
+        manager.setFrequency(.never)
+        manager.check(ifDue: true)
+        precondition(manager.status == .idle && manager.scheduledCheck == nil)
+        let previous = Date().addingTimeInterval(-2 * 86_400)
+        defaults.set(previous, forKey: "quotaLastUpdateCheck")
+        func assertTimer(_ frequency: QuotaUpdateFrequency, from anchor: Date) {
+            let expected = frequency.nextCheck(after: anchor)!
+            precondition(abs(manager.scheduledCheck!.timeIntervalSince(expected)) < 1)
+        }
+        manager.setFrequency(.weekly)
+        assertTimer(.weekly, from: previous)
+        manager.setFrequency(.monthly)
+        assertTimer(.monthly, from: previous)
+        precondition(manager.status == .idle)
+        manager.setFrequency(.daily)
+        precondition(manager.status == .checking, "An overdue check runs when the period is shortened")
+        manager.check(ifDue: true)
+        until { manager.delivery == .ready }
+        precondition(manager.readyVersion == "4.0.1" && !FileManager.default.fileExists(atPath: opens.path))
+        let recorded = defaults.object(forKey: "quotaLastUpdateCheck") as? Date
+        manager.check(ifDue: true)
+        precondition(recorded != nil && manager.delivery == .ready && manager.status != .checking)
+        precondition(defaults.object(forKey: "quotaLastUpdateCheck") as? Date == recorded)
+        let first = manager.preparedImage!
+        manager.setFrequency(.weekly)
+        assertTimer(.weekly, from: recorded!)
+        precondition(manager.delivery == .ready && manager.preparedImage == first)
+        manager = make()
+        var feedback = 0
+        manager.onInstallFailure = { feedback += 1 }
+        manager.setFrequency(.daily)
+        until { manager.delivery == .ready }
+        precondition(manager.preparedImage == first, "Revalidate the pending package after restart")
+        manager.check(ifDue: false)
+        until { manager.delivery == .ready && manager.status != .checking }
+        precondition(manager.preparedImage == first, "A second check should not download the same package")
+        try Data("modified".utf8).write(to: first)
+        manager.installNow()
+        until { manager.delivery == .invalid }
+        precondition(!FileManager.default.fileExists(atPath: opens.path))
+        try Data().write(to: folder.appendingPathComponent("reject"))
+        manager.downloadUpdate()
+        until { manager.delivery == .invalid }
+        precondition(manager.readyVersion == nil)
+        precondition(feedback == 1, "Background verification must not open Settings")
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("reject"))
+        manager.downloadUpdate()
+        until { manager.delivery == .ready }
+        manager.installNow()
+        manager.installNow()
+        let consumed = defaults.object(forKey: "quotaPreparedUpdate") == nil
+        until { !manager.delivery.busy }
+        precondition(consumed && manager.delivery == .checkSystem)
+        precondition(feedback == 2, "Show help once for the explicit installation attempt")
+        let rollback = make()
+        rollback.setFrequency(.daily)
+        precondition(rollback.status == .idle && rollback.delivery == .idle && rollback.preparedImage == nil)
+        precondition(rollback.scheduledCheck != nil)
+        let records = try String(contentsOf: opens, encoding: .utf8)
+        precondition(records == "opened\n", "Exactly one explicit installation may start")
+        for (code, expectation) in [(0, QuotaUpdates.Delivery.checkSystem), (12, .openError), (11, .invalid)] {
+            try Data(String(code).utf8).write(to: folder.appendingPathComponent("result"))
+            manager.downloadUpdate()
+            until { manager.delivery == .ready }
+            manager.installNow()
+            until { !manager.delivery.busy }
+            precondition(manager.delivery == expectation && manager.preparedImage == nil)
+        }
+        manager.downloadUpdate()
+        until { manager.delivery == .ready }
+        let last = manager.preparedImage!
+        // An earlier client can leave this record behind when it exits for the upgrade.
+        QuotaUpdates.consumePreparedUpdate(version: "4.0.2", defaults: defaults)
+        precondition(make().preparedImage == last)
+        defaults.set(previous, forKey: "quotaLastUpdateCheck")
+        QuotaUpdates.consumePreparedUpdate(version: "4.0.1", defaults: defaults)
+        precondition(make().preparedImage == nil && FileManager.default.fileExists(atPath: last.path))
+        let overdue = make()
+        overdue.setFrequency(.daily)
+        precondition(overdue.status == .idle && overdue.scheduledCheck != nil)
+        manager.setFrequency(.never)
+        precondition(manager.readyVersion == nil && !FileManager.default.fileExists(atPath: last.path))
+        defaults.removeObject(forKey: "quotaLastUpdateCheck")
+        manager.setFrequency(.daily)
+        precondition(manager.status == .checking)
+        manager.setFrequency(.never)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        precondition(manager.status == .idle && manager.readyVersion == nil)
+        manager.check(ifDue: false)
+        until { manager.delivery == .ready }
+        precondition(manager.scheduledCheck == nil, "Manual checks must not restart automatic checks")
+        manager.setFrequency(.never)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UpdateFixture.self]
+        let unsupported = QuotaUpdates(defaults: defaults, installed: "4.0.0", architecture: "arm64",
+                                       app: folder, helper: nil, configuration: config)
+        unsupported.check(ifDue: false)
+        until { unsupported.status != .checking }
+        guard case .release = unsupported.status, unsupported.delivery == .idle,
+              unsupported.preparedImage == nil else { preconditionFailure("Unsupported installations only show notes") }
     }
 
     private static func testDownload(_ scenario: Int) throws {
@@ -123,13 +278,13 @@ struct QuotaUpdatesTests {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [UpdateFixture.self]
         let ready = DispatchSemaphore(value: 0)
-        var result: Result<URL, QuotaUpdatePlan.Failure>?
+        var result: Result<QuotaUpdatePlan.Payload, QuotaUpdatePlan.Failure>?
         plan.download(configuration: config) { result = $0; ready.signal() }
         precondition(ready.wait(timeout: .now() + 8) == .success, "Timed out downloading fixture \(scenario)")
         switch (scenario, result) {
-        case (1, .success(let directory)):
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let image = directory.appendingPathComponent("update.dmg")
+        case (1, .success(let payload)):
+            defer { payload.remove() }
+            let image = payload.image
             let contents = try Data(contentsOf: image)
             precondition(contents == UpdateFixture.contents)
             let attributes = try (image as NSURL).resourceValues(forKeys: [.quarantinePropertiesKey])
@@ -169,7 +324,10 @@ private final class UpdateFixture: URLProtocol, @unchecked Sendable {
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
                                        headerFields: oversized ? ["Content-Length": "67108865"] : nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        if manifest {
+        if url.host == "api.github.com" {
+            let data = Data(#"[{"tag_name":"v4.0.1-beta","draft":false,"assets":[{"name":"Codex-Quota-4.0.1-macOS-arm64-self-signed-beta.dmg","state":"uploaded"},{"name":"Codex-Quota-4.0.1-macOS-arm64-self-signed-beta.dmg.sha256","state":"uploaded"}]}]"#.utf8)
+            client?.urlProtocol(self, didLoad: data)
+        } else if manifest {
             let hex = SHA256.hash(data: Self.contents).map { String(format: "%02x", $0) }.joined()
             let name = scenario.contains("4.0.5-") ? "wrong.dmg" : url.deletingPathExtension().lastPathComponent
             client?.urlProtocol(self, didLoad: Data("\(hex)  \(name)\n".utf8))

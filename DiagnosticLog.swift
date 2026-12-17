@@ -110,6 +110,41 @@ enum PlacementRejection: String, CaseIterable {
     case menuCovered = "menu-covered"
 }
 
+// Main-thread summary only. The existing UI tick and validated lookups drive
+// this monitor; it neither probes AX nor changes the placement retry schedule.
+struct PlacementGapMonitor {
+    private var start: TimeInterval?
+    private var reported = false
+    private var misses = 0
+    private var retries = 0
+    private var longest = 0
+    private var rejection: PlacementRejection?
+
+    var isTracking: Bool { start != nil }
+    mutating func reset() { self = Self() }
+
+    mutating func miss(at now: TimeInterval, reason: PlacementRejection?, retry: Bool, durationMS: Int) {
+        if reason == .sidebarCovered || reason == .menuCovered || reason == .noFreeGap {
+            reset()
+            return
+        }
+        if start == nil { start = now }
+        misses += 1
+        if retry { retries += 1 }
+        longest = max(longest, durationMS)
+        rejection = reason
+    }
+
+    mutating func check(at now: TimeInterval, realigned: Bool = false) -> String? {
+        defer { if realigned { reset() } }
+        guard let start, now - start > 2, !reported || realigned else { return nil }
+        reported = true
+        let reason = rejection.map { " reason=\($0.rawValue)" } ?? ""
+        let state = realigned ? "realigned" : "missing"
+        return "Placement gap: state=\(state) episode_ms=\(Int((now - start) * 1000)) count=\(misses) attempt=\(retries) duration_max_ms=\(longest)\(reason)"
+    }
+}
+
 // Strict public event vocabulary. Raw messages never enter default logs.
 enum PublicDiagnosticEvent {
     private static let placementRejections = PlacementRejection.allCases.map(\.rawValue)
@@ -140,10 +175,13 @@ enum PublicDiagnosticEvent {
             return state("overlay-instance", String(message.dropFirst("Overlay instance: ".count)), allowed: ["duplicate-blocked", "lock-unavailable"])
         }
         if message.hasPrefix("Quota connection started:") {
-            return fields("quota-started", numbers: ["foreground_interval_s", "background_interval_s", "request_timeout_s"])
+            return fields("quota-started", numbers: ["foreground_interval_s", "background_interval_s", "request_timeout_s", "first_read_timeout_s"])
         }
         if message.hasPrefix("Quota activity:") {
             return state("activity", value("active") ?? "unknown", allowed: ["true", "false"])
+        }
+        if message == "Quota restart cache restored" {
+            return state("quota-status", "restored", allowed: ["restored"])
         }
         if message.hasPrefix("Quota updated:") { return state("quota-status", "available", allowed: ["available"]) }
         if message.hasPrefix("Quota refresh unavailable:") {
@@ -169,6 +207,13 @@ enum PublicDiagnosticEvent {
                 ? state("placement-reason", "sidebar-covered", allowed: ["sidebar-covered"]) : nil
         }
         if message.hasPrefix("Overlay presentation:") { return fields("presentation", flags: ["ordered", "on_screen"]) }
+        if message.hasPrefix("Placement gap:") {
+            guard let phase = value("state"), ["missing", "realigned"].contains(phase) else { return nil }
+            var event = fields("placement-gap", numbers: ["episode_ms", "count", "attempt", "duration_max_ms"])
+            event["state"] = phase
+            if let reason = value("reason"), placementRejections.contains(reason) { event["reason"] = reason }
+            return event
+        }
         if message.hasPrefix("Placement recovery:") {
             guard let phase = value("phase"), ["scheduled", "fired", "cancelled", "skipped", "stopped", "result"].contains(phase) else { return nil }
             var event = fields("placement-recovery", numbers: ["episode", "attempt", "episode_ms", "delay_ms", "late_ms", "queue_ms", "read_ms", "handoff_ms", "count", "gap_points", "gap_hits", "menu_candidates", "menu_bounds"],
@@ -257,7 +302,7 @@ final class DiagnosticLog {
         let key = kind + ":" + (kind == "placement-reason" ? state : event["kind"] ?? "")
         lock.lock()
         if let previous = repeats[key], previous.state == state, now - previous.at < configuration.summaryInterval,
-           !["routine-summary", "timeout-source", "timeout-recovered", "quota-backoff", "presentation", "permission", "diagnostics-dropped", "placement-recovery"].contains(kind) {
+           !["routine-summary", "timeout-source", "timeout-recovered", "quota-backoff", "presentation", "permission", "diagnostics-dropped", "placement-recovery", "placement-gap"].contains(kind) {
             repeats[key] = (state, previous.at, previous.count + 1)
             lock.unlock()
             return

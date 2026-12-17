@@ -184,67 +184,94 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
                     }
                 }.padding(20)
             case .about:
-                Form {
-                    LabeledContent(t("版本", "Version"),
-                                   value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
-                    Toggle(t("自动检查更新", "Check for updates automatically"), isOn: setting(\.autoCheckUpdates))
-                    Text(t("启用后每天最多向 GitHub 查询一次。", "When enabled, checks GitHub at most once per day."))
-                        .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Button(t("检查更新", "Check for updates")) { updates.check(ifDue: false) }
+                        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+                        Text("Codex Quota · \(version)").font(.headline)
+                        Spacer()
+                        Button(t("检查更新", "Check for Updates")) { updates.check(ifDue: false) }
                             .disabled(updates.status == .checking || updates.delivery.busy)
-                        Button("GitHub Releases", action: releases)
                     }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker(t("自动检查更新", "Automatic update checks"), selection: setting(\.updateFrequency)) {
+                            Text(t("每天", "Daily")).tag(QuotaUpdateFrequency.daily)
+                            Text(t("每周", "Weekly")).tag(QuotaUpdateFrequency.weekly)
+                            Text(t("每月", "Monthly")).tag(QuotaUpdateFrequency.monthly)
+                            Text(t("从不检查", "Never")).tag(QuotaUpdateFrequency.never)
+                        }
+                        .pickerStyle(.menu).fixedSize()
+                        .disabled(updates.delivery == .installing)
+                        Text(model.preferences.updateFrequency == .never
+                             ? t("仅在点击「检查更新」时检查新版。", "Use Check for Updates to check manually.")
+                             : updates.supportsInstallation
+                             ? t("后台下载并校验新版。点击「立即更新」后才会重启圆环。",
+                                 "Updates download and verify in the background. Only Update Now restarts the indicator.")
+                             : t("发现新版后，请前往 GitHub 下载安装包。", "Download new versions from GitHub."))
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Divider()
                     switch updates.status {
-                    case .idle: EmptyView()
-                    case .checking: ProgressView().controlSize(.small).accessibilityLabel(t("检查中", "Checking"))
+                    case .idle:
+                        Text(t("检查时将访问 GitHub。", "Checking for updates connects to GitHub."))
+                            .foregroundStyle(.secondary)
+                    case .checking: ProgressView(t("正在检查更新…", "Checking for updates…")).controlSize(.small)
                     case .latest: Text(t("当前版本已是最新。", "You're up to date."))
                     case .failed: Text(t("暂时无法检查更新。", "Couldn't check for updates right now."))
                     case .release(let release):
-                        HStack {
-                            Text("\(release.tag) · \(release.architecture)").fontWeight(.semibold)
-                            Link(t("查看版本说明", "Release notes"), destination: release.page)
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(release.tag) · \(release.architecture)").fontWeight(.semibold)
+                                Group {
+                                    switch updates.delivery {
+                                    case .idle:
+                                        Text(t("请在发布页查看适用的安装包。", "See releases for a compatible installer."))
+                                    case .downloading: Text(t("正在下载更新…", "Downloading update…"))
+                                    case .verifying: Text(t("正在校验安装包和签名…", "Verifying package and signatures…"))
+                                    case .ready: Text(t("校验通过。更新将保留设置和额度来源。", "Verified. Keeps your settings and quota source."))
+                                    case .installing: Text(t("正在打开更新，留意 macOS 的确认提示。", "Opening update. Watch for a macOS prompt."))
+                                    case .networkError: Text(t("下载中断，可重试。", "Download interrupted. Try again."))
+                                    case .invalid: Text(t("校验失败，已停止更新。", "Verification failed. Update stopped."))
+                                    case .openError: Text(t("更新程序启动或挂载失败，请重试。", "Couldn't prepare the installer. Try again."))
+                                    case .checkSystem: Text(t("更新未完成，当前版本仍在运行。", "Update not completed. This version is still running."))
+                                    }
+                                }.font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if updates.delivery.busy {
+                                ProgressView().controlSize(.small)
+                            } else if updates.readyVersion != nil {
+                                Button(t("立即更新", "Update Now")) { updates.installNow() }
+                                    .buttonStyle(.borderedProminent)
+                            } else if updates.availableUpdate != nil {
+                                Button(t("重新下载", "Retry Download")) { updates.downloadUpdate() }
+                            }
+                        }
+                        if updates.delivery == .checkSystem {
+                            Text(t("若提示无法验证，确认来源和 SHA-256 后，在「隐私与安全性」选「仍要打开」。找不到选项时可手动下载 DMG。若提示已损坏或有恶意软件，请停止。",
+                                   "Unverified app? Check the source and SHA-256 before choosing Open Anyway in Privacy & Security. If missing, download the DMG manually. Stop for damage or malware warnings."))
+                                .font(.caption).fixedSize(horizontal: false, vertical: true)
+                        } else if !release.summary.isEmpty {
+                            ScrollView { Text(verbatim: release.summary).font(.caption).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 42)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    HStack {
+                        if updates.delivery == .checkSystem {
+                            Link(t("隐私与安全性", "Privacy & Security"),
+                                 destination: URL(string: "x-apple.systempreferences:com.apple.preference.security")!)
+                        } else {
+                            Button("GitHub Releases", action: releases).buttonStyle(.link)
+                        }
+                        if case .release(let release) = updates.status {
+                            Link(t("版本说明", "Release notes"), destination: release.page)
                             if let installer = release.installer {
                                 Link(t("下载 DMG", "Download DMG"), destination: installer.download)
                                 Link("SHA-256", destination: installer.checksum)
                             }
                         }
-                        if updates.availableUpdate != nil {
-                            HStack(spacing: 8) {
-                                if updates.delivery.busy {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Button(t("下载更新", "Download Update")) { updates.downloadUpdate() }
-                                        .buttonStyle(.borderedProminent)
-                                }
-                                Group {
-                                    switch updates.delivery {
-                                    case .idle:
-                                        Text(t("自动校验，确认后更新并重启。", "Verifies first. Confirm to update and restart."))
-                                    case .downloading:
-                                        Text(t("正在下载更新…", "Downloading update…"))
-                                    case .verifying:
-                                        Text(t("正在验证签名并打开更新…", "Checking signatures and opening update…"))
-                                    case .networkError:
-                                        Text(t("下载未完成，请稍后重试。", "Download interrupted. Try again later."))
-                                    case .invalid:
-                                        Text(t("无法验证更新，已停止。", "Verification failed. Update stopped."))
-                                    case .openError:
-                                        Text(t("未能完成更新，请查看系统提示。", "Check macOS alerts and retry."))
-                                    }
-                                }.font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        if release.installer == nil {
-                            Text(t("有新版本，暂未提供适用于本机且附带校验文件的安装包。", "A newer release is available. A matching installer with a checksum is not available yet."))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        if !release.summary.isEmpty {
-                            ScrollView { Text(verbatim: release.summary).font(.caption).textSelection(.enabled) }
-                                .frame(maxHeight: updates.availableUpdate == nil ? 95 : 52)
-                        }
-                    }
-                }.padding(20)
+                    }.font(.caption)
+                }.padding(.horizontal, 16).padding(.vertical, 8)
             }
         }
 
@@ -295,6 +322,8 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func showUpdateDetails() { model.page = .about }
 
     func update(preferences: QuotaPreferences, mode: QuotaDisplayMode) {
         window?.title = preferences.language.text("额度偏好设置", "Codex Quota Settings")

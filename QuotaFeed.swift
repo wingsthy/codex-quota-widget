@@ -93,11 +93,18 @@ struct QuotaReading {
     private var latestObservedResets: [Period: TimeInterval] = [:]
     private var retryUptime: TimeInterval?
     private var checkingAccount = false
+    private var restored = false
+    private var isCached: Bool { restored || failure != nil }
     private(set) var failure: QuotaFeed.FailureReason?
 
     mutating func update(_ value: QuotaFeed.Update, uptime: TimeInterval) {
         switch value {
+        case .restored(let current):
+            if let snapshot, snapshot.fetched_at >= current.fetched_at { return }
+            update(.snapshot(current), uptime: uptime)
+            restored = true
         case .snapshot(let current):
+            restored = false
             rememberObservedResets()
             snapshot = current.replacingWindows(current.windows.map { window in
                 guard let reset = window.resetDate?.timeIntervalSince1970,
@@ -143,6 +150,7 @@ struct QuotaReading {
     private mutating func discardSnapshot(keepingObservedResets: Bool = true) {
         if keepingObservedResets { rememberObservedResets() }
         snapshot = nil
+        restored = false
         latestPresentedAt = nil
     }
 
@@ -153,7 +161,7 @@ struct QuotaReading {
 
     private func remainingLifetime(of current: QuotaSnapshot, now: TimeInterval, uptime: TimeInterval) -> TimeInterval {
         guard now >= current.fetched_at else { return 0 }
-        let lifetime = failure == nil ? Self.freshLifetime : Self.cacheLifetime
+        let lifetime = isCached ? Self.cacheLifetime : Self.freshLifetime
         return lifetime - max(now - current.fetched_at, uptime - receivedAt)
     }
 
@@ -167,7 +175,7 @@ struct QuotaReading {
             let state = window.displayState(at: presentedThrough)
             return state.resetDue ? nil : state.resetDate
         }.min()
-        let nextBudget = failure == nil ? snapshot.windows.compactMap { window -> Date? in
+        let nextBudget = !isCached ? snapshot.windows.compactMap { window -> Date? in
             guard let reset = window.resetDate, reset > presentedThrough else { return nil }
             return QuotaDailyBudget.nextTransition(for: window, at: now)
         }.min() : nil
@@ -186,14 +194,14 @@ struct QuotaReading {
         guard let snapshot else { return failure == nil ? .waiting : .unavailable }
         guard remainingLifetime(of: snapshot, now: now, uptime: uptime) > 0 else {
             // A fresh value can still qualify for a later verified failure.
-            if failure == nil { return .waiting }
+            if !isCached { return .waiting }
             discardSnapshot()
             return .unavailable
         }
         // A clock correction cannot revive a reset already shown in this snapshot.
         let presentedThrough = max(now, latestPresentedAt ?? now)
         latestPresentedAt = presentedThrough
-        let cached = failure != nil
+        let cached = isCached
         if !cached && presentedThrough == now { return .available(snapshot, cached: false) }
         let windows = snapshot.windows.map { window -> QuotaWindow in
             if let reset = window.resetDate?.timeIntervalSince1970 {
@@ -269,6 +277,7 @@ final class QuotaFeed {
     }
 
     enum Update {
+        case restored(QuotaSnapshot)
         case snapshot(QuotaSnapshot)
         case failure(retainPrevious: Bool, reason: FailureReason = .unavailable, retryDelay: TimeInterval? = nil)
         case accountChanged(loggedOut: Bool)
@@ -311,6 +320,7 @@ final class QuotaFeed {
     }
 
     enum Record {
+        case restored(QuotaSnapshot)
         case diagnostic(String?)
         case snapshot(QuotaSnapshot?)
         case manualRefresh(UUID, ManualRefreshResult)
@@ -320,6 +330,11 @@ final class QuotaFeed {
 
     static func decodeRecord(_ line: Data) -> Record {
         let payload = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
+        if payload?["type"] as? String == "quota_restored" {
+            guard let value = try? JSONDecoder().decode(QuotaSnapshot.self, from: line),
+                  value.status == "ok", !value.windows.isEmpty else { return .diagnostic(nil) }
+            return .restored(value)
+        }
         if payload?["type"] as? String == "quota_diagnostic" {
             return .diagnostic(payload.flatMap(diagnosticMessage))
         }
@@ -513,7 +528,8 @@ final class QuotaFeed {
             return
         }
         manualRefresh = request
-        DispatchQueue.main.asyncAfter(deadline: .now() + (creditDetails ? 22 : 10)) { [weak self] in
+        // Allow a 10s cold read followed by a manual read and optional credit rows.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (creditDetails ? 30 : 21)) { [weak self] in
             self?.finishManualRefresh(id, result: .failed(.timeout))
         }
     }
@@ -648,7 +664,7 @@ final class QuotaFeed {
             return
         }
         child.executableURL = runtime.executable
-        child.arguments = runtime.arguments + [script.path, "--watch"]
+        child.arguments = runtime.arguments + [script.path, "--watch", "--resume-quota"]
         child.environment = runtime.environment
         child.standardInput = commands
         child.standardOutput = output
@@ -667,7 +683,7 @@ final class QuotaFeed {
         var initial: [String: Any] = ["active": active]
         if let usageSalt { initial["usage_salt"] = usageSalt }
         send(initial)
-        log.notice("Quota connection started: foreground_interval_s=\(Self.foregroundInterval) background_interval_s=\(Self.backgroundInterval) request_timeout_s=4")
+        log.notice("Quota connection started: foreground_interval_s=\(Self.foregroundInterval) background_interval_s=\(Self.backgroundInterval) request_timeout_s=6 first_read_timeout_s=10")
         let diagnosticLog = diagnostics
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let reader = output.fileHandleForReading
@@ -718,6 +734,14 @@ final class QuotaFeed {
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.enabled, self.epoch == token, self.usageSalt != nil else { return }
                                 self.onUsageIdentity?(id, key)
+                            }
+                            continue
+                        }
+                        if case .restored(let snapshot) = record {
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, self.enabled, self.epoch == token else { return }
+                                self.onUpdate(.restored(snapshot))
+                                self.diagnostics.record("Quota restart cache restored")
                             }
                             continue
                         }

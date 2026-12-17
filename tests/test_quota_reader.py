@@ -30,9 +30,9 @@ class QuotaNormalizationTests(unittest.TestCase):
     def test_default_intervals_and_capped_retry_policy(self):
         self.assertEqual((reader.FOREGROUND_INTERVAL, reader.BACKGROUND_INTERVAL), (30, 60))
         self.assertEqual([reader.retry_interval(30, 60, n, 0) for n in range(1, 7)],
-                         [30, 60, 120, 240, 300, 300])
+                         [30, 60, 60, 60, 60, 60])
         self.assertEqual([reader.retry_interval(60, 60, n, 0) for n in range(1, 6)],
-                         [60, 120, 240, 300, 300])
+                         [60, 120, 180, 180, 180])
         self.assertEqual([reader.retry_interval(30, 60, 0, n) for n in range(1, 6)],
                          [60, 120, 240, 300, 300])
         self.assertEqual(reader.retry_interval(30, 60, 4, 1), 240)
@@ -463,6 +463,250 @@ for line in sys.stdin:
         self.assertGreater(detail['stdout_bytes'], 0)
         self.assertNotIn('PRIVATE_RESPONSE_BODY', str(traces))
 
+    def test_cold_start_policy(self):
+        self.assertEqual(reader.FIRST_READ_TIMEOUT, 10)
+        self.assertEqual([reader.retry_interval(30, 60, n, 0, cold=True) for n in range(1, 5)],
+                         [10, 20, 30, 60])
+        self.assertEqual([reader.retry_interval(60, 60, n, 0, cold=True) for n in range(1, 4)],
+                         [10, 20, 30])
+        self.assertEqual(reader.retry_interval(30, 60, 1, 1, cold=True), 60)
+        self.assertEqual(reader.retry_interval(30, 60, 0, 0, cold=True), 30)
+
+    def test_cold_start_accepts_slow_first_quota(self):
+        server = SLOW_RESET_DETAILS_SERVER.replace('    result =', '    time.sleep(6.25)\n    result =')
+        snapshots, _ = self._watch(server, timeout=None)
+        self.assertEqual(snapshots.get(timeout=12)['status'], 'ok')
+
+    def _routing_restart(self, order, scenario='timeout'):
+        import time
+        root = pathlib.Path(os.environ['CODEX_HOME'])
+        (root / 'auth.json').touch()
+        cache_dir = root / (order + '-' + scenario)
+        script = r"""import sys,json,os,time
+json.loads(sys.stdin.readline())
+print(json.dumps({'id':0,'result':{}}), flush=True)
+sys.stdin.readline()
+quota = json.loads(sys.stdin.readline())
+first = json.loads(sys.stdin.readline())
+assert quota['method']=='account/rateLimits/read'
+assert first['method']=='account/read' and first['params']=={'refreshToken':False}
+who = {'account':{'type':'chatgpt'},'userId':'A','workspaceRouting':{'chatgptAccountId':'team'}}
+def packet(data):
+    return (json.dumps(data)+'\n').encode()
+proof = packet({'id': first['id'], 'result': who})
+ready = packet({'method':'account/updated','params':{'authMode':'chatgpt','reason':'workspaceRoutingReady'}})
+if order == 'later':
+    os.write(1, proof)
+    time.sleep(.15)
+    os.write(1, ready)
+else:
+    os.write(1, proof + ready if order == 'together' else ready * 4 + proof)
+second = json.loads(sys.stdin.readline())
+assert second['method']=='account/read' and second['params']=={'refreshToken':False}
+assert first['id']!=second['id']
+if scenario == 'switch':
+    who['userId']='B'
+if scenario == 'workspace':
+    who['workspaceRouting']['chatgptAccountId']='other'
+reply = packet({'id':second['id'],'result':who})
+live = packet({'id':quota['id'],'result':{'rateLimits':{'primary':{
+    'usedPercent':13,'windowDurationMins':300,'resetsAt':int(time.time())+500}}}})
+if scenario == 'logout':
+    reply += packet({'method':'account/updated','params':{'authMode':None}})
+if scenario == 'live-first':
+    os.write(1, live)
+    time.sleep(.08)
+os.write(1, reply)
+if scenario in ('switch','workspace','logout','cold'):
+    os.write(1, live)
+for line in sys.stdin:
+    raise AssertionError('Unexpected queued query')
+"""
+        cli = self._server('order = %r\nscenario = %r\n' % (order, scenario) + script)
+        login = reader._credential_file_version()
+        cache = reader._RestartCache(cache_dir, cli)
+        now = int(time.time())
+        cache.verify({'account':{'type':'chatgpt'},'userId':'A',
+                      'workspaceRouting':{'chatgptAccountId':'team'}}, login, now)
+        cache.save(reader.normalize_limits({'rateLimits':{
+            'primary':{'usedPercent':82,'windowDurationMins':300,'resetsAt':now-1},
+            'secondary':{'usedPercent':92,'windowDurationMins':10080,'resetsAt':now+300}}}, now-20), login)
+        if scenario == 'cold':
+            cache.clear()
+        return self._watch(script, cli=cli, cache_dir=cache_dir, timeout=1.2, manual_interval=5)
+
+    def test_routing_ready_without_prior_cache_is_not_an_account_change(self):
+        rows, _ = self._routing_restart('later', 'cold')
+        self.assertEqual(rows.get(timeout=4).get('status'), 'ok')
+
+    def test_routing_ready_restart_orders_and_timeout(self):
+        for order in ('together','notice-first','later'):
+            with self.subTest(order=order):
+                rows, control = self._routing_restart(order)
+                saved = rows.get(timeout=4)
+                self.assertEqual(saved.get('type'), 'quota_restored', saved)
+                self.assertEqual([w['remaining_percent'] for w in saved['windows']], [None, 8])
+                failure = rows.get(timeout=4)
+                self.assertEqual(failure.get('message'), '读取额度超时')
+                self.assertTrue(failure['retain_previous'])
+                control.write('{"stop":true}\n')
+
+    def test_routing_ready_never_rebinds_old_quota_after_account_change(self):
+        import queue
+        for scenario in ('switch', 'workspace', 'logout'):
+            with self.subTest(scenario=scenario):
+                rows, control = self._routing_restart('together', scenario)
+                self.assertEqual(rows.get(timeout=4), {'type':'quota_account_changed','logged_out':scenario=='logout'})
+                with self.assertRaises(queue.Empty):
+                    rows.get(timeout=.2)
+                control.write('{"stop":true}\n')
+
+    def test_routing_ready_late_verification_does_not_replace_live_read(self):
+        import queue
+        rows, _ = self._routing_restart('notice-first', 'live-first')
+        live = rows.get(timeout=4)
+        self.assertEqual(live.get('status'), 'ok')
+        self.assertEqual(live['windows'][0]['remaining_percent'], 87)
+        with self.assertRaises(queue.Empty):
+            rows.get(timeout=.3)
+
+    def test_restart_cache_requires_current_identity_and_unexpired_period(self):
+        root = pathlib.Path(os.environ['CODEX_HOME'])
+        auth = root / 'auth.json'
+        auth.touch()
+        login = reader._credential_file_version()
+        scope = {'account': {'type': 'chatgpt'}, 'userId': 'private-user',
+                 'workspaceRouting': {'chatgptAccountId': 'private-team'}}
+        cache = reader._RestartCache(root / 'cache', '/cli')
+        sample = reader.normalize_limits({'rateLimits': {
+            'primary': {'usedPercent': 50, 'windowDurationMins': 300, 'resetsAt': 1050},
+            'secondary': {'usedPercent': 0, 'windowDurationMins': 10080, 'resetsAt': 1800}}}, 1000)
+        sample.update(reset_credits_available=2, usage_account_key='private-key')
+        def reopen(identity=scope, path='/cli', now=1049):
+            store = reader._RestartCache(root / 'cache', path)
+            return store.verify(identity, reader._credential_file_version(), now)
+        cache.verify(scope, login, 1000)
+        cache.save(sample, login)
+        file = next((root / 'cache').iterdir())
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn('private', file.read_text())
+        self.assertNotIn('reset_credits', file.read_text())
+        self.assertEqual(reopen()['windows'][0]['remaining_percent'], 50)
+        self.assertIsNone(reopen(now=1050)['windows'][0]['remaining_percent'])
+        self.assertEqual(reopen(now=1051)['windows'][1]['remaining_percent'], 100)
+        for args in [dict(now=1600), dict(now=999), dict(path='/other'), dict(identity={}),
+                     dict(identity=dict(scope, userId='other')),
+                     dict(identity=dict(scope, workspaceRouting={'chatgptAccountId':'other'}))]:
+            cache.save(sample, login)
+            self.assertIsNone(reopen(**args))
+        cache.save(sample, login)
+        auth.write_text("changed")
+        self.assertIsNone(reopen())
+        file.write_text('{')
+        self.assertIsNone(reopen())
+
+    def test_restart_restores_during_pending_quota_then_discards_on_logout(self):
+        import time
+        root = pathlib.Path(os.environ['CODEX_HOME'])
+        (root / 'auth.json').touch()
+        directory = root / 'cache'
+        server = """import json,sys,time
+assert json.loads(sys.stdin.readline())['params']['capabilities']['experimentalApi']
+print(json.dumps({'id':0,'result':{}}), flush=True)
+sys.stdin.readline()
+quota = json.loads(sys.stdin.readline())
+assert quota['method']=='account/rateLimits/read'
+proof = json.loads(sys.stdin.readline())
+assert proof['method']=='account/read' and proof['params']=={'refreshToken':False}
+identity={'account':{'type':'chatgpt'},'userId':'user','workspaceRouting':{'chatgptAccountId':'ws'}}
+print(json.dumps({'id':proof['id'],'result':identity}),flush=True)
+# AFTER_PROOF
+result={'rateLimits':{'primary':{'usedPercent':65,'windowDurationMins':300,'resetsAt':int(time.time())+500}}}
+print(json.dumps({'id':quota['id'],'result':result}),flush=True)
+for line in sys.stdin: pass
+"""
+        cli = self._server(server)
+        first, control = self._watch(server, cache_dir=directory, cli=cli)
+        fresh = first.get(timeout=4)
+        self.assertEqual(fresh['windows'][0]['remaining_percent'], 35)
+        control.write('{"stop":true}\n')
+        pathlib.Path(cli + '.py').write_text(server.replace('# AFTER_PROOF', """time.sleep(.25)
+print(json.dumps({'method':'account/updated','params':{'authMode':None}}),flush=True)"""))
+        second, commands = self._watch(server, cache_dir=directory, cli=cli)
+        saved = second.get(timeout=4)
+        self.assertEqual(saved['type'], 'quota_restored')
+        self.assertEqual(saved['fetched_at'], fresh['fetched_at'])
+        self.assertEqual(second.get(timeout=4), {'type':'quota_account_changed','logged_out':True})
+        time.sleep(.1)
+        self.assertFalse(list(directory.iterdir()))
+        self.assertTrue(second.empty())
+
+    def test_restart_slow_identity_cannot_block_or_replace_a_live_read(self):
+        import time
+        root = pathlib.Path(os.environ['CODEX_HOME'])
+        (root / 'auth.json').touch()
+        directory = root / 'cache'
+        server = """import json,sys,time
+json.loads(sys.stdin.readline())
+print(json.dumps({'id':0,'result':{}}), flush=True)
+sys.stdin.readline()
+quota = json.loads(sys.stdin.readline())
+proof = json.loads(sys.stdin.readline())
+result={'rateLimits':{'primary':{'usedPercent':88,'windowDurationMins':300,'resetsAt':int(time.time())+500}}}
+print(json.dumps({'id':quota['id'],'result':result}),flush=True)
+time.sleep(.2)
+identity={'account':{'type':'chatgpt'},'userId':'user','workspaceRouting':{'chatgptAccountId':'ws'}}
+print(json.dumps({'id':proof['id'],'result':identity}),flush=True)
+for line in sys.stdin: pass
+"""
+        data, control = self._watch(server, cache_dir=directory)
+        self.assertEqual(data.get(timeout=4)['windows'][0]['remaining_percent'], 12)
+        file = directory / 'last-quota.json'
+        until = time.monotonic() + 3
+        while not file.exists() and time.monotonic() < until:
+            time.sleep(.02)
+        self.assertTrue(file.exists())
+        self.assertTrue(data.empty())
+
+    def test_restart_warm_fallback_then_new_data_and_account_switch(self):
+        import time
+        root = pathlib.Path(os.environ['CODEX_HOME'])
+        (root / 'auth.json').touch()
+        directory = root / 'cache'
+        server = """import json,sys,time
+json.loads(sys.stdin.readline())
+print(json.dumps({'id':0,'result':{}}), flush=True)
+sys.stdin.readline()
+quota = json.loads(sys.stdin.readline())
+proof = json.loads(sys.stdin.readline())
+identity={'account':{'type':'chatgpt'},'userId':'user','workspaceRouting':{'chatgptAccountId':'ws'}}
+print(json.dumps({'id':proof['id'],'result':identity}),flush=True)
+time.sleep(.15)
+result={'rateLimits':{'primary':{'usedPercent':22,'windowDurationMins':300,'resetsAt':int(time.time())+500}}}
+print(json.dumps({'id':quota['id'],'result':result}),flush=True)
+for line in sys.stdin: pass
+"""
+        cli = self._server(server)
+        login = reader._credential_file_version()
+        cache = reader._RestartCache(directory, cli)
+        now = int(time.time())
+        cache.verify({'account':{'type':'chatgpt'},'userId':'user','workspaceRouting':{'chatgptAccountId':'ws'}},
+                     login, now)
+        cache.save(reader.normalize_limits({'rateLimits':{'primary':{
+            'usedPercent':95,'windowDurationMins':300,'resetsAt':now+500}}}, now-30), login)
+        data, control = self._watch(server, cli=cli, cache_dir=directory)
+        self.assertEqual(data.get(timeout=4)['windows'][0]['remaining_percent'], 5)
+        self.assertEqual(data.get(timeout=3)['windows'][0]['remaining_percent'], 78)
+        control.write('{"stop":true}\n')
+        pathlib.Path(cli + '.py').write_text(server.replace("'userId':'user'", "'userId':'other'"))
+        data, _ = self._watch(server, cli=cli, cache_dir=directory)
+        self.assertNotIn('type', data.get(timeout=4), 'The other account cannot reuse a prior value')
+
+    def test_default_reader_accepts_reply_past_four_seconds(self):
+        server = SLOW_RESET_DETAILS_SERVER.replace('    result =', '    time.sleep(4.25)\n    result =')
+        snapshots, _ = self._watch(server, timeout=None)
+        self.assertEqual(snapshots.get(timeout=9)['status'], 'ok')
+
     def test_polling_skips_slow_reset_credit_details(self):
         traces = []
         snapshots, _ = self._watch(SLOW_RESET_DETAILS_SERVER, interval=0.1, timeout=1,
@@ -527,19 +771,19 @@ for line in sys.stdin:
         self.assertEqual(snapshots.get(timeout=3), {'type': 'quota_refresh_feedback', 'id': token, 'outcome': 'deferred'})
         self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
 
-    def _watch(self, script, interval=60, timeout=3, diagnostic=None, background_interval=60, manual_interval=0):
+    def _watch(self, script, interval=60, timeout=3, diagnostic=None, background_interval=60, manual_interval=0, cache_dir=None, cli=None):
         import os, queue, threading
-        fake = self._server(script)
+        fake = cli or self._server(script)
         incoming, outgoing = os.pipe()
         control = os.fdopen(incoming)
         writer = os.fdopen(outgoing, 'w', buffering=1)
         snapshots, errors = queue.Queue(), []
         def run():
             try:
-                reader.watch_limits(fake, timeout=timeout, interval=interval,
+                reader.watch_limits(fake, **({} if timeout is None else {'timeout': timeout}), interval=interval,
                                     background_interval=background_interval,
                                     control=control, emit=snapshots.put, diagnostic=diagnostic,
-                                    manual_interval=manual_interval)
+                                    manual_interval=manual_interval, cache_dir=cache_dir)
             except Exception as exc:
                 errors.append(exc)
         worker = threading.Thread(target=run, daemon=True)
@@ -1011,6 +1255,22 @@ for line in sys.stdin:''').replace("'usedPercent':82", "'usedPercent':startup_us
         self.assertEqual(snapshots.get(timeout=0.65)['status'], 'ok')
         self.assertEqual([r['reason'] for r in traces if r['event'] == 'request-start'],
                          ['startup', 'periodic', 'foreground'])
+
+    def test_return_to_foreground_caps_pending_background_timeout(self):
+        from unittest.mock import patch
+        server, _ = self._attempt_server('    if count == 2: time.sleep(30)')
+        traces = []
+        with patch.object(reader, 'FOREGROUND_TIMEOUT_CAP', 1.5):
+            snapshots, control = self._watch(server, interval=0.4, background_interval=4,
+                                             timeout=0.7, diagnostic=traces.append)
+            self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+            control.write('{"active":false}\n')
+            self.assertEqual(snapshots.get(timeout=8)['message'], '读取额度超时')
+            control.write('{"active":true}\n')
+            self.assertEqual(snapshots.get(timeout=3)['status'], 'ok')
+        starts = [r['at_ms'] for r in traces if r['event'] == 'request-start']
+        self.assertGreaterEqual(starts[2] - starts[1], 1490)
+        self.assertLess(starts[2] - starts[1], 4000)
 
     def test_rate_limit_backs_off_and_retains_quota_across_focus_changes(self):
         import queue, tempfile

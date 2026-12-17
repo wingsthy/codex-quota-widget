@@ -1003,13 +1003,13 @@ final class ComposerLocator {
         canRetryMissingControlsSoon && passRejection == .anchorMissing && cachedEditor != nil
     }
     var searchInProgress: Bool { search != nil && !sidebarCoverage.hidden }
+    var placementRejection: PlacementRejection? { sidebarCoverage.hidden ? .sidebarCovered : passRejection }
 
     // Called on the lookup queue from already collected data. No AX query.
     func recoveryTraceFields(startedAt: TimeInterval) -> String {
         let anchor = cachedIndicator.map { $0.kind == .nativeRing ? "native-ring" : "model-button" } ?? "none"
         let freshAnchor = cachedIndicator.map { $0.readAt >= startedAt } ?? false
-        let rejection: PlacementRejection? = sidebarCoverage.hidden ? .sidebarCovered : passRejection
-        let reason = rejection.map { " reason=\($0.rawValue)" } ?? ""
+        let reason = placementRejection.map { " reason=\($0.rawValue)" } ?? ""
         let question = questionTrace.map { " question=\($0)" } ?? ""
         let clearance = gapTrace.map { trace in
             let probe = trace.menuProbe.map { " menu_probe=\($0)" } ?? ""

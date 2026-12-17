@@ -2,7 +2,16 @@ import Foundation
 
 @main
 struct QuotaImageInstallTests {
-    static func main() throws {
+    @MainActor static func main() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try child.run()
+        let pid = child.processIdentifier
+        child.waitUntilExit()
+        precondition(QuotaImageLauncher.processState(pid) == .gone)
+        precondition(QuotaImageLauncher.processState(getpid()) == .alive)
+        precondition(QuotaImageLauncher.processState(0) == .unknown)
+        precondition(QuotaImageLauncher.processState(-1) == .unknown)
         let fm = FileManager.default
         let source = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = fm.temporaryDirectory.appendingPathComponent("Quota Image Test \(UUID())")

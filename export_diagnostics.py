@@ -15,7 +15,7 @@ STATES = {
     'permission': {'true', 'false'},
     'overlay-instance': {'duplicate-blocked', 'lock-unavailable'},
     'activity': {'true', 'false'},
-    'quota-status': {'available', 'timeout', 'connection-failed', 'connection-closed', 'rpc-error',
+    'quota-status': {'restored', 'available', 'timeout', 'connection-failed', 'connection-closed', 'rpc-error',
                      'transient-rpc-error', 'rate-limited', 'auth-unavailable', 'missing-windows', 'invalid-response',
                      'launch-failed', 'cli-missing'},
     'quota-backoff': {'timeout', 'rate-limited'},
@@ -24,6 +24,7 @@ STATES = {
                          'model-hit-unavailable', 'model-hit-mismatch', 'model-hit-unconfirmed', 'no-free-gap',
                          'sidebar-covered', 'menu-covered'},
     'placement-recovery': {'scheduled', 'fired', 'cancelled', 'skipped', 'stopped', 'result'},
+    'placement-gap': {'missing', 'realigned'},
     'attachment': {'native-ring', 'model-button', 'question-card', 'question-card-without-footer'},
     'background': {'visible', 'visible-screen-overlay-verified', 'covered', 'screen-overlay-unconfirmed',
                    'fallback-layout-or-space-change', 'fallback-exposure-budget', 'fallback-query-budget',
@@ -36,7 +37,7 @@ EVENTS = set(STATES) | {'quota-started', 'presentation', 'routine-summary', 'tim
                        'lookup-slow', 'presentation-slow', 'anchor-slow', 'draw-slow', 'diagnostics-dropped',
                        'appearance-updated', 'operation-error'}
 NUMBERS = {'count', 'elapsed_ms', 'gap_min_ms', 'gap_max_ms', 'duration_max_ms', 'in_flight_max', 'repeated',
-           'foreground_interval_s', 'background_interval_s', 'request_timeout_s', 'backoff_ms',
+           'foreground_interval_s', 'background_interval_s', 'request_timeout_s', 'first_read_timeout_s', 'backoff_ms',
            'consecutive_timeouts', 'source_records', 'select_ms', 'select_calls', 'send_ms', 'stdout_bytes',
            'messages', 'unmatched_replies', 'thread_cpu_ms', 'deadline_late_ms', 'episode_ms', 'max_call_ms',
            'wall_ms', 'cpu_ms', 'read_wall_ms', 'non_read_wall_ms', 'capacity'}
@@ -61,15 +62,17 @@ EVENT_LABELS = {
     'quota-started': '额度读取已启动', 'quota-status': '额度状态', 'quota-backoff': '额度查询退避', 'timeout-source': '超时诊断',
     'timeout-recovered': '额度读取已恢复', 'placement': '定位状态', 'placement-reason': '定位原因',
     'placement-recovery': '定位补查', 'attachment': '定位锚点', 'presentation': '圆环显示',
+    'placement-gap': '前台定位超过 2 秒',
     'background': '后台可见性', 'routine-summary': '常规统计', 'lookup-slow': '定位读取耗时',
     'presentation-slow': '界面更新耗时', 'anchor-slow': '锚点读取耗时', 'draw-slow': '绘制耗时',
     'diagnostics-dropped': '诊断记录达到上限', 'appearance-updated': '样式已更新', 'operation-error': '操作失败',
 }
 STATE_LABELS = {
+    'placement-gap': {'missing': '尚未对齐', 'realigned': '重新对齐'},
     'permission': {'true': '已授权', 'false': '未授权'},
     'overlay-instance': {'duplicate-blocked': '已阻止重复启动', 'lock-unavailable': '无法取得实例锁'},
     'activity': {'true': '前台', 'false': '后台'},
-    'quota-status': {'available': '已读到额度', 'timeout': '读取超时', 'auth-unavailable': '登录不可用',
+    'quota-status': {'restored': '已恢复上次额度', 'available': '已读到额度', 'timeout': '读取超时', 'auth-unavailable': '登录不可用',
                      'transient-rpc-error': '接口暂时不可用', 'rate-limited': '接口限流', 'cli-missing': '找不到 CLI', 'launch-failed': '无法启动 CLI',
                      'connection-failed': '连接失败', 'connection-closed': '连接已关闭', 'rpc-error': '接口调用失败',
                      'missing-windows': '响应中缺少额度周期', 'invalid-response': '响应格式异常'},
@@ -120,7 +123,7 @@ DETAIL_LABELS = {
     'menu_closed': '收到菜单关闭通知', 'gap_points': '遮挡检查点数', 'gap_hits': '命中控件点数', 'menu_probe': '菜单命中位置',
     'menu_candidates': '菜单通知控件数', 'menu_bounds': '已确认菜单范围数',
     'gap_min_ms': '最短间隔', 'gap_max_ms': '最长间隔', 'duration_max_ms': '单次最长耗时', 'repeated': '合并次数',
-    'foreground_interval_s': '前台查询间隔', 'background_interval_s': '后台查询间隔', 'request_timeout_s': '请求超时上限',
+    'foreground_interval_s': '前台查询间隔', 'background_interval_s': '后台查询间隔', 'request_timeout_s': '常规请求超时上限', 'first_read_timeout_s': '首次查询超时上限',
     'backoff_ms': '重试间隔',
 }
 
@@ -130,16 +133,18 @@ ENGLISH_EVENTS = {
     'timeout-source': 'Timeout diagnostics', 'timeout-recovered': 'Quota read recovered',
     'placement': 'Placement status', 'placement-reason': 'Placement reason',
     'placement-recovery': 'Placement retry', 'attachment': 'Placement anchor', 'presentation': 'Visibility',
+    'placement-gap': 'Foreground placement over 2 seconds',
     'background': 'Background visibility', 'routine-summary': 'Routine summary', 'lookup-slow': 'Slow placement read',
     'presentation-slow': 'Slow interface update', 'anchor-slow': 'Slow anchor read', 'draw-slow': 'Slow draw',
     'diagnostics-dropped': 'Diagnostic records dropped', 'appearance-updated': 'Appearance updated',
     'operation-error': 'Operation failed',
 }
 ENGLISH_STATES = {
+    'placement-gap': {'missing': 'Still missing', 'realigned': 'Realigned'},
     'permission': {'true': 'Granted', 'false': 'Not granted'},
     'overlay-instance': {'duplicate-blocked': 'Duplicate launch blocked', 'lock-unavailable': 'Instance lock unavailable'},
     'activity': {'true': 'Foreground', 'false': 'Background'},
-    'quota-status': {'available': 'Available', 'timeout': 'Timed out', 'auth-unavailable': 'Sign-in required',
+    'quota-status': {'restored': 'Previous reading restored', 'available': 'Available', 'timeout': 'Timed out', 'auth-unavailable': 'Sign-in required',
                      'transient-rpc-error': 'Service temporarily unavailable', 'rate-limited': 'Rate limited',
                      'cli-missing': 'CLI missing', 'launch-failed': 'Could not start CLI',
                      'connection-failed': 'Connection failed', 'connection-closed': 'Connection closed',
@@ -191,7 +196,7 @@ ENGLISH_DETAILS = {
     'menu_candidates': 'Notified menu elements', 'menu_bounds': 'Confirmed menu bounds',
     'gap_min_ms': 'Min interval', 'gap_max_ms': 'Max interval', 'duration_max_ms': 'Longest request', 'repeated': 'Coalesced count',
     'foreground_interval_s': 'Foreground interval', 'background_interval_s': 'Background interval',
-    'request_timeout_s': 'Request timeout', 'backoff_ms': 'Retry interval',
+    'request_timeout_s': 'Request timeout', 'first_read_timeout_s': 'First read timeout', 'backoff_ms': 'Retry interval',
 }
 
 
@@ -218,6 +223,8 @@ def sanitize(record):
             return None
         result['state'] = state
     numbers = NUMBERS | RECOVERY_NUMBERS if event == 'placement-recovery' else NUMBERS
+    if event == 'placement-gap':
+        numbers = {'episode_ms', 'count', 'attempt', 'duration_max_ms'}
     for key in numbers:
         value = record.get(key)
         try:
@@ -227,6 +234,9 @@ def sanitize(record):
         if number is not None and math.isfinite(number) and 0 <= number <= 1e12:
             result[key] = number
     flags = ('ordered', 'on_screen', 'server_running')
+    if event == 'placement-gap':
+        if isinstance(record.get('reason'), str) and record['reason'] in STATES['placement-reason']:
+            result['reason'] = record['reason']
     if event == 'placement-recovery':
         flags += ('editor', 'fresh_anchor', 'interrupted', 'sidebar', 'searching', 'periodic', 'menu_opened', 'menu_closed')
         for key, allowed in RECOVERY_VALUES.items():
@@ -343,7 +353,12 @@ def text_event_lines(events, english):
                 label += ' · Hidden' if english else ' · 已隐藏'
             elif item.get('on_screen') is False:
                 label += ' · Temporarily not visible' if english else ' · 暂不可见'
-        details = [detail_text(key, value, state_labels, detail_labels, english) for key, value in sorted(item.items())
+        labels = detail_labels
+        if event == 'placement-gap':
+            labels = dict(detail_labels, count='Misses' if english else '未命中次数',
+                          attempt='Retry misses' if english else '其中补查未命中',
+                          duration_max_ms='Longest lookup' if english else '最长定位耗时')
+        details = [detail_text(key, value, state_labels, labels, english) for key, value in sorted(item.items())
                    if key not in ('event', 'state', 'instance', 'offset_seconds')]
         if details:
             label += '  |  ' + ', '.join(details) if english else '  ｜  ' + '，'.join(details)

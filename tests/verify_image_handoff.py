@@ -45,7 +45,7 @@ def check(directory, binary, mode):
     try:
         if mode not in ("fresh", "confirmation"):
             (root / "update").touch()
-            if mode in ("replace_failure", "early_exit"):
+            if mode in ("replace_failure", "early_exit", "changed_receipt", "one_click", "no_receipt"):
                 (root / mode).touch()
             if mode == "rollback":
                 (root / "fail").touch()
@@ -61,14 +61,21 @@ def check(directory, binary, mode):
             run("open", target)  # System Settings opens without the launcher's arguments.
             assert wait_for(root / "result") == "closed"
             assert time.monotonic() - started < 5, 'Did not close automatically before timeout'
+        elif mode == "one_click":
+            approval = wait_for(root / "approval")
+            run("open", "-n", "-W", mount / name, "--args", "--quota-update-consent=" + approval)
+            assert not (root / "result").exists(), "Unexpected acceptance of a different version, ID or PID"
+            assert wait_for(root / "started-2.0.0") != previous
         else:
             run("open", "-W", mount / name)
-        if mode in ("rollback", "replace_failure", "early_exit"):
+        if mode in ("rollback", "replace_failure", "early_exit", "changed_receipt", "no_receipt"):
             assert wait_for(root / "result") == "restored(true)", (root / "result").read_text()
             assert wait_for(root / "started-1.0.0") != previous
             assert (root / "started-2.0.0").is_file() == (mode != "replace_failure")
             if mode == "early_exit":
                 assert wait_for(root / "receipt") == "2.0.0"
+            if mode == "changed_receipt":
+                assert wait_for(root / "changed") == "yes"
         else:
             if mode == "upgrade":
                 assert wait_for(root / "result") == "ready", (root / "result").read_text()
@@ -86,5 +93,6 @@ if __name__ == "__main__":
         binary = directory / "fixture"
         run("swiftc", "QuotaLanguage.swift", "InstallLifecycle.swift", "QuotaUpdates.swift",
             "QuotaImageInstall.swift", "tests/ImageOpenFixture.swift", "-o", binary)
-        for scenario in ("fresh", "confirmation", "upgrade", "rollback", "replace_failure", "early_exit"):
+        for scenario in ("fresh", "confirmation", "upgrade", "one_click", "rollback", "replace_failure",
+                         "early_exit", "changed_receipt", "no_receipt"):
             check(directory, binary, scenario)

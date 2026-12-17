@@ -333,7 +333,7 @@ enum QuotaImageLauncher {
                     let fresh = destination == .installed(url)
                     let token = fresh ? try installer.beginFirstLaunch(version: version) : nil
                     defer { if let token { installer.clearFirstLaunch(token) } }
-                    while !(await open(url, support: fresh ? installer.support : nil, token: token ?? UUID())) {
+                    while await open(url, support: fresh ? installer.support : nil, token: token ?? UUID()) != .started {
                         progress.hide()
                         guard await retryOpen(at: url, support: installer.support, token: token) else { return }
                         progress.show(language.text("正在重新打开…", "Opening again…"))
@@ -341,12 +341,16 @@ enum QuotaImageLauncher {
                 case .update(let url):
                     progress.hide()
                     guard url == installer.target else { showUpgrade(at: url); return }
-                    guard confirmUpgrade() else { return }
+                    let prior = running(at: url)
+                    let confirmed = prior.count == 1 && QuotaUpdateConsent.consume(
+                        arguments: CommandLine.arguments, version: version, installedPID: prior[0].processIdentifier)
+                    guard confirmed || confirmUpgrade() else { return }
                     progress.show(language.text("正在准备更新，旧版仍可使用…", "Preparing the update…"))
                     let upgrade = try await Task.detached(priority: .userInitiated) {
                         try installer.stageUpgrade(source: source, at: url)
                     }.value
                     progress.show(language.text("正在更新并重新打开…", "Updating and reopening…"))
+                    if confirmed { QuotaUpdates.consumePreparedUpdate(version: version) }
                     let result = await finishUpgrade(upgrade, at: url, support: installer.support)
                     progress.hide()
                     switch result {
@@ -383,30 +387,73 @@ enum QuotaImageLauncher {
         let target = url.resolvingSymlinksInPath().path
         return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter {
             $0.processIdentifier != getpid() && !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().path == target
+                && processState($0.processIdentifier) != .gone
         }
     }
 
-    private static func open(_ url: URL, support: URL? = nil, token: UUID = UUID(), verifyUpdate: Bool = false) async -> Bool {
+    enum ProcessState { case alive, gone, unknown }
+
+    // Launch Services can lag behind a process exit. Signal 0 never sends a
+    // signal. Permission failures and invalid PIDs prove neither exit nor life.
+    static func processState(_ pid: pid_t) -> ProcessState {
+        guard pid > 0 else { return .unknown }
+        if Darwin.kill(pid, 0) == 0 { return .alive }
+        return errno == ESRCH ? .gone : .unknown
+    }
+
+    private static func stop(_ app: NSRunningApplication, pid: pid_t) async -> Bool {
+        let state = processState(pid)
+        guard state == .alive else { return state == .gone }
+        if !app.isTerminated, app.processIdentifier == pid, NSRunningApplication(processIdentifier: pid) == app {
+            _ = app.terminate()
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while processState(pid) == .alive && ProcessInfo.processInfo.systemUptime < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return processState(pid) == .gone
+    }
+
+    private enum LaunchResult { case started, failed, unsafeToReplace }
+
+    private static func open(_ url: URL, support: URL? = nil, token: UUID = UUID(),
+                             verifyUpdate: Bool = false) async -> LaunchResult {
         let config = NSWorkspace.OpenConfiguration()
         config.allowsRunningApplicationSubstitution = false
         config.addsToRecentItems = false
         config.arguments = [handoff]
         if support != nil { config.arguments.append(QuotaLaunchStatus.prefix + token.uuidString) }
-        guard let app = try? await NSWorkspace.shared.openApplication(at: url, configuration: config),
-              app.processIdentifier != getpid(), app.bundleIdentifier == Bundle.main.bundleIdentifier,
-              app.bundleURL?.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path else { return false }
-        guard let support else { return !app.isTerminated }
+        guard let app = try? await NSWorkspace.shared.openApplication(at: url, configuration: config) else { return .failed }
+        let pid = app.processIdentifier
+        guard pid > 0, pid != getpid(), app.bundleIdentifier == Bundle.main.bundleIdentifier,
+              app.bundleURL?.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path else {
+            return .unsafeToReplace
+        }
+        func stillRunning() -> Bool {
+            let matches = running(at: url)
+            return matches.count == 1 && matches[0] == app && matches[0].processIdentifier == pid
+                && !app.isTerminated && processState(pid) == .alive
+        }
+        guard let support else {
+            if verifyUpdate { try? await Task.sleep(nanoseconds: 500_000_000) }
+            return stillRunning() ? .started : .failed
+        }
+        func hasReceipt() -> Bool {
+            QuotaImageInstall.confirms(QuotaLaunchStatus.read(in: support), token: token, version: version, pid: pid)
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + 10
-        while !app.isTerminated && ProcessInfo.processInfo.systemUptime < deadline {
-            if QuotaImageInstall.confirms(QuotaLaunchStatus.read(in: support), token: token,
-                                          version: version, pid: app.processIdentifier) {
-                // Do not discard the old copy if the new process exits just after its receipt.
-                if verifyUpdate { try? await Task.sleep(nanoseconds: 500_000_000) }
-                return !app.isTerminated
+        while !app.isTerminated && processState(pid) == .alive && ProcessInfo.processInfo.systemUptime < deadline {
+            if hasReceipt() {
+                if !verifyUpdate { return .started }
+                // The first receipt alone cannot certify that startup survived.
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if hasReceipt(), stillRunning() { return .started }
+                break
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        return false
+        if verifyUpdate, !(await stop(app, pid: pid)) { return .unsafeToReplace }
+        return .failed
     }
 
     enum UpdateResult: Equatable { case ready, busy, restored(Bool), retained, unchanged }
@@ -415,12 +462,7 @@ enum QuotaImageLauncher {
         let old = running(at: url)
         guard old.count <= 1 else { return .busy }
         if let instance = old.first {
-            guard instance.terminate() else { return .busy }
-            let deadline = ProcessInfo.processInfo.systemUptime + 5
-            while !instance.isTerminated && ProcessInfo.processInfo.systemUptime < deadline {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            guard instance.isTerminated else { return .busy }
+            guard await stop(instance, pid: instance.processIdentifier) else { return .busy }
         }
         guard running(at: url).isEmpty else { return .busy }
         do { try upgrade.replace() }
@@ -428,7 +470,10 @@ enum QuotaImageLauncher {
             guard !old.isEmpty else { return .unchanged }
             return await reopenOriginal(upgrade, at: url)
         }
-        if await open(url, support: support, verifyUpdate: true) {
+        switch await open(url, support: support, verifyUpdate: true) {
+        case .unsafeToReplace: return .retained
+        case .failed: break
+        case .started:
             do {
                 try await Task.detached(priority: .utility) { try upgrade.commit() }.value
                 return .ready
@@ -445,7 +490,7 @@ enum QuotaImageLauncher {
         let verified = await Task.detached(priority: .userInitiated) { upgrade.canReopenOriginal(at: url) }.value
         guard verified else { return .unchanged }
         if !running(at: url).isEmpty { return .restored(true) }
-        return .restored(await open(url))
+        return .restored(await open(url, verifyUpdate: true) == .started)
     }
 
     private static func confirmUpgrade() -> Bool {
@@ -497,8 +542,8 @@ enum QuotaImageLauncher {
         panel.isFloatingPanel = false
         let localBeta = !QuotaRelease.isDeveloperIDBuild
         let detail = localBeta
-            ? language.text("若提示无法验证开发者，请核对来源和 SHA-256，再查看「隐私与安全性」。若提示已损坏或有恶意软件，请停止打开。",
-                            "If the developer is unverified, check the source and SHA-256 before reviewing Privacy & Security. Stop if macOS reports damage or malware.")
+            ? language.text("若 macOS 提示无法验证，请先核对来源和 SHA-256。确认可信后，在「隐私与安全性」找到「Codex Quota Overlay」，点「仍要打开」。若提示已损坏或有恶意软件，请停止。",
+                            "If macOS can't verify the app, check the source and SHA-256. Only if trusted, find Codex Quota Overlay in Privacy & Security and choose Open Anyway. Stop for damage or malware warnings.")
             : language.text("请在访达中检查已安装的应用。若 macOS 无法验证开发者，请停止打开并联系发布者。",
                             "Check the app in Finder. If macOS cannot verify the developer, stop and contact the distributor.")
         let message = NSTextField(wrappingLabelWithString: detail + "\n\n" + language.text(

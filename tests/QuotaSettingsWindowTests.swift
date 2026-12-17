@@ -5,7 +5,28 @@ struct QuotaSettingsWindowTests {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let defaults = UserDefaults(suiteName: "quota-settings-test-\(UUID().uuidString)")!
+        let suite = "quota-settings-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for enabled in [true, false] {
+            defaults.removeObject(forKey: "quotaUpdateFrequency")
+            defaults.set(enabled, forKey: "quotaAutoCheckUpdates")
+            var prefs = QuotaPreferences(defaults: defaults)
+            let expected: QuotaUpdateFrequency = enabled ? .daily : .never
+            precondition(prefs.updateFrequency == expected)
+            prefs.compactDates.toggle()
+            prefs.save(to: defaults)
+            precondition(QuotaPreferences(defaults: defaults).updateFrequency == expected)
+        }
+        defaults.set("unknown", forKey: "quotaUpdateFrequency")
+        precondition(QuotaPreferences(defaults: defaults).updateFrequency == .never)
+        for frequency in QuotaUpdateFrequency.allCases {
+            var prefs = QuotaPreferences(defaults: defaults)
+            prefs.updateFrequency = frequency
+            prefs.save(to: defaults)
+            precondition(QuotaPreferences(defaults: defaults).updateFrequency == frequency)
+            precondition(defaults.bool(forKey: "quotaAutoCheckUpdates") == (frequency != .never))
+        }
         let preferences = QuotaPreferencesWindow(preferences: QuotaPreferences(defaults: defaults),
             mode: .composer, updates: QuotaUpdates(defaults: defaults), save: { _ in },
             changeMode: { _ in }, changeStartup: { _ in }, appearance: {}, status: {},
@@ -25,6 +46,11 @@ struct QuotaSettingsWindowTests {
             if !window.isVisible || size != expected {
                 print("\(name) did not open with usable content: visible=\(window.isVisible) size=\(size), expected=\(expected)")
                 failures += 1
+            }
+            if controller === preferences {
+                preferences.showUpdateDetails()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+                if window.contentView?.bounds.size != expected { failures += 1 }
             }
             window.close()
         }

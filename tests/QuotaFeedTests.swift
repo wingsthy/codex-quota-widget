@@ -152,12 +152,46 @@ struct QuotaFeedTests {
             #"{"type":"quota_account_changed","logged_out":true}"#.utf8)) else {
             preconditionFailure("A logout must clear the reading as soon as the notification arrives")
         }
+        testRestartCache()
         testLastReadingAfterTimeout()
         testLaunchReadingRequiresUsableQuota()
         testPresentationDeadlines()
         testObservedResetDoesNotReturnWhenClockMovesBack()
         testRepeatedReadsPreserveObservedReset()
         print("Quota feed tests passed")
+    }
+
+    static func testRestartCache() {
+        let data = Data("""
+        {"type":"quota_restored","status":"ok","fetched_at":1000,"windows":[
+          {"bucket":"codex","window_minutes":300,"remaining_percent":7,"resets_at":1140},
+          {"bucket":"codex","window_minutes":10080,"remaining_percent":64,"resets_at":1800}]}
+        """.utf8)
+        guard case .restored(let value) = QuotaFeed.decodeRecord(data) else {
+            preconditionFailure("Restoring a quota must never count as a live read")
+        }
+        var reading = QuotaReading()
+        reading.update(.restored(value), uptime: 10)
+        guard case .available(let cached, cached: true) = reading.display(now: 1139, uptime: 11) else {
+            preconditionFailure("The original timestamp, not the fresh lifetime, governs restoration")
+        }
+        precondition(cached.fetched_at == 1000 && cached.windows[0].remaining_percent == 7)
+        reading.update(.failure(retainPrevious: true, reason: .timeout), uptime: 12)
+        guard case .available(let split, cached: true) = reading.display(now: 1140, uptime: 12) else {
+            preconditionFailure("The weekly period is still valid")
+        }
+        precondition(split.windows[0].displayState(at: Date(timeIntervalSince1970: 1140)).remainingPercent == nil)
+        precondition(split.windows[1].remaining_percent == 64)
+        guard case .unavailable = reading.display(now: 1600, uptime: 13) else {
+            preconditionFailure("A timeout must not extend the cache past ten minutes")
+        }
+        reading.update(.restored(value), uptime: 15)
+        reading.update(.accountChanged(loggedOut: false), uptime: 16)
+        precondition(reading.snapshot == nil)
+        reading.update(.snapshot(value), uptime: 17)
+        guard case .available(_, cached: false) = reading.display(now: 1001, uptime: 18) else {
+            preconditionFailure("New data must replace the restored state")
+        }
     }
 
     static func testObservedResetDoesNotReturnWhenClockMovesBack() {

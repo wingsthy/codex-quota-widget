@@ -109,7 +109,8 @@ struct InstalledStartupProbe {
             guard defaults.string(forKey: "quotaDisplayMode") == (pausedComposer ? "composer" : "menuBar"),
                   defaults.string(forKey: "quotaLanguage") == "english",
                   !defaults.bool(forKey: "quotaAlertsEnabled"), !defaults.bool(forKey: "quotaLocalHistory"),
-                  !defaults.bool(forKey: "quotaAutoCheckUpdates") else { exit(2) }
+                  !defaults.bool(forKey: "quotaAutoCheckUpdates"),
+                  defaults.string(forKey: "quotaUpdateFrequency") == "never" else { exit(2) }
             if pausedComposer {
                 guard arguments.contains("--startup-only"), let until = defaults.object(forKey: "quotaPauseUntil") as? Date,
                       (1...3600).contains(until.timeIntervalSinceNow) else { exit(2) }
