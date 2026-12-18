@@ -786,6 +786,10 @@ private struct QuotaSetupView: View {
             let configuration: ButtonStyleConfiguration
             private var hovering = State(initialValue: false)
 
+            init(configuration: ButtonStyleConfiguration) {
+                self.configuration = configuration
+            }
+
             var body: some View {
                 let opacity = configuration.isPressed ? 0.15 : (hovering.wrappedValue ? 0.09 : 0.05)
                 configuration.label
