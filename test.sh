@@ -26,7 +26,7 @@ suites = {
     'Appearance': ['QuotaAppearance.swift'],
     'QuotaSetup': setup,
     'QuotaGatewayUsage': ['QuotaGatewayUsage.swift'],
-    'QuotaUpdates': ['QuotaUpdates.swift'],
+    'QuotaUpdates': ['InstallLifecycle.swift', 'QuotaUpdates.swift'],
     'QuotaImageInstall': ['InstallLifecycle.swift', 'QuotaUpdates.swift', 'QuotaImageInstall.swift'],
     'QuotaUsage': ['QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift'],
     'QuotaUsageNotifications': ['QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift', 'QuotaUsageNotifications.swift'],

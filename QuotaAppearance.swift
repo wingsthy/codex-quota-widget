@@ -60,6 +60,12 @@ struct QuotaAppearance: Encodable, Equatable {
         return Self.color(normalColor) ?? .systemGreen
     }
 
+    func resetCreditColor(remainingDays: Int) -> NSColor {
+        if remainingDays < 3 { return Self.color(criticalColor) ?? .systemRed }
+        if remainingDays <= 7 { return Self.color(warningColor) ?? .systemOrange }
+        return Self.color(normalColor) ?? .systemGreen
+    }
+
     static func color(_ value: String) -> NSColor? {
         switch value {
         case "systemBlue": return .systemBlue

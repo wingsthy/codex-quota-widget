@@ -194,7 +194,7 @@ final class QuotaUpdates: ObservableObject {
     static var bundledHelper: URL? {
         let target = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications/Codex Quota Overlay.app", isDirectory: true)
-        guard !QuotaRelease.isDeveloperIDBuild, Bundle.main.bundleURL.standardizedFileURL == target.standardizedFileURL,
+        guard !QuotaRelease.isDeveloperIDBuild, QuotaAppLocation.current.standardizedFileURL == target.standardizedFileURL,
               Bundle.main.object(forInfoDictionaryKey: "QuotaDragInstall") as? Bool == true else { return nil }
         return Bundle.main.url(forResource: "open-update", withExtension: "sh")
     }
@@ -207,7 +207,7 @@ final class QuotaUpdates: ObservableObject {
         #endif
         self.init(defaults: defaults,
                   installed: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
-                  architecture: architecture, app: Bundle.main.bundleURL, helper: Self.bundledHelper,
+                  architecture: architecture, app: QuotaAppLocation.current, helper: Self.bundledHelper,
                   configuration: .ephemeral)
     }
 

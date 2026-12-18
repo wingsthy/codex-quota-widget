@@ -12,11 +12,15 @@ struct QuotaResetCredit: Decodable, Equatable {
         return max(1, Int((100 * min(1, remaining / duration)).rounded()))
     }
 
-    func remainingLabel(at now: Date, language: QuotaLanguage, calendar: Calendar = .current) -> String {
-        guard let expiresAt else { return language.text("长期有效", "No expiry") }
+    func remainingDays(at now: Date, calendar: Calendar = .current) -> Int? {
+        guard let expiresAt, Double(expiresAt) > now.timeIntervalSince1970 else { return nil }
         let end = Date(timeIntervalSince1970: TimeInterval(expiresAt))
-        guard end > now else { return language.text("已到期", "Expired") }
-        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: end)).day ?? 0
+        return calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: end)).day
+    }
+
+    func remainingLabel(at now: Date, language: QuotaLanguage, calendar: Calendar = .current) -> String {
+        guard expiresAt != nil else { return language.text("长期有效", "No expiry") }
+        guard let days = remainingDays(at: now, calendar: calendar) else { return language.text("已到期", "Expired") }
         switch days {
         case 0: return language.text("今天到期", "Expires today")
         case 1: return language.text("明天到期", "Expires tomorrow")

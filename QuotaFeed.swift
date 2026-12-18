@@ -509,6 +509,10 @@ final class QuotaFeed {
         send(["usage_salt": salt as Any? ?? NSNull()])
     }
 
+    var canPrefetchCredits: Bool {
+        enabled && active && process != nil && manualRefresh == nil
+    }
+
     func refreshManually(creditDetails: Bool = false, completion: @escaping (ManualRefreshResult) -> Void) {
         if manualRefresh != nil {
             if !creditDetails, manualRefresh?.joinQuotaRead(completion) == true { return }
@@ -600,7 +604,7 @@ final class QuotaFeed {
         let useSavedSelection = hasRepairedSource || QuotaLaunchStatus.token(in: CommandLine.arguments) != nil
         let readerEnvironment = QuotaDistribution.current == .direct
             ? CodexCLIConfiguration.directReaderEnvironment(inherited)
-            : PythonRuntime.installedReaderEnvironment(inherited, bundle: Bundle.main.bundleURL, useSavedSelection: useSavedSelection)
+            : PythonRuntime.installedReaderEnvironment(inherited, bundle: QuotaAppLocation.current, useSavedSelection: useSavedSelection)
         source = Source(environment: readerEnvironment)
         let failed = failedDesktopExecutable.flatMap { $0.matches(readerEnvironment) ? $0 : nil }
         failedDesktopExecutable = nil
@@ -789,7 +793,7 @@ final class QuotaFeed {
     private func saveDesktopRecovery(after snapshot: QuotaSnapshot) {
         guard let recovery = desktopRecovery, snapshot.hasUsableWindow(at: Date()) else { return }
         desktopRecovery = nil
-        let app = Bundle.main.bundleURL
+        let app = QuotaAppLocation.current
         let home = FileManager.default.homeDirectoryForCurrentUser
         let token = epoch
         DispatchQueue.global(qos: .utility).async { [weak self] in

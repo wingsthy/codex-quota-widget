@@ -1510,16 +1510,53 @@ for line in sys.stdin:
         self.assertNotEqual(records[0]['pid'], records[1]['pid'])
         self.assertGreaterEqual(records[1]['at'] - records[0]['at'], 0.95)
 
-    def test_transient_rpc_errors_keep_reading_until_login_failure(self):
-        import tempfile
-        from unittest.mock import patch
+    def test_reconnect_timeout_retains_only_verified_live_quota(self):
+        # The reader sees a valid quota, a 503, then a stalled replacement
+        # server. Only an unchanged, previously verified scope may survive.
+        root = pathlib.Path(os.environ['CODEX_HOME'])
+        (root / 'auth.json').touch()
+        for scenario in ('verified', 'unknown', 'expired', 'routing', 'replaced'):
+            with self.subTest(scenario=scenario):
+                script = """import json,sys,time,pathlib,os
+case = CASE
+marker = pathlib.Path(os.environ['CODEX_HOME']) / (case + '.started')
+assert json.loads(sys.stdin.readline())['method'] == 'initialize'
+if marker.exists():
+    if case == 'routing':
+        print(json.dumps({'method':'account/updated','params':{'authMode':'chatgpt','reason':'workspaceRoutingReady'}}),flush=True)
+    if case == 'replaced':
+        launcher = pathlib.Path(sys.argv[0]).with_suffix('')
+        launcher.unlink()
+        launcher.touch(mode=0o700)
+    time.sleep(30)
+marker.touch()
+print(json.dumps({'id':0,'result':{}}),flush=True)
+sys.stdin.readline()
+quota=json.loads(sys.stdin.readline())
+proof=json.loads(sys.stdin.readline())
+identity={'account':{'type':'chatgpt'},'userId':'fixture','workspaceRouting':{'chatgptAccountId':'test'}}
+print(json.dumps({'id':proof['id'],'result':{} if case=='unknown' else identity}),flush=True)
+expiry=int(time.time()) + (-1 if case=='expired' else 600)
+result={'rateLimits':{'primary':{'usedPercent':65,'windowDurationMins':300,'resetsAt':expiry}}}
+print(json.dumps({'id':quota['id'],'result':result}),flush=True)
+request=json.loads(sys.stdin.readline())
+error={'code':-32603,'message':'failed to fetch codex rate limits: GET https://example.test/usage failed: 503 Service Unavailable'}
+print(json.dumps({'id':request['id'],'error':error}),flush=True)
+for line in sys.stdin: pass
+""".replace('CASE', repr(scenario))
+                rows, control = self._watch(script, interval=.4, timeout=2, cache_dir=root / scenario)
+                try:
+                    self.assertEqual(rows.get(timeout=6)['status'], 'ok')
+                    failure = rows.get(timeout=6)
+                    self.assertEqual((failure['stage'], failure['message']), ('read', 'Codex 额度接口暂时不可用'))
+                    reconnect = rows.get(timeout=6)
+                    self.assertEqual((reconnect['stage'], reconnect['message']), ('initialize', '读取额度超时'))
+                    self.assertIs(reconnect['retain_previous'], scenario == 'verified')
+                finally:
+                    control.write('{"stop":true}\n')
 
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        env = patch.dict('os.environ', {'CODEX_HOME': tmp.name})
-        env.start()
-        self.addCleanup(env.stop)
-        (pathlib.Path(tmp.name) / 'auth.json').touch()
+    def test_transient_rpc_errors_keep_reading_until_login_failure(self):
+        (pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json').touch()
         server, _ = self._attempt_server('''    errors = {
         2: 'failed to fetch codex rate limits: GET https://example.test/wham/usage failed: 503 Service Unavailable; content-type=text/plain; body=PRIVATE',
         3: 'failed to fetch codex rate limits: error sending request for url (https://example.test/wham/usage)',
@@ -1531,17 +1568,35 @@ for line in sys.stdin:
     if count in errors:
         print(json.dumps({'id':request['id'],'error':{'code':-32603,'message':errors[count]}}), flush=True)
         continue''')
+        # After a 401 the reader checks the account mode. Reply explicitly
+        # instead of crashing the fake server on that extra, non-quota RPC.
+        marker = "    assert request['method'] == 'account/rateLimits/read'"
+        server = server.replace(marker, """    if request['method'] == 'account/read':
+        print(json.dumps({'id':request['id'],'result':{'account':None}}),flush=True)
+        continue
+""" + marker)
         traces = []
-        snapshots, _ = self._watch(server, interval=1.5, timeout=1.0, diagnostic=traces.append)
-        self.assertEqual(snapshots.get(timeout=4)['status'], 'ok')
-        for retain in (True, True, True, False, False):
-            failure = snapshots.get(timeout=4)
-            self.assertEqual(failure['status'], 'unavailable')
-            self.assertIs(failure.get('retain_previous'), retain)
-            self.assertNotIn('PRIVATE', str(failure))
-            self.assertNotIn('example.test', str(failure))
-        self.assertEqual(snapshots.get(timeout=4)['status'], 'ok')
-        self.assertIs(snapshots.get(timeout=4).get('retain_previous'), False)
+        # This case tests error classification, not a one-second startup SLA.
+        # The deliberate 30s stall still exceeds the fixture's RPC deadline.
+        snapshots, _ = self._watch(server, interval=1.5, timeout=3, diagnostic=traces.append)
+        def expect(attempt, message=None, retain=None):
+            item = snapshots.get(timeout=8)
+            context = [(t['event'], t.get('stage'), t.get('outcome'), t.get('duration_ms'))
+                       for t in traces[-6:]]
+            expected = ('unavailable', 'read', message, retain) if message else ('ok', None, None, None)
+            self.assertNotIn('PRIVATE', str(item))
+            self.assertNotIn('example.test', str(item))
+            self.assertEqual(tuple(item.get(k) for k in ('status', 'stage', 'message', 'retain_previous')),
+                             expected, (attempt, context))
+
+        expect(1)
+        expect(2, 'Codex 额度接口暂时不可用', True)
+        expect(3, 'Codex 额度接口暂时不可用', True)
+        expect(4, '读取额度超时', True)
+        expect(5, 'Codex 登录不可用', False)
+        expect(6, 'Codex 额度接口暂时不可用', False)
+        expect(7)
+        expect(8, 'Codex 登录不可用', False)
         self.assertNotIn('example.test', str(traces))
         self.assertLessEqual(max(t['in_flight'] for t in traces), 1)
 

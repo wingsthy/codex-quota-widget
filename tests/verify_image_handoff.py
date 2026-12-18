@@ -43,7 +43,7 @@ def check(directory, binary, mode):
     run("hdiutil", "create", "-quiet", "-format", "UDZO", "-srcfolder", image, dmg)
     run("hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint", mount, dmg)
     try:
-        if mode not in ("fresh", "confirmation"):
+        if mode not in ("fresh", "confirmation", "same-process", "relocated"):
             (root / "update").touch()
             if mode in ("replace_failure", "early_exit", "changed_receipt", "one_click", "no_receipt"):
                 (root / mode).touch()
@@ -53,12 +53,26 @@ def check(directory, binary, mode):
             run("open", target)
             previous = wait_for(root / "started-1.0.0")
             (root / "started-1.0.0").unlink()
-        if mode == "confirmation":
+        if mode == "relocated":
+            # Launch Services runs the same signed app under a temporary path.
+            # Supply only the mount origin in the fixture, without touching Gatekeeper.
+            make(target, "2.0.0")
+            moved = root / "AppTranslocation" / token / "d" / name
+            shutil.copytree(target, moved)
             (root / mode).touch()
+            run("open", "-W", moved)
+            assert not (root / "reentered").exists(), "Installed copy ran setup again"
+            assert wait_for(root / "started-2.0.0")
+        elif mode in ("confirmation", "same-process"):
+            (root / "confirmation").touch()
+            if mode == "same-process":
+                (root / mode).touch()
             run("open", mount / name)
-            assert wait_for(root / "waiting") == "2.0.0"
+            waiting = wait_for(root / "waiting")
+            assert waiting == "2.0.0", waiting
             started = time.monotonic()
-            run("open", target)  # System Settings opens without the launcher's arguments.
+            if mode == "confirmation":
+                run("open", target)  # System Settings opens without the launcher's arguments.
             assert wait_for(root / "result") == "closed"
             assert time.monotonic() - started < 5, 'Did not close automatically before timeout'
         elif mode == "one_click":
@@ -68,7 +82,11 @@ def check(directory, binary, mode):
             assert wait_for(root / "started-2.0.0") != previous
         else:
             run("open", "-W", mount / name)
-        if mode in ("rollback", "replace_failure", "early_exit", "changed_receipt", "no_receipt"):
+        if mode == "relocated":
+            assert not (root / "receipt").exists(), "Ordinary Finder launch created a receipt"
+        elif mode == "same-process":
+            assert not (root / "started-2.0.0").exists(), "Unexpected retry"
+        elif mode in ("rollback", "replace_failure", "early_exit", "changed_receipt", "no_receipt"):
             assert wait_for(root / "result") == "restored(true)", (root / "result").read_text()
             assert wait_for(root / "started-1.0.0") != previous
             assert (root / "started-2.0.0").is_file() == (mode != "replace_failure")
@@ -93,6 +111,6 @@ if __name__ == "__main__":
         binary = directory / "fixture"
         run("swiftc", "QuotaLanguage.swift", "InstallLifecycle.swift", "QuotaUpdates.swift",
             "QuotaImageInstall.swift", "tests/ImageOpenFixture.swift", "-o", binary)
-        for scenario in ("fresh", "confirmation", "upgrade", "one_click", "rollback", "replace_failure",
+        for scenario in ("fresh", "confirmation", "relocated", "same-process", "upgrade", "one_click", "rollback", "replace_failure",
                          "early_exit", "changed_receipt", "no_receipt"):
             check(directory, binary, scenario)

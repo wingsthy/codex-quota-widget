@@ -7,10 +7,16 @@ First use
 
 If macOS cannot verify the developer
 Files ending in self-signed-beta.dmg are self-signed and not notarized. Verify the source and SHA-256, then read the “Can't Open” guide in “安装帮助 · Help” on the disk image.
-Confirm macOS prompts yourself. The waiting window closes when the installed copy starts (up to 2 minutes). If the app does not start, choose Try Again or open it from ~/Applications.
+Confirm macOS prompts yourself. The waiting window closes when the installed copy starts (up to 2 minutes).
+If setup keeps reopening, choose Copy Diagnostics, close setup, eject the disk image, then open the indicator in ~/Applications. No repeated authorization is needed.
 For updates started from 1.6.115 or later, check Settings → About if the installer did not open. Only for an unverified self-signed Beta whose source and checksum you trust, look for Open Anyway beside the app in Privacy & Security. If the temporary image has ejected, download and verify the DMG manually before opening it.
 If macOS cannot verify the developer of a notarized download, or reports damage or malware, stop and contact the distributor.
 https://support.apple.com/en-us/102445
+
+1.6.125 Beta · Checking quota
+Click the menu bar icon or the composer ring for quota and reset credits. Choose Show Status for details. Normal checks run every 30 seconds in the foreground and every 60 seconds in the background.
+If the CLI times out while reconnecting, a previously verified reading may remain visible while the account, workspace, login and CLI still match. The original ten-minute limit and each quota reset still apply. Switching accounts clears the previous reading.
+Credit colors use local calendar days. Green means more than 7 days left, orange means 3 to 7 days and red means fewer than 3 days. If the list contains more entries than the available count, the indicator keeps the count and hides conflicting dates. It can check again after 60 seconds.
 
 Updates and removal
 Starting with 1.6.114, self-signed Betas in ~/Applications check for updates and download and verify compatible packages in the background. New installations check daily. Upgrades preserve your previous choice. In Settings → About, choose Daily, Weekly, Monthly, or Never. Check for Updates also works with Never selected. Choose Update Now in the overview or About to restart the indicator. macOS may still ask for confirmation.

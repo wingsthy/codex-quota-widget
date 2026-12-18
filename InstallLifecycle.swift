@@ -53,6 +53,57 @@ final class QuotaInstallLock {
     deinit { close(descriptor) }
 }
 
+// Gatekeeper can run a copy already in Applications through a read-only
+// nullfs mount. Use the original location for identity only. Resources and
+// executable code still come from the process's own, system-approved bundle.
+enum QuotaAppLocation {
+    static let current = resolve(Bundle.main.bundleURL)
+
+    static func resolve(_ bundle: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                        mountSource: (URL) -> URL? = mountedApplication) -> URL {
+        guard bundle.pathComponents.contains("AppTranslocation"),
+              let origin = mountSource(bundle) else { return bundle }
+        let name = "Codex Quota Overlay.app"
+        let personal = home.appendingPathComponent("Applications").appendingPathComponent(name, isDirectory: true)
+        let shared = URL(fileURLWithPath: "/Applications").appendingPathComponent(name, isDirectory: true)
+        guard bundle.lastPathComponent == name,
+              let installed = [personal, shared].first(where: {
+                  $0.resolvingSymlinksInPath().path == origin.standardizedFileURL.path
+              }) else { return bundle }
+        var info = stat()
+        guard lstat(installed.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              installed != personal || info.st_uid == getuid(),
+              let hash = signedHash(bundle), hash == signedHash(installed) else { return bundle }
+        return installed
+    }
+
+    private static func signedHash(_ url: URL) -> Data? {
+        var code: SecStaticCode?
+        var details: CFDictionary?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode), nil) == errSecSuccess,
+              SecCodeCopySigningInformation(code, [], &details) == errSecSuccess,
+              let hash = (details as NSDictionary?)?[kSecCodeInfoUnique] as? Data, !hash.isEmpty else { return nil }
+        return hash
+    }
+
+    private static func mountedApplication(_ bundle: URL) -> URL? {
+        var fs = statfs()
+        guard statfs(bundle.path, &fs) == 0, fs.f_flags & UInt32(MNT_RDONLY) != 0 else { return nil }
+        func string<T>(_ field: inout T) -> String? {
+            withUnsafeBytes(of: &field) { bytes in
+                guard let end = bytes.firstIndex(of: 0) else { return nil }
+                return String(bytes: bytes[..<end], encoding: .utf8)
+            }
+        }
+        guard string(&fs.f_fstypename) == "nullfs",
+              let mount = string(&fs.f_mntonname), let path = string(&fs.f_mntfromname),
+              path.hasPrefix("/"), mount.contains("/AppTranslocation/"),
+              bundle.resolvingSymlinksInPath().path == mount + "/d/" + bundle.lastPathComponent else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+}
+
 // The older installer keeps the account selection and login settings in its
 // LaunchAgent. A Finder upgrade must stay at the path that agent starts.
 enum QuotaDistribution: Equatable {
@@ -60,7 +111,7 @@ enum QuotaDistribution: Equatable {
 
     static let current = resolve(
         dragInstall: Bundle.main.object(forInfoDictionaryKey: "QuotaDragInstall") as? Bool == true,
-        app: Bundle.main.bundleURL, home: FileManager.default.homeDirectoryForCurrentUser)
+        app: QuotaAppLocation.current, home: FileManager.default.homeDirectoryForCurrentUser)
 
     static func resolve(dragInstall: Bool, app: URL, home: URL) -> Self {
         guard dragInstall else { return .legacy }

@@ -11,7 +11,8 @@
 2. 确认可信后，打开「系统设置 → 隐私与安全性」，向下滚动。
 3. 找到「Codex Quota Overlay」对应的「仍要打开」，按系统提示确认。
 
-若已完成复制，打开应用后等待窗口将自动收起（最长 2 分钟）。若仍未打开，点「重新打开」或从 ~/Applications 打开。
+若已完成复制，打开应用后等待窗口将自动收起（最长 2 分钟）。
+如果一直回到安装窗口，请先点「复制诊断信息」，关闭安装窗口并推出磁盘映像，再从 ~/Applications 打开圆环。无需重复授权。
 如果圆环已在菜单栏出现，无需再安装。公司设备没有此选项时，请联系管理员。
 
 https://support.apple.com/zh-cn/102445
@@ -29,7 +30,8 @@ Stop if the source is unknown, the checksum differs or macOS reports damage or m
 2. If you trust the download, open System Settings → Privacy & Security and scroll down.
 3. Find Codex Quota Overlay, choose Open Anyway and follow the macOS prompts.
 
-After copying, setup waits up to 2 minutes for the app to open. If needed, choose Try Again or open the copy in ~/Applications.
+After copying, setup waits up to 2 minutes for the app to open.
+If setup keeps reopening, choose Copy Diagnostics, close setup, eject the disk image, then open the indicator in ~/Applications. No repeated authorization is needed.
 Once the indicator appears in the menu bar, no reinstall is needed.
 If your organization manages your Mac and the option is missing, contact your administrator.
 

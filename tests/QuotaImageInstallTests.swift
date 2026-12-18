@@ -12,6 +12,19 @@ struct QuotaImageInstallTests {
         precondition(QuotaImageLauncher.processState(getpid()) == .alive)
         precondition(QuotaImageLauncher.processState(0) == .unknown)
         precondition(QuotaImageLauncher.processState(-1) == .unknown)
+        typealias Launch = QuotaImageLauncher.LaunchResult
+        precondition(Launch.validate(pid: 42, launcher: 42, matchesTarget: true) == .sameProcess)
+        precondition(Launch.validate(pid: 42, launcher: 42, matchesTarget: false) == .sameProcess)
+        precondition(Launch.validate(pid: 43, launcher: 42, matchesTarget: false) == .unexpectedCopy)
+        precondition(Launch.validate(pid: 43, launcher: 42, matchesTarget: true) == nil)
+        precondition(!Launch.sameProcess.canRetry && !Launch.multiple.canRetry && !Launch.unexpectedCopy.canRetry)
+        for language in [QuotaLanguage.chinese, .english] {
+            let issues: [Launch] = [.openFailed, .sameProcess, .receiptTimeout, .cancelled, .exited]
+            precondition(Set(issues.map { $0.explanation(language) }).count == issues.count)
+        }
+        let diagnostics = QuotaImageLauncher.diagnostics(issue: .sameProcess, expectsReceipt: false, instances: 0)
+        precondition(diagnostics.contains("sameProcess") && !diagnostics.contains("/") &&
+                     !diagnostics.contains(NSUserName()) && !diagnostics.contains("--quota"))
         let fm = FileManager.default
         let source = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = fm.temporaryDirectory.appendingPathComponent("Quota Image Test \(UUID())")
@@ -30,16 +43,38 @@ struct QuotaImageInstallTests {
 
         let first = try install.prepare(source: source)
         precondition(first == .installed(target))
+        // Finder can launch the installed copy through a read-only AppTranslocation
+        // mount. Replay the OS path mapping while using real signed bundles.
+        let relocated = root.appendingPathComponent("AppTranslocation/\(UUID())/d")
+            .appendingPathComponent(target.lastPathComponent, isDirectory: true)
+        try fm.createDirectory(at: relocated.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: target, to: relocated)
+        func resolve(_ origin: URL?) -> URL {
+            QuotaAppLocation.resolve(relocated, home: home, mountSource: { _ in origin })
+        }
+        precondition(QuotaAppLocation.resolve(relocated, home: home) == relocated,
+                     "A folder named AppTranslocation is not a relocated mount")
+        let launched = resolve(target)
+        guard launched == target && !QuotaImageInstall.isImage(launched) else {
+            print("FAIL: Installed copy routed back to image installer"); exit(1)
+        }
+        precondition(resolve(source) == relocated && resolve(nil) == relocated)
+        precondition(resolve(home.appendingPathComponent("Downloads/Codex Quota Overlay.app")) == relocated)
+        precondition(QuotaImageInstall.isImage(resolve(source)))
+        precondition(QuotaAppLocation.resolve(target, home: home, mountSource: { _ in fatalError() }) == target)
+        print("A relocated installed copy starts the indicator; a relocated image stays in setup.")
         let issued = Date()
         let invitation = try install.beginFirstLaunch(version: "1.6.112", now: issued)
         func pending(_ app: URL, _ version: String = "1.6.112", after: Double = 1) -> UUID? {
             install.firstLaunchToken(at: app, version: version, now: issued.addingTimeInterval(after))
         }
         precondition(pending(target) == invitation && pending(source) == nil)
+        precondition(pending(launched) == invitation && pending(resolve(source)) == nil)
         precondition(pending(target, "1.6.111") == nil && pending(target, after: 601) == nil)
         let movedTarget = home.appendingPathComponent("moved.app")
         try fm.moveItem(at: target, to: movedTarget)
         try fm.createDirectory(at: target, withIntermediateDirectories: false)
+        precondition(resolve(target) == relocated, "A replacement without matching code is not the installed copy")
         precondition(pending(target) == nil, "A different app at the same path must not inherit a handoff")
         try fm.removeItem(at: target)
         try fm.moveItem(at: movedTarget, to: target)
@@ -79,6 +114,8 @@ struct QuotaImageInstallTests {
             ], format: .xml, options: 0)
             try fm.createDirectory(at: agent.deletingLastPathComponent(), withIntermediateDirectories: true)
             try saved.write(to: agent)
+            precondition(QuotaAppLocation.resolve(relocated, home: oldHome, mountSource: { _ in oldTarget }) == relocated,
+                         "An older app at the same path cannot own this running copy")
             let update = try old.prepare(source: source)
             let afterUpdate = try Data(contentsOf: agent)
             precondition(update == .update(oldTarget) && saved == afterUpdate)

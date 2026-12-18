@@ -283,7 +283,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     private var pendingRelocationVisibility: RelocationVisibility?
     private var suppressPlacementQuotaHints = false
     private var repairingSource = false
-    private lazy var installedForSourceRepair = QuotaDistribution.current == .direct || PythonRuntime.isInstalled(Bundle.main.bundleURL)
+    private lazy var installedForSourceRepair = QuotaDistribution.current == .direct || PythonRuntime.isInstalled(QuotaAppLocation.current)
     private var sourceRepairMessage: String?
     private var installLaunch = QuotaLaunchStatus.token(in: CommandLine.arguments)
     private lazy var launchStatusPublisher: QuotaLaunchStatusPublisher = {
@@ -312,9 +312,9 @@ final class QuotaController: NSObject, NSApplicationDelegate {
             self.overviewPresentation.clearCreditDetails()
         }
         if case .failure(false, _, _) = value { self.overviewPresentation.clearCreditDetails() }
+        if case .restored = value { self.overviewPresentation.clearCreditDetails() }
         if case .snapshot(let snapshot) = value {
-            self.overviewPresentation.observeCreditCount(snapshot.reset_credits_available,
-                sampledAt: Date(timeIntervalSince1970: snapshot.fetched_at))
+            self.overviewPresentation.observeCreditSnapshot(snapshot)
             self.sourceRepairMessage = nil
             self.overviewPresentation.showSourceRepair(nil, busy: false)
             self.overviewPresentation.retainTrends(for: snapshot, now: Date())
@@ -325,6 +325,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         }
         self.lastRefresh = Date()
         self.quotaReading.update(value, uptime: ProcessInfo.processInfo.systemUptime)
+        if case .snapshot = value { self.prefetchCreditsIfNeeded() }
         self.render()
         self.scheduleQuotaPresentationChange()
         self.publishLaunchStatus()
@@ -554,7 +555,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         let settings = preferencesWindow
         settings?.showLoginStartup(loginStartup, busy: enabled != nil)
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let app = Bundle.main.bundleURL
+        let app = QuotaAppLocation.current
         preferencesQueue.async { [weak self, weak settings] in
             let result = Result {
                 if QuotaDistribution.current == .direct {
@@ -741,7 +742,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
             let installer = QuotaImageInstall(home: FileManager.default.homeDirectoryForCurrentUser,
                                               sharedApplications: URL(fileURLWithPath: "/Applications"))
-            if let token = installer.firstLaunchToken(at: Bundle.main.bundleURL, version: version),
+            if let token = installer.firstLaunchToken(at: QuotaAppLocation.current, version: version),
                installLaunch == nil || installLaunch == token {
                 installLaunch = token
                 overviewPresentation.showInstallTip = displayMode == .menuBar
@@ -842,6 +843,17 @@ final class QuotaController: NSObject, NSApplicationDelegate {
         case .displayMode(let mode): changeDisplayMode(mode)
         case .resume: setDisplayPause(.none)
         }
+    }
+
+    // Trigger only on a successful reading or activation, never from layout or animation.
+    private func prefetchCreditsIfNeeded() {
+        guard !preview, !repairingSource, displayPause == .none, quotaFeed.canPrefetchCredits else { return }
+        let now = Date()
+        guard case .available(let snapshot, false) = quotaReading.display(
+            now: now.timeIntervalSince1970, uptime: ProcessInfo.processInfo.systemUptime),
+            snapshot.hasUsableWindow(at: now) else { return }
+        overviewPresentation.prefetchCreditDetails(count: snapshot.reset_credits_available,
+                                                   now: now, load: loadCreditDetails)
     }
 
     private func loadCreditDetails(_ id: UUID) {
@@ -1058,7 +1070,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
 
     private func chooseQuotaSource() {
         guard !repairingSource, let window = setupWindow?.window else { return }
-        let app = Bundle.main.bundleURL
+        let app = QuotaAppLocation.current
         let home = FileManager.default.homeDirectoryForCurrentUser
         let panel = NSOpenPanel()
         panel.message = preferences.language.text("选择使用 ChatGPT 登录的 Codex CLI。将沿用当前账号目录，并先验证新来源可以读取额度。",
@@ -1882,6 +1894,7 @@ final class QuotaController: NSObject, NSApplicationDelegate {
     @objc private func foregroundChanged() {
         placementGap.reset()
         defer {
+            if setupCodexIsActive { prefetchCreditsIfNeeded() }
             updateSetup()
             publishLaunchStatus()
         }
@@ -2109,11 +2122,11 @@ final class QuotaController: NSObject, NSApplicationDelegate {
 struct QuotaOverlayApp {
     static func main() {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        if QuotaFirstOpen.acknowledgeIfRequested(in: QuotaAppearance.url.deletingLastPathComponent(), at: Bundle.main.bundleURL,
+        if QuotaFirstOpen.acknowledgeIfRequested(in: QuotaAppearance.url.deletingLastPathComponent(), at: QuotaAppLocation.current,
                                                 installedApp: home.appendingPathComponent("Applications/Codex Quota Overlay.app"),
                                                 version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
                                                 arguments: CommandLine.arguments) { return }
-        let bundle = Bundle.main.bundleURL
+        let bundle = QuotaAppLocation.current
         if !quotaPreview, QuotaDistribution.current != .legacy, QuotaImageInstall.isImage(bundle) {
             let installer = QuotaImageInstall(home: home, sharedApplications: URL(fileURLWithPath: "/Applications"))
             QuotaImageLauncher.run(source: bundle, installer: installer)

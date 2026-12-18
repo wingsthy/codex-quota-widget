@@ -358,7 +358,7 @@ final class QuotaSetupPresentation: ObservableObject {
     @Published var readyUpdate: String?
     @Published var installingUpdate = false
     @Published var statusWindowOpen = false
-    @Published var menuBarOpen = false
+    @Published var openPopover: QuotaOverviewSurface?
     @Published private(set) var awaitingComposerAccess = false
 
     // Only the explicit menu action can begin a request. Until access is
@@ -389,6 +389,9 @@ final class QuotaSetupPresentation: ObservableObject {
     @Published private(set) var creditDetails = CreditDetails.idle
     @Published private(set) var creditDetailsExpanded = false
 
+    private var creditAccount: String?
+    private var prefetchID: UUID?
+    private var nextPrefetch = Date.distantPast
     private var detailCount: Int?
     private var reuseUntil = Date.distantPast
     private var expiryAdjustment: (through: Date, remaining: Int)?
@@ -397,8 +400,24 @@ final class QuotaSetupPresentation: ObservableObject {
         if creditDetailsExpanded { creditDetailsExpanded = false }
     }
 
-    func clearCreditDetails(collapse: Bool = true) {
+    func observeCreditSnapshot(_ snapshot: QuotaSnapshot, now: Date = Date()) {
+        if let account = snapshot.verifiedUsageAccount {
+            if let creditAccount, creditAccount != account { clearCreditDetails() }
+            creditAccount = account
+        }
+        observeCreditCount(snapshot.reset_credits_available, now: now,
+                           sampledAt: Date(timeIntervalSince1970: snapshot.fetched_at))
+    }
+
+    func clearCreditDetails() {
+        creditAccount = nil
+        nextPrefetch = .distantPast
+        invalidateCreditRows(collapse: true)
+    }
+
+    private func invalidateCreditRows(collapse: Bool) {
         if collapse { collapseCreditDetails() }
+        prefetchID = nil
         expiryAdjustment = nil
         discardCreditRows()
     }
@@ -406,13 +425,14 @@ final class QuotaSetupPresentation: ObservableObject {
     private func discardCreditRows() {
         detailCount = nil
         reuseUntil = .distantPast
-        if creditDetails != .idle { creditDetails = .idle }
+        if let prefetchID { creditDetails = .loading(prefetchID) }
+        else if creditDetails != .idle { creditDetails = .idle }
     }
 
     // Only a new summary may override the count adjusted for expired rows.
     // Redrawing the same snapshot must not bring expired credits back.
     func observeCreditCount(_ count: Int?, now: Date = Date(), sampledAt: Date? = nil) {
-        if count == 0 { clearCreditDetails(); return }
+        if count == 0 { invalidateCreditRows(collapse: true); return }
         if case .loaded(let rows?) = creditDetails, !rows.isEmpty {
             var latestExpiry = Date.distantPast
             let valid = rows.filter { row in
@@ -442,11 +462,16 @@ final class QuotaSetupPresentation: ObservableObject {
             expiryAdjustment = nil
         }
         if let count, let previous = detailCount, count != previous {
-            if case .loading = creditDetails {
+            if prefetchID != nil {
+                // A renewal keeps the old rows visible until its summary arrives.
+                // Drop mismatched rows but keep the in-flight ID for the matching reply.
+                discardCreditRows()
+                detailCount = count
+            } else if case .loading = creditDetails {
                 // The detailed query publishes its new count immediately before its rows.
                 detailCount = count
             } else {
-                clearCreditDetails(collapse: false)
+                invalidateCreditRows(collapse: false)
             }
         } else if let count {
             detailCount = count
@@ -476,11 +501,40 @@ final class QuotaSetupPresentation: ObservableObject {
         return false
     }
 
+    func showsCreditDates(in surface: QuotaOverviewSurface) -> Bool {
+        if overview.cached { return hasCreditDates }
+        switch surface {
+        case .composer: return (creditCount ?? 0) > 0
+        case .menuBar: return canReadCredits || (creditCount ?? 0) > 0
+        case .statusWindow: return false // The full window has its own disclosure.
+        }
+    }
+
+    // Only called with a live foreground reading. A closed panel has no current
+    // overview, so use the feed count instead of the last displayed account.
+    func prefetchCreditDetails(count: Int?, now: Date = Date(), load: (UUID) -> Void) {
+        guard let count, count > 0, now >= nextPrefetch, prefetchID == nil else { return }
+        observeCreditCount(nil, now: now)
+        guard expiryAdjustment == nil else { return }
+        switch creditDetails {
+        case .idle: break
+        case .loaded where hasCreditDates && reuseUntil.timeIntervalSince(now) <= 60: break
+        default: return
+        }
+        // Renew during the final minute without replacing valid rows with a spinner.
+        let id = UUID()
+        prefetchID = id
+        nextPrefetch = now.addingTimeInterval(540)
+        detailCount = count
+        if !hasCreditDates { creditDetails = .loading(id) }
+        load(id)
+    }
+
     func prepareCreditDetails(now: Date = Date(), load: (UUID) -> Void) {
         guard !overview.cached else { return }
         observeCreditCount(nil, now: now)
         let count = creditCount
-        guard (count ?? 0) > 0 || ((menuBarOpen || statusWindowOpen) && canReadCredits) else { return }
+        guard (count ?? 0) > 0 || ((openPopover == .menuBar || statusWindowOpen) && canReadCredits) else { return }
         switch creditDetails {
         case .loading, .loaded: return
         case .idle, .failed:
@@ -498,14 +552,28 @@ final class QuotaSetupPresentation: ObservableObject {
     }
 
     func finishCreditDetails(_ id: UUID, result: CreditDetails, now: Date = Date()) {
-        guard creditDetails == .loading(id) else { return }
+        guard creditDetails == .loading(id) || prefetchID == id else { return }
+        if prefetchID == id {
+            prefetchID = nil
+            observeCreditCount(nil, now: now)
+            if hasCreditDates, result == .failed { return }
+        }
         if case .loaded(let dates) = result {
+            // Never choose arbitrary credits when the server lists more than it
+            // reports available. Recheck on the same schedule as missing dates.
+            if let dates, let count = detailCount, dates.count > count {
+                reuseUntil = now.addingTimeInterval(60)
+                creditDetails = .loaded(nil)
+                return
+            }
             if detailCount == nil, let dates, !dates.isEmpty { detailCount = dates.count }
             reuseUntil = now.addingTimeInterval(dates?.isEmpty == false ? 600 : 60)
         } else if result == .failed {
             reuseUntil = now.addingTimeInterval(30)
         }
         creditDetails = result
+        // A credit may expire between the reader response and main-thread delivery.
+        if case .loaded = result { observeCreditCount(nil, now: now) }
     }
     @Published var overview = QuotaSetupOverview(trusted: false, codexActive: false, aligned: false, obstructed: false)
     @Published var openError = false
@@ -520,7 +588,7 @@ final class QuotaSetupPresentation: ObservableObject {
         if value.mode != .menuBar || value.paused { cancelComposerRequest() }
         // A failed detail request must not block the mounted menu after quota recovers.
         if overview.cached, !value.cached, !value.windows.isEmpty, creditDetails == .failed {
-            clearCreditDetails(collapse: false)
+            invalidateCreditRows(collapse: false)
         }
         let changed = overview.updatedAt != value.updatedAt || overview.resetsAvailable != value.resetsAvailable
         observeCreditCount(changed ? value.resetsAvailable : nil, now: now, sampledAt: value.updatedAt)
@@ -579,11 +647,13 @@ enum QuotaSetupAction {
     case refresh, authorize, openAccessibilitySettings, openCodex, preferences, repairSource, relocate, showStatus, displayMode(QuotaDisplayMode), resume
 }
 
-private enum QuotaOverviewSurface { case composer, menuBar, statusWindow }
+enum QuotaOverviewSurface { case composer, menuBar, statusWindow }
 
 private struct QuotaSetupView: View {
     @AppStorage(QuotaGateway.dashboardKey) private var gatewayAddress = ""
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var presentation: QuotaSetupPresentation
     let location: QuotaOverviewSurface
@@ -593,19 +663,26 @@ private struct QuotaSetupView: View {
 
     private var overview: QuotaSetupOverview { presentation.overview }
     private func t(_ chinese: String, _ english: String) -> String { overview.language.text(chinese, english) }
-    private var surface: Color { Color(nsColor: .labelColor).opacity(compact && colorScheme == .light ? 0.028 : 0.045) }
+    private var lightMenu: Bool { location == .menuBar && colorScheme == .light }
+    private var surface: Color {
+        if lightMenu { return Color(red: 242 / 255, green: 242 / 255, blue: 247 / 255) }
+        return Color(nsColor: .labelColor).opacity(compact && colorScheme == .light ? 0.028 : 0.045)
+    }
+    private var separator: some View {
+        Divider().opacity(lightMenu && contrast == .standard ? 0.72 : 1)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, compact ? 12 : 20).padding(.vertical, compact ? 8 : 15)
-            Divider()
+            separator
             if location == .menuBar && presentation.showInstallTip {
                 Label(t("点击菜单栏圆环查看额度。只有在输入框旁显示圆环时，才需要辅助功能权限。",
                         "Click the menu bar ring to check quota. Only the composer ring needs Accessibility access."),
                       systemImage: "menubar.rectangle")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 20).padding(.vertical, 10)
-                Divider()
+                separator
             }
             if firstRun {
                 VStack(alignment: .leading, spacing: 6) {
@@ -613,7 +690,7 @@ private struct QuotaSetupView: View {
                     displayModePicker.pickerStyle(.segmented).labelsHidden()
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
-                Divider()
+                separator
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -642,13 +719,17 @@ private struct QuotaSetupView: View {
                 .padding(.horizontal, compact ? 10 : 20)
                 .padding(.vertical, compact ? 8 : 14)
             }
-            Divider()
+            separator
             footer.padding(.horizontal, compact ? 12 : 20).padding(.vertical, compact ? 6 : 11)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background {
             if location == .statusWindow { Color(nsColor: .windowBackgroundColor) }
             else if compact && colorScheme == .light { Color(nsColor: .textBackgroundColor) }
+            else if lightMenu {
+                // Keep the system material visible without letting a dark desktop tint the header.
+                Color.white.opacity(reduceTransparency || contrast == .increased ? 1 : 0.8)
+            }
         }
     }
 
@@ -667,22 +748,52 @@ private struct QuotaSetupView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-            Button { action(.refresh) } label: {
-                Group {
-                    if presentation.refreshFeedback == .refreshing, !reduceMotion {
-                        ProgressView().controlSize(.small).accessibilityHidden(true)
-                    } else {
-                        let feedback = presentation.refreshFeedback
-                        Image(systemName: feedback?.symbol ?? "arrow.clockwise")
-                            .foregroundStyle(feedback.map { Color(nsColor: $0.tint) } ?? Color.primary)
-                    }
+            Group {
+                if lightMenu && contrast == .standard {
+                    refreshButton.buttonStyle(LightMenuRefreshStyle())
+                } else {
+                    refreshButton
                 }
-                .frame(width: 16, height: 16)
             }
             .controlSize(compact ? .small : .large)
             .disabled(presentation.refreshFeedback == .refreshing)
             .accessibilityLabel(t("刷新额度", "Refresh quota"))
             .help(t("刷新额度", "Refresh quota"))
+        }
+    }
+
+    private var refreshButton: some View {
+        Button { action(.refresh) } label: {
+            Group {
+                if presentation.refreshFeedback == .refreshing, !reduceMotion {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                } else {
+                    let feedback = presentation.refreshFeedback
+                    Image(systemName: feedback?.symbol ?? "arrow.clockwise")
+                        .foregroundStyle(feedback.map { Color(nsColor: $0.tint) } ?? Color.primary)
+                }
+            }
+            .frame(width: 16, height: 16)
+        }
+    }
+
+    private struct LightMenuRefreshStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            RefreshLabel(configuration: configuration)
+        }
+
+        private struct RefreshLabel: View {
+            let configuration: ButtonStyleConfiguration
+            private var hovering = State(initialValue: false)
+
+            var body: some View {
+                let opacity = configuration.isPressed ? 0.15 : (hovering.wrappedValue ? 0.09 : 0.05)
+                configuration.label
+                    .frame(width: 44, height: 28)
+                    .background(Color.primary.opacity(opacity), in: Capsule())
+                    .contentShape(Capsule())
+                    .onHover { hovering.wrappedValue = $0 }
+            }
         }
     }
 
@@ -714,7 +825,7 @@ private struct QuotaSetupView: View {
                 .help(label)
                 if expanded {
                     VStack(alignment: .leading, spacing: 6) {
-                        Divider()
+                        separator
                         Text(t("到期日期", "Expiration dates")).font(.caption).foregroundStyle(.secondary)
                             .padding(.top, 3)
                         creditDates
@@ -729,12 +840,9 @@ private struct QuotaSetupView: View {
                 if !Task.isCancelled, presentation.statusWindowOpen, presentation.creditDetails == .idle { action(.prepareCreditDetails) }
             }
         } else {
-            let menu = location == .menuBar
             let historical = presentation.lastKnownResets
             let count = presentation.creditCount
-            let showDates = overview.cached
-                ? (location != .composer && presentation.hasCreditDates)
-                : (menu && count != 0 && (presentation.canReadCredits || count != nil))
+            let showDates = presentation.showsCreditDates(in: location)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Label(historical == nil ? t("可用重置次数", "Resets available") : t("上次可用重置次数", "Last known resets"),
@@ -748,7 +856,7 @@ private struct QuotaSetupView: View {
                     }
                 }
                 if showDates {
-                    Divider()
+                    separator
                     creditDates
                 }
             }
@@ -762,8 +870,8 @@ private struct QuotaSetupView: View {
 
     private var shouldPrepareCredits: Bool {
         guard presentation.canReadCredits else { return false }
-        return (location == .menuBar && presentation.menuBarOpen) ||
-            (location == .statusWindow && !firstRun && presentation.statusWindowOpen)
+        if location == .statusWindow { return !firstRun && presentation.statusWindowOpen }
+        return presentation.openPopover == location && presentation.showsCreditDates(in: location)
     }
 
     @ViewBuilder private var creditDates: some View {
@@ -790,13 +898,13 @@ private struct QuotaSetupView: View {
         case .loaded(let dates):
             if let dates, !dates.isEmpty {
                 ForEach(Array(dates.enumerated()), id: \.offset) { index, credit in
-                    if index > 0 { Divider().accessibilityHidden(true) }
+                    if index > 0 { separator.accessibilityHidden(true) }
                     let now = Date()
                     let validity = credit.remainingValidityPercent(at: now)
                     let relative = credit.remainingLabel(at: now, language: overview.language)
                     VStack(alignment: .leading, spacing: 3) {
-                        if let validity {
-                            progress(validity, tint: Color(nsColor: overview.appearance.progressColor(remainingPercent: validity)))
+                        if let validity, let days = credit.remainingDays(at: now) {
+                            progress(validity, tint: Color(nsColor: overview.appearance.resetCreditColor(remainingDays: days)))
                                 .padding(.bottom, 4)
                         }
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -922,12 +1030,12 @@ private struct QuotaSetupView: View {
             }
             .font(.caption).foregroundStyle(.secondary)
             if let budget = window.dailyBudget, !overview.cached {
-                Divider()
+                separator
                 Label(budget.title(in: overview.language), systemImage: "calendar.badge.clock")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if location == .statusWindow, overview.historyEnabled, !overview.cached, !window.resetDue, let key = window.historyKey {
-                Divider()
+                separator
                 QuotaTrendView(trend: presentation.trends[key], language: overview.language)
             }
         }
@@ -1266,7 +1374,7 @@ final class QuotaOverviewPopover: NSObject {
         if opening && !wasVisible { previousKeyWindow = NSApp.keyWindow }
         if opening || anchor?.window !== window { observeAnchor(window) }
         anchor = view
-        presentation.menuBarOpen = surface == .menuBar
+        presentation.openPopover = surface
         setContent(for: surface)
         prefersAbove = (preferredEdge == .maxY) != view.isFlipped
         layout(windowCount: windowCount)
@@ -1364,7 +1472,7 @@ final class QuotaOverviewPopover: NSObject {
 
     private func layout(windowCount: Int, relativeTo anchor: NSView) {
         self.windowCount = windowCount
-        guard let window = anchor.window,
+        guard let location, let window = anchor.window,
               let screen = window.screen ?? (location == .composer ? NSScreen.main : nil) else { return }
         let target = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
         let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 8)
@@ -1372,8 +1480,8 @@ final class QuotaOverviewPopover: NSObject {
         let composer = location == .composer
         let idealHeight = windowCount == 0 ? (composer ? 192 : 220)
             : (composer ? 144 : 200) + 198 * min(2, windowCount)
-        let creditHeight = !composer && windowCount > 0 && (presentation.canReadCredits || presentation.hasCreditDates)
-            ? 44 * min(2, presentation.creditCount ?? 2) : 0
+        let creditHeight = windowCount > 0 && presentation.showsCreditDates(in: location)
+            ? (composer ? 52 : 44) * min(2, presentation.creditCount ?? 2) : 0
         let width = min(composer ? 352 : 420, bounds.width)
         let tipHeight = !composer && presentation.showInstallTip ? 54 : 0
         let height = min(CGFloat(idealHeight + creditHeight + tipHeight), bounds.height)
@@ -1467,7 +1575,7 @@ final class QuotaOverviewPopover: NSObject {
         clickMonitors.removeAll()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        presentation.menuBarOpen = false
+        presentation.openPopover = nil
         anchor = nil
         if animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.ignoresMouseEvents = true

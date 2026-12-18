@@ -22,6 +22,20 @@ struct QuotaSetupTests {
         precondition(exact.remainingLabel(at: Date(timeIntervalSince1970: TimeInterval(nearExpiry)), language: .english) == "Expired")
         precondition(exact.remainingLabel(at: Date(timeIntervalSince1970: TimeInterval(nearExpiry - 172800)), language: .english) == "Expires in 2 days")
         precondition(QuotaResetCredit(expiresAt: nil).remainingLabel(at: now, language: .english) == "No expiry")
+        // Color boundaries follow the local date in the label, even at midnight.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let midnight = calendar.startOfDay(for: now)
+        for days in [2, 3, 7, 8] {
+            let expiry = calendar.date(byAdding: .day, value: days, to: midnight)!
+            let voucher = QuotaResetCredit(expiresAt: Int(expiry.timeIntervalSince1970))
+            let late = midnight.addingTimeInterval(86399)
+            precondition(voucher.remainingDays(at: late, calendar: calendar) == days)
+            precondition(voucher.remainingLabel(at: late, language: .english, calendar: calendar) == "Expires in \(days) days")
+            precondition(voucher.remainingDays(at: late.addingTimeInterval(1), calendar: calendar) == days - 1)
+            precondition(voucher.remainingDays(at: expiry, calendar: calendar) == nil)
+        }
+        precondition(QuotaResetCredit(expiresAt: nil).remainingDays(at: now) == nil)
         let credit = QuotaResetCredit(expiresAt: 1100, grantedAt: 100)
         for (timestamp, percent) in [(0, 100), (100, 100), (600, 50), (1000, 10), (1099, 1), (1100, 0), (1200, 0)] {
             precondition(credit.remainingValidityPercent(at: Date(timeIntervalSince1970: Double(timestamp))) == percent)
@@ -68,7 +82,7 @@ struct QuotaSetupTests {
         model.update(overview(cached: false))
         model.prepareCreditDetails(load: load)
         precondition(reads.count == 5)
-        model.menuBarOpen = true
+        model.openPopover = .menuBar
         model.prepareCreditDetails(load: load)
         model.prepareCreditDetails(load: load)
         precondition(reads.count == 6)
@@ -82,9 +96,156 @@ struct QuotaSetupTests {
         precondition(model.creditDetails == .idle && model.creditCount == nil)
     }
 
+    private static func testCreditPrefetch() {
+        let model = QuotaSetupPresentation()
+        let start = Date(timeIntervalSince1970: 1800000000)
+        func at(_ seconds: Int) -> Date { start.addingTimeInterval(Double(seconds)) }
+        func credit(_ expiry: Int) -> QuotaResetCredit {
+            QuotaResetCredit(expiresAt: Int(at(expiry).timeIntervalSince1970), grantedAt: 1799999900)
+        }
+        var reads: [UUID] = []
+        func load(_ id: UUID) { reads.append(id) }
+        func warm(_ time: Int, count: Int? = 1) {
+            model.prefetchCreditDetails(count: count, now: at(time), load: load)
+        }
+        warm(0, count: nil)
+        warm(0, count: 0)
+        precondition(reads.isEmpty)
+        // The overlay does not build an overview until a panel is opened.
+        warm(0)
+        warm(1)
+        precondition(reads.count == 1)
+        let window = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080,
+                                 remaining_percent: 0, resets_at: at(3000).timeIntervalSince1970)
+        let snapshot = QuotaSnapshot(status: "ok", fetched_at: start.timeIntervalSince1970,
+                                     windows: [window], reset_credits_available: 1)
+        model.update(QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                                       snapshot: snapshot, now: start), now: start)
+        model.prepareCreditDetails(now: at(2), load: load)
+        precondition(reads.count == 1)
+        let row = credit(2000)
+        model.finishCreditDetails(reads[0], result: .loaded([row]), now: at(5))
+        for tick in stride(from: 30, through: 540, by: 30) {
+            warm(tick)
+            model.prepareCreditDetails(now: at(tick), load: load)
+        }
+        precondition(reads.count == 1 && model.hasCreditDates)
+        warm(570)
+        model.prepareCreditDetails(now: at(571), load: load)
+        precondition(reads.count == 2 && model.creditDetails == .loaded([row]))
+        model.finishCreditDetails(reads[1], result: .failed, now: at(577))
+        precondition(model.hasCreditDates)
+        model.observeCreditCount(nil, now: at(605))
+        precondition(!model.hasCreditDates)
+        warm(610)
+        precondition(reads.count == 2, "A failed renewal must not turn into a polling loop")
+        model.prepareCreditDetails(now: at(611), load: load)
+        precondition(reads.count == 3, "On-demand reads must still work")
+        model.clearCreditDetails()
+        model.finishCreditDetails(reads[2], result: .loaded([row]), now: at(612))
+        warm(613)
+        precondition(reads.count == 4 && !model.hasCreditDates)
+        model.clearCreditDetails()
+        warm(614)
+        model.finishCreditDetails(reads[3], result: .loaded([row]), now: at(615))
+        precondition(reads.count == 5 && model.creditDetails == .loading(reads[4]))
+        model.finishCreditDetails(reads[4], result: .loaded([credit(616)]), now: at(616))
+        precondition(!model.hasCreditDates && model.creditCount == 0)
+        warm(617)
+        precondition(reads.count == 5)
+
+        // Expiry or logout during a renewal must not keep any old row alive.
+        model.clearCreditDetails()
+        warm(620)
+        model.finishCreditDetails(reads[5], result: .loaded([credit(1170)]), now: at(621))
+        warm(1165)
+        precondition(reads.count == 7 && model.hasCreditDates)
+        model.observeCreditCount(nil, now: at(1170))
+        precondition(!model.hasCreditDates && model.creditCount == 0)
+        model.clearCreditDetails()
+        model.finishCreditDetails(reads[6], result: .loaded([row]), now: at(1171))
+        precondition(model.creditDetails == .idle)
+    }
+
+    private static func testCreditRenewalCounts() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func at(_ seconds: Int) -> Date { start.addingTimeInterval(Double(seconds)) }
+        let first = QuotaResetCredit(expiresAt: 1_800_007_000)
+        let second = QuotaResetCredit(expiresAt: 1_800_008_000)
+        let window = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080,
+                                 remaining_percent: 42, resets_at: at(9000).timeIntervalSince1970)
+        for (old, count, rows) in [(1, 2, [first, second]), (2, 1, [second]), (1, 0, [first]),
+                                   (1, 1, [first, second]), (1, 2, [second])] {
+            let model = QuotaSetupPresentation()
+            var calls = [UUID]()
+            func load(_ id: UUID) { calls.append(id) }
+            func observe(_ n: Int, _ s: Int) {
+                let snapshot = QuotaSnapshot(status: "ok", fetched_at: at(s).timeIntervalSince1970,
+                                             windows: [window], reset_credits_available: n)
+                model.observeCreditSnapshot(snapshot, now: at(s))
+                model.update(QuotaSetupOverview(trusted: true, codexActive: true, aligned: true,
+                    obstructed: false, snapshot: snapshot, now: at(s)), now: at(s))
+            }
+            observe(old, 0)
+            model.prefetchCreditDetails(count: old, now: at(0), load: load)
+            model.finishCreditDetails(calls[0], result: .loaded(old == 1 ? [first] : [first, second]), now: at(5))
+            model.prefetchCreditDetails(count: old, now: at(570), load: load)
+            precondition(calls.count == 2 && model.hasCreditDates)
+            // The same RPC publishes the summary just ahead of the dated rows.
+            observe(count, 575)
+            model.prepareCreditDetails(now: at(575), load: load)
+            model.finishCreditDetails(calls[1], result: .loaded(rows), now: at(575))
+            model.prepareCreditDetails(now: at(576), load: load)
+            precondition(calls.count == 2 && model.creditCount == count)
+            if count == 0 {
+                precondition(model.creditDetails == .idle && !model.hasCreditDates)
+            } else if rows.count > count {
+                precondition(!model.hasCreditDates)
+                model.prepareCreditDetails(now: at(634), load: load)
+                precondition(calls.count == 2)
+                model.prepareCreditDetails(now: at(635), load: load)
+                precondition(calls.count == 3)
+                model.finishCreditDetails(calls[2], result: .loaded([second]), now: at(636))
+                precondition(model.creditDetails == .loaded([second]) && model.creditCount == 1)
+            } else {
+                precondition(model.creditDetails == .loaded(rows))
+            }
+        }
+    }
+
+    private static func testPrefetchAccountChange() {
+        let model = QuotaSetupPresentation()
+        let now = Date()
+        func observe(_ key: String, count: Int = 1) {
+            let snapshot = QuotaSnapshot(status: "ok", fetched_at: now.timeIntervalSince1970,
+                windows: [], reset_credits_available: count, usage_request_id: 1,
+                usage_account_key: String(repeating: key, count: 64))
+            model.observeCreditSnapshot(snapshot, now: now)
+        }
+        var reads = [UUID]()
+        func warm() { model.prefetchCreditDetails(count: 1, now: now) { reads.append($0) } }
+        let row = QuotaResetCredit(expiresAt: Int(now.timeIntervalSince1970) + 3600)
+        observe("a")
+        warm()
+        model.finishCreditDetails(reads[0], result: .loaded([row]), now: now)
+        observe("b") // Same count, different verified workspace.
+        precondition(!model.hasCreditDates)
+        warm()
+        observe("c")
+        warm()
+        model.finishCreditDetails(reads[1], result: .loaded([row]), now: now)
+        precondition(model.creditDetails == .loading(reads[2]))
+        observe("c", count: 0)
+        model.finishCreditDetails(reads[2], result: .loaded([row]), now: now)
+        precondition(model.creditDetails == .idle)
+        observe("c")
+        warm()
+        precondition(reads.count == 3, "Count flapping must not reset the automatic request budget")
+    }
+
     private static func testCreditTimeoutRecovery() {
         let model = QuotaSetupPresentation()
-        model.menuBarOpen = true
+        model.openPopover = .menuBar
         let now = Date()
         let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080,
                                remaining_percent: 63, resets_at: now.timeIntervalSince1970 + 3600)
@@ -137,8 +298,9 @@ struct QuotaSetupTests {
         }
         var ids: [UUID] = []
         func load(_ id: UUID) { ids.append(id) }
-        model.menuBarOpen = true
+        model.openPopover = .menuBar
         show(2)
+        precondition(model.showsCreditDates(in: .composer))
         model.prepareCreditDetails(now: now, load: load)
         model.finishCreditDetails(ids[0], result: .failed, now: now)
         show(2, at: 5)
@@ -156,16 +318,18 @@ struct QuotaSetupTests {
         model.finishCreditDetails(ids[2], result: .loaded([QuotaResetCredit(expiresAt: expiry + 10), later]),
                                   now: now.addingTimeInterval(90))
         show(nil, at: 91)
-        model.menuBarOpen = false
+        model.openPopover = nil
         model.statusWindowOpen = true
         model.toggleCreditDetails(load: load)
         precondition(model.creditDetailsExpanded && model.creditCount == 2 && ids.count == 3)
         show(2, cached: true, at: 101)
         precondition(model.lastKnownResets == 1 && model.creditDetails == .loaded([later]))
+        precondition(model.showsCreditDates(in: .composer))
         show(1, at: 120)
         precondition(model.creditCount == 1 && model.creditDetails == .loaded([later]))
         show(0, at: 150)
         precondition(model.creditCount == 0 && !model.hasCreditDates && !model.creditDetailsExpanded)
+        precondition(!model.showsCreditDates(in: .composer))
 
         // An empty server reply is short-lived. A last row expiring locally
         // must not revive the old snapshot's count after that same interval.
@@ -232,6 +396,9 @@ struct QuotaSetupTests {
         precondition(status() == .ready)
         testQuotaOverview()
         testCreditDetailsReuse()
+        testCreditPrefetch()
+        testCreditRenewalCounts()
+        testPrefetchAccountChange()
         testCreditTimeoutRecovery()
         testCreditRetriesAndIndependentExpiry()
         try testGatewayUsage()

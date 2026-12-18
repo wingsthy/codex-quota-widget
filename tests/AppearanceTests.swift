@@ -15,6 +15,15 @@ struct AppearanceTests {
         precondition(custom.progressColor(remainingPercent: 29) == .systemOrange)
         precondition(custom.progressColor(remainingPercent: 30) == QuotaAppearance.color("#34C759"),
                      "30% must use the default green when no normal color was set")
+        let standard = QuotaAppearance.standard
+        for days in 0...2 {
+            precondition(standard.resetCreditColor(remainingDays: days) == .systemRed)
+        }
+        for days in 3...7 {
+            precondition(standard.resetCreditColor(remainingDays: days) == .systemOrange)
+        }
+        precondition(standard.resetCreditColor(remainingDays: 8) == QuotaAppearance.color("#34C759"))
+        precondition(custom.resetCreditColor(remainingDays: 2) == QuotaAppearance.color("#FF0000"))
         let customBlue = try QuotaAppearance.decode(Data(#"{"normalColor": "systemBlue"}"#.utf8))
         precondition(customBlue.progressColor(remainingPercent: 30) == .systemBlue,
                      "An explicitly configured normal color must override the default")

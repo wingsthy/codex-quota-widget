@@ -6,16 +6,19 @@ struct ImageOpenFixture {
         let info = Bundle.main.infoDictionary!
         let root = URL(fileURLWithPath: info["TestHome"] as! String, isDirectory: true)
         let version = info["CFBundleShortVersionString"] as! String
-        let source = Bundle.main.bundleURL
         let installer = QuotaImageInstall(home: root, sharedApplications: root.appendingPathComponent("Shared"))
         let app = NSApplication.shared
         func flag(_ name: String) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path) }
         func record(_ name: String, _ value: String) {
             try! Data(value.utf8).write(to: root.appendingPathComponent(name), options: .atomic)
         }
+        let source = flag("relocated")
+            ? QuotaAppLocation.resolve(Bundle.main.bundleURL, home: root, mountSource: { _ in installer.target })
+            : QuotaAppLocation.resolve(Bundle.main.bundleURL, home: root)
         var consent: QuotaUpdateConsent?
         defer { withExtendedLifetime(consent) {} }
         if QuotaImageInstall.isImage(source) {
+            if flag("relocated") { record("reentered", version); return }
             if flag("confirmation") {
                 Task { @MainActor in
                     do {
@@ -24,10 +27,29 @@ struct ImageOpenFixture {
                         DispatchQueue.main.async {
                             guard let panel = app.windows.first(where: { $0 is NSPanel && $0.isVisible }),
                                   panel.frame.width > 380, panel.frame.height > 100 else { return }
+                            func hasDiagnostics(_ view: NSView) -> Bool {
+                                view.identifier?.rawValue == "copyLaunchDiagnostics" ||
+                                    view.subviews.contains(where: hasDiagnostics)
+                            }
+                            if !hasDiagnostics(panel.contentView!) { record("waiting", "missing diagnostics"); return }
+                            let isSelf = flag("same-process")
+                            if isSelf {
+                                func hasRetry(_ view: NSView) -> Bool {
+                                    if let button = view as? NSButton, button.action.map(NSStringFromSelector) == "tryAgain" { return true }
+                                    return view.subviews.contains(where: hasRetry)
+                                }
+                                if hasRetry(panel.contentView!) { record("waiting", "offered recursive retry"); return }
+                                func closePanel(_ view: NSView) {
+                                    if let button = view as? NSButton, button.keyEquivalent == "\u{1b}" {
+                                        button.performClick(nil)
+                                    } else { view.subviews.forEach(closePanel) }
+                                }
+                                closePanel(panel.contentView!)
+                            }
                             record("waiting", version)
                         }
                         let retry = await QuotaImageLauncher.retryOpen(at: installer.target,
-                            support: installer.support, token: token, timeout: 8)
+                            support: installer.support, token: token, issue: flag("same-process") ? .sameProcess : .openFailed, timeout: 8)
                         record("result", retry ? "retry" : "closed")
                     } catch { record("result", "error \(error)") }
                     app.terminate(nil)

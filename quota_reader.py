@@ -307,16 +307,22 @@ def _credential_file():
     return home / 'auth.json'
 
 
-def _credential_file_version():
-    # Only compare filesystem metadata. Never read or export credentials.
-    # If the login's file cannot be verified, do not offer the old reading.
+def _file_version(path):
+    # Metadata only. Treat a missing or non-regular file as unverified.
     try:
-        info = _credential_file().stat()
+        info = os.stat(path)
     except (OSError, RuntimeError, ValueError):
         return None
     if not stat.S_ISREG(info.st_mode):
         return None
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _credential_file_version():
+    try:
+        return _file_version(_credential_file())
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def usage_account_key(result, salt):
@@ -371,6 +377,12 @@ class _RestartCache:
         if not any(w['remaining_percent'] is not None for w in windows):
             return None
         return dict(status='ok', fetched_at=fetched, windows=windows)
+
+    @staticmethod
+    def valid_until(payload):
+        # Only unexpired windows with known resets survive _payload().
+        return min(payload['fetched_at'] + 600, max(
+            w['resets_at'] for w in payload['windows'] if w['remaining_percent'] is not None))
 
     def _tag(self, payload):
         login, _, key = self.binding
@@ -875,7 +887,8 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
     restored_until = None
     cold_retry = False
     last_success_login, request_login = None, None
-    connection_login = None
+    connection_login = connection_cli = None
+    reconnect_guard = None
     observed_login = _credential_file_version()
     if cache and observed_login is None:
         cache.clear()
@@ -916,7 +929,8 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
             trace('refresh-applied', reason='notification', deferred=False)
 
     def invalidate_account(logged_out, *, clear_disk=True):
-        nonlocal previous, last_success_at, last_success_login, account_state, restored_until
+        nonlocal previous, last_success_at, last_success_login, account_state, restored_until, reconnect_guard
+        reconnect_guard = None
         restored_until = None
         if cache and clear_disk:
             cache.clear()
@@ -1016,8 +1030,7 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                     cache.save(snapshot, login)
                 return
             if saved and can_restore and last_success_at is None and restored_until is None:
-                restored_until = min(saved['fetched_at'] + 600, max(
-                    w['resets_at'] for w in saved['windows'] if w['remaining_percent'] is not None))
+                restored_until = cache.valid_until(saved)
                 last_success_login = login
                 emit(dict(saved, type='quota_restored'))
         return verified
@@ -1100,6 +1113,7 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                     last_connect = time.monotonic()
                     trace('connection-start')
                     connection_login = _credential_file_version()
+                    connection_cli = _file_version(path) if cache else None
                     observe_credentials(connection_login)
                     executable = None
                     if desktop_source:
@@ -1221,6 +1235,7 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                     if rpc.logged_out:
                         raise QuotaUnavailable('Codex 登录不可用')
                     snapshot = normalize_limits(result, int(time.time()))
+                    reconnect_guard = None
                     last_success_login = current_login
                     account_state = None
                     previous = {k: result[k] for k in ('rateLimits', 'rateLimitsByLimitId') if k in result}
@@ -1323,6 +1338,19 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                     if login_after_cleanup != current_login:
                         observe_credentials(login_after_cleanup)
                         obsolete = True
+                # Carry forward only the original, verified reading. An initialize
+                # timeout cannot prove identity or extend a snapshot's lifetime.
+                if stage == 'read':
+                    reconnect_guard = None
+                    if (not obsolete and cache and cache.binding and connection_cli and rpc
+                            and rpc.verified_scope == rpc.usage_scope(None, current_login)
+                            and current_login == last_success_login == cache.binding[0]):
+                        expiry = restored_until
+                        if last_success_at is not None and last_success_at >= last_connect:
+                            saved = cache._payload(snapshot, time.time())
+                            expiry = cache.valid_until(saved) if saved else None
+                        if expiry is not None:
+                            reconnect_guard = (connection_cli, cache.binding, expiry)
                 if optional_failure and not obsolete:
                     # A failed optional lookup cannot invalidate a healthy quota reading.
                     # Reap the old server above, then verify quota via a lightweight read.
@@ -1339,7 +1367,15 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                                    and not obsolete
                                    and last_success_login is not None
                                    and request_login == last_success_login == current_login)
+                if stage == 'initialize' and outcome == 'timeout' and reconnect_guard and not obsolete:
+                    cli, binding, expiry = reconnect_guard
+                    retain_previous = (time.time() < expiry and rpc is not None and not rpc.routing_generation
+                                       and not rpc.account_generation and not rpc.logged_out and not rpc.api_key_mode
+                                       and cli == connection_cli == _file_version(path)
+                                       and binding == cache.binding and binding[0] == current_login == connection_login
+                                       and current_login == last_success_login)
                 if not retain_previous:
+                    reconnect_guard = None
                     last_success_login = restored_until = None
                     if cache and outcome in ('auth-unavailable', 'invalid-response', 'missing-windows'):
                         cache.clear()

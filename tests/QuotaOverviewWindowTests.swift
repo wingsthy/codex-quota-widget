@@ -328,7 +328,7 @@ struct QuotaOverviewWindowTests {
         let key = NSApp.keyWindow
         overview.prepareMenu(for: button)
         RunLoop.current.run(until: Date().addingTimeInterval(0.06))
-        require(!presentation.menuBarOpen && overview.anchorView == nil && button.state == .off &&
+        require(presentation.openPopover == nil && overview.anchorView == nil && button.state == .off &&
                 !overview.isShown && NSApp.keyWindow === key && detailReads == 0,
                 "Preparing a menu must not show it, select the button, take focus or fetch credit dates")
         let prepared = NSApp.windows.filter { !$0.isVisible && $0.level == .popUpMenu && $0 is NSPanel && $0.frame.width > 0 }
@@ -396,14 +396,22 @@ struct QuotaOverviewWindowTests {
                                                   retryAt: cached ? Date().addingTimeInterval(235) : nil,
                                                   language: .english, quotaSource: "Fixture CLI", historyEnabled: true))
         }
-        update([week])
+        update([week], credits: 1)
         let host = NSPanel(contentRect: NSRect(x: screen.midX, y: screen.midY, width: 90, height: 20),
                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         host.orderFrontRegardless()
+        var composerReads = 0
         var detailReads = 0
         var failedReads = 0
         var updateClicks = 0
         func load(_ id: UUID) {
+            if presentation.creditCount == 1 {
+                composerReads += 1
+                let expiry = Calendar.current.date(byAdding: .day, value: 8, to: Date(timeIntervalSince1970: now))!
+                let credit = QuotaResetCredit(expiresAt: Int(expiry.timeIntervalSince1970), grantedAt: Int(now) - 22 * 86400)
+                presentation.finishCreditDetails(id, result: .loaded([credit]))
+                return
+            }
             if failedReads == 0 {
                 failedReads += 1
                 presentation.finishCreditDetails(id, result: .failed, now: Date(timeIntervalSince1970: now))
@@ -435,15 +443,32 @@ struct QuotaOverviewWindowTests {
         }
         quick = overview
         defer { overview.close(); fullStatus.close(); host.orderOut(nil) }
+        presentation.prefetchCreditDetails(count: 1, load: load)
+        require(composerReads == 1 && presentation.hasCreditDates, "Credits should be ready before opening the panel")
         overview.show(relativeTo: host.contentView!, preferredEdge: .maxY, windowCount: 1)
         waitUntil("Quick overview must open") { overview.isShown && NSApp.keyWindow != nil }
         guard let window = NSApp.keyWindow else { fail("Missing quick overview window") }
         window.title = "Quick quota test"
+        require(composerReads == 1 && presentation.hasCreditDates,
+                "The first composer click should already have the dates without starting a lookup")
         let composerSize = window.frame.size
-        require(composerSize.width <= 360 && composerSize.height <= 350, "A weekly card and reset credits must fit in the composer overview")
         let essentials = ["Weekly quota", "14%", "Time remaining", "2%", "Resets in 1h 46m",
                           "14% available for the rest of this cycle", "Resets available", "Show Status"]
-        _ = waitForContent(in: window.title, containing: essentials, exact: ["2", "2%", "14%"])
+        let creditDetails = ["Credit 1", "Expires in 8 days", "% of validity remaining"]
+        _ = waitForContent(in: window.title, containing: essentials + creditDetails, exact: ["1", "2%", "14%"])
+        require(composerSize.width <= 360 && composerSize.height > 350 && composerSize.height <= 400,
+                "One credit must fit below the weekly card without widening the composer")
+        overview.close()
+        overview.show(relativeTo: host.contentView!, preferredEdge: .maxY, windowCount: 1)
+        _ = waitForContent(in: window.title, containing: creditDetails)
+        update([week], credits: 1, cached: true)
+        _ = waitForContent(in: window.title, containing: ["Last known resets"] + creditDetails)
+        require(composerReads == 1, "Reopening and cached snapshots must reuse the credit details")
+        update([week], credits: 0)
+        overview.layout(windowCount: 1)
+        let empty = waitForContent(in: window.title, containing: ["Resets available"], exact: ["0"])
+        require(window.frame.height <= 350 && !empty.contains { $0.label.contains("Credit 1") },
+                "Zero credits must remove the rows and extra space")
         update([week], credits: nil)
         _ = waitForContent(in: window.title, containing: ["Resets available", "Not provided", "14%"])
         update([week], credits: 0)
@@ -452,6 +477,7 @@ struct QuotaOverviewWindowTests {
         _ = waitForContent(in: window.title, containing: ["Resets available", "Retry around", "14%"])
         update([week], cached: true)
         _ = waitForContent(in: window.title, containing: ["Last known resets"], exact: ["2"])
+        overview.close()
         update([week])
         let menu = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         defer { NSStatusBar.system.removeStatusItem(menu) }
@@ -487,7 +513,7 @@ struct QuotaOverviewWindowTests {
         require(detailReads == 1, "Cached dates must not trigger a network request")
         update([QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 81, resets_at: now - 1), week], credits: nil)
         overview.show(relativeTo: host.contentView!, preferredEdge: .maxY, windowCount: 2)
-        let controls = waitForContent(in: window.title, containing: essentials + ["Awaiting update"], exact: ["2"])
+        let controls = waitForContent(in: window.title, containing: essentials + ["Awaiting update", "Credit 1", "Credit 2", "% of validity remaining"], exact: ["2"])
         let labels = controls.map(\.label).joined(separator: "\n")
         require(!labels.contains("81%") && !labels.contains("Composer position") && !labels.contains("Fixture CLI") && !labels.contains("Show expiration dates"),
                 "Moving back to the composer must hide expired quota and detailed diagnostics")
