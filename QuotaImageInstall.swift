@@ -1,12 +1,14 @@
 import AppKit
 import Darwin
 import Foundation
+import OSLog
 import Security
 
-/// The disk image can install for the current user. An upgrade needs an
-/// explicit choice and a second check of the destination after that choice.
+/// A fresh image defaults to a Finder copy. Personal installation and
+/// upgrades require explicit consent and a fresh destination check.
 struct QuotaImageInstall {
     enum Destination: Equatable {
+        case finder
         case installed(URL)
         case open(URL)
         case update(URL)
@@ -39,6 +41,17 @@ struct QuotaImageInstall {
     var support: URL { home.appendingPathComponent("Library/Application Support/Codex Quota Overlay") }
     private var folder: URL { home.appendingPathComponent("Applications") }
     var target: URL { folder.appendingPathComponent(name, isDirectory: true) }
+    private var sharedTarget: URL { sharedApplications.appendingPathComponent(name, isDirectory: true) }
+
+    // Dragging a second copy into /Applications must not silently switch a
+    // personal installation to the shared app, even if the original is closed.
+    func conflictsWithPersonalCopy(_ app: URL) -> Bool {
+        guard app.standardizedFileURL.path == sharedTarget.standardizedFileURL.path else { return false }
+        var info = stat()
+        return lstat(target.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR &&
+            target.resolvingSymlinksInPath().path != app.resolvingSymlinksInPath().path
+    }
+
     private var agent: URL { home.appendingPathComponent("Library/LaunchAgents/com.wingsthy.codex.quotaoverlay.plist") }
 
     static func confirms(_ report: QuotaLaunchStatus?, token: UUID, version: String, pid: pid_t) -> Bool {
@@ -52,7 +65,7 @@ struct QuotaImageInstall {
         return (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
     }
 
-    func prepare(source: URL) throws -> Destination {
+    func prepare(source: URL, personalInstall: Bool = false) throws -> Destination {
         let fm = FileManager.default
         let lock = try QuotaInstallLock(in: support)
         defer { withExtendedLifetime(lock) {} }
@@ -65,7 +78,7 @@ struct QuotaImageInstall {
 
         let managed = fm.fileExists(atPath: agent.path)
         if managed { _ = try QuotaLoginStartup.read(home: home, app: target) }
-        let locations = managed ? [target] : [target, sharedApplications.appendingPathComponent(name, isDirectory: true)]
+        let locations = managed ? [target] : [target, sharedTarget]
         for location in locations {
             var info = stat()
             if lstat(location.path, &info) != 0 {
@@ -77,6 +90,7 @@ struct QuotaImageInstall {
             return existing.version < signed.version ? .update(location) : .open(location)
         }
         guard !managed else { throw Failure.missingManagedApp }
+        guard personalInstall else { return .finder }
 
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         _ = try DirectoryID(folder)
@@ -265,10 +279,19 @@ struct QuotaImageInstall {
     }
 }
 
-/// The image process exits after Launch Services opens the installed copy.
+/// The default first-run path returns to Finder without launching another copy.
 /// Only the installed copy starts the quota reader and the status item.
 @MainActor
 enum QuotaImageLauncher {
+    enum Milestone: String { case entered, image, installed, requested, pending, ready, reopened, existing, unconfirmed, statusWindow }
+
+    nonisolated static func record(_ milestone: Milestone) {
+        // Isolated installers must not look like duplicate daily-app launches.
+        guard let identifier = Bundle.main.bundleIdentifier else { return }
+        let log = Logger(subsystem: identifier, category: "startup")
+        log.notice("{\"type\":\"quota-overlay-event\",\"event\":\"startup\",\"state\":\"\(milestone.rawValue, privacy: .public)\"}")
+    }
+
     nonisolated static let handoff = "--quota-image-handoff"
     private static let language = QuotaLanguage.system
 
@@ -312,6 +335,40 @@ enum QuotaImageLauncher {
         }
     }
 
+    private static func choosePersonalInstall() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = language.text("把圆环拖到「应用程序」", "Drag the indicator to Applications")
+        alert.informativeText = language.text(
+            "返回访达，将磁盘映像里的圆环拖到 Applications。复制完成后推出映像，再从「应用程序」打开一次。\n\n如需应用内更新，也可选择自动安装到个人目录（~/Applications）并打开。",
+            "In Finder, drag the app onto Applications. When copying finishes, eject the disk image and open the app once from Applications.\n\nFor in-app updates, you can instead install and open it in your personal folder (~/Applications).")
+        let back = alert.addButton(withTitle: language.text("返回访达", "Back to Finder"))
+        back.identifier = NSUserInterfaceItemIdentifier("finderInstall")
+        let personal = alert.addButton(withTitle: language.text("安装到个人目录并打开", "Install for Me and Open"))
+        personal.identifier = NSUserInterfaceItemIdentifier("personalInstall")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    static func showInstanceIssue(duplicate: Bool) {
+        if duplicate {
+            showAlert(language.text("已有圆环实例正在启动或运行", "Another indicator is starting or running"),
+                      detail: language.text("请检查屏幕顶部的菜单栏和已打开的状态窗口。若都没有，请运行安装帮助里的「只读启动检查」，不要重复启动或重新授权。",
+                                            "Check the menu bar and any open status window. If neither appears, use Startup Check in the Help folder. Do not launch again or reset permissions."),
+                      identifier: "indicatorInUse")
+        } else {
+            showAlert(language.text("无法访问圆环的应用支持目录", "Cannot access the indicator’s support folder"),
+                      detail: language.text("无法验证单实例锁。请检查当前用户对圆环应用支持目录的访问权限。无需重新授权辅助功能。",
+                                            "The instance lock could not be verified. Check access to the indicator’s Application Support folder for this user. No new Accessibility permission is required."),
+                      identifier: "indicatorLockUnavailable")
+        }
+    }
+
+    static func showPersonalConflict() {
+        showAlert(language.text("已在个人目录安装", "Already installed for this account"),
+                  detail: language.text("请使用 ~/Applications 中的原副本。升级请在原应用中检查更新，或双击新版磁盘映像内的圆环。没有替换任何文件。",
+                                        "Use the original app in ~/Applications. To upgrade, check for updates there or double-click the app in the new disk image. No files were replaced."))
+    }
+
     static func run(source: URL, installer: QuotaImageInstall) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -322,12 +379,23 @@ enum QuotaImageLauncher {
         let progress = Progress()
         Task { @MainActor in
             defer { progress.hide(); app.terminate(nil) }
-            progress.show(language.text("正在检查并安装额度圆环…", "Checking and installing the indicator…"))
+            progress.show(language.text("正在检查安装位置…", "Checking installation location…"))
             do {
-                let destination = try await Task.detached(priority: .userInitiated) {
+                var destination = try await Task.detached(priority: .userInitiated) {
                     try installer.prepare(source: source)
                 }.value
+                if destination == .finder {
+                    progress.hide()
+                    guard choosePersonalInstall() else { return }
+                    // No lock is held across the prompt. Finder or another
+                    // installer may have created a copy while it was visible.
+                    progress.show(language.text("正在安装到个人目录…", "Installing for this account…"))
+                    destination = try await Task.detached(priority: .userInitiated) {
+                        try installer.prepare(source: source, personalInstall: true)
+                    }.value
+                }
                 switch destination {
+                case .finder: return
                 case .open(let url), .installed(let url):
                     progress.show(language.text("正在打开额度圆环…", "Opening the indicator…"))
                     let fresh = destination == .installed(url)
@@ -337,6 +405,12 @@ enum QuotaImageLauncher {
                         let result = await open(url, support: fresh ? installer.support : nil, token: token ?? UUID())
                         if result == .started { return }
                         progress.hide()
+                        if result == .alreadyRunning {
+                            record(.existing)
+                            showAlert(language.text("检测到已安装的圆环进程", "An installed copy is already running"),
+                                      detail: result.explanation(language), reveal: url, identifier: "existingIndicator")
+                            return
+                        }
                         guard await retryOpen(at: url, support: installer.support, token: token, issue: result) else { return }
                         progress.show(language.text("正在重新打开…", "Opening again…"))
                     }
@@ -418,7 +492,7 @@ enum QuotaImageLauncher {
     }
 
     enum LaunchResult: String {
-        case started, openFailed, cancelled, sameProcess, unexpectedCopy, multiple, exited, receiptTimeout, unsafeToReplace
+        case started, alreadyRunning, openFailed, launchPending, cancelled, sameProcess, unexpectedCopy, multiple, exited, receiptTimeout, unsafeToReplace
 
         static func validate(pid: pid_t, launcher: pid_t, matchesTarget: Bool) -> Self? {
             if pid == launcher { return .sameProcess }
@@ -428,7 +502,7 @@ enum QuotaImageLauncher {
 
         var canRetry: Bool {
             switch self {
-            case .openFailed, .cancelled, .exited, .receiptTimeout: return true
+            case .openFailed, .cancelled, .exited: return true
             default: return false
             }
         }
@@ -444,6 +518,9 @@ enum QuotaImageLauncher {
             case .exited:
                 return language.text("圆环启动后提前退出。请重新打开。若再次退出，请复制诊断信息。",
                                      "The indicator quit during startup. Try again. If it quits again, copy the diagnostics.")
+            case .launchPending:
+                return language.text("macOS 尚未确认启动。请先处理系统提示，不要重复打开。若两分钟后仍未启动，请复制诊断信息，查看安装帮助中的「打不开？」。",
+                                     "macOS hasn’t confirmed launch. Check for a system prompt and avoid opening another copy. If still waiting after two minutes, copy diagnostics and see Can’t Open in the disk image help.")
             case .receiptTimeout:
                 return language.text("还没有收到本次启动回执。请先查看菜单栏是否已有圆环。若圆环已显示，可关闭此窗口。",
                                      "Startup hasn’t been confirmed. Check the menu bar. If the indicator is visible, you can close this window.")
@@ -451,27 +528,74 @@ enum QuotaImageLauncher {
                 return language.text("打开操作已取消。准备好后可以重新打开。", "Opening was cancelled. Try again when ready.")
             case .openFailed:
                 return language.text("macOS 未能打开已安装的圆环。", "macOS couldn’t open the installed indicator.")
+            case .alreadyRunning:
+                return language.text("请先查看菜单栏或 Codex 输入框旁的圆环。找不到时，关闭此窗口并推出镜像，再从原安装位置打开一次查看状态。若仍无响应，请勿重复启动。",
+                                     "Check the menu bar or the Codex composer. If you cannot find the indicator, close this window, eject the image and open the installed copy once for status. If it does not respond, avoid repeated launches.")
             case .started: return ""
             }
         }
     }
 
-    private static func open(_ url: URL, support: URL? = nil, token: UUID = UUID(),
-                             verifyUpdate: Bool = false) async -> LaunchResult {
-        if support == nil && !verifyUpdate {
-            let matches = running(at: url)
-            if matches.count > 1 { return .multiple }
-            if let existing = matches.first, existing.isFinishedLaunching { return .started }
+    enum OpenReply {
+        case application(NSRunningApplication)
+        case issue(LaunchResult)
+    }
+
+    // Bound the Launch Services request itself. The subsequent receipt timer
+    // cannot run until this callback fires. A late callback must not reopen or
+    // roll back an app while macOS is still handling the original request.
+    static func requestOpen(timeout: TimeInterval = 15,
+                            submit: (@escaping @MainActor (NSRunningApplication?, Error?) -> Void) -> Void) async -> OpenReply {
+        await withCheckedContinuation { continuation in
+            var pending: CheckedContinuation<OpenReply, Never>? = continuation
+            @MainActor func finish(_ reply: OpenReply) {
+                guard let waiter = pending else { return }
+                pending = nil
+                waiter.resume(returning: reply)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { finish(.issue(.launchPending)) }
+            submit { app, error in
+                if let app { finish(.application(app)); return }
+                let error = error as NSError?
+                let underlying = error?.userInfo[NSUnderlyingErrorKey] as? NSError
+                if [error, underlying].contains(where: { $0?.domain == NSOSStatusErrorDomain && $0?.code == -1712 }) {
+                    finish(.issue(.launchPending))
+                } else {
+                    finish(.issue((error as? CocoaError)?.code == .userCancelled ? .cancelled : .openFailed))
+                }
+            }
+        }
+    }
+
+    static func open(_ url: URL, support: URL? = nil, token: UUID = UUID(),
+                     verifyUpdate: Bool = false) async -> LaunchResult {
+        let matches = running(at: url)
+        if matches.count > 1 { return .multiple }
+        if let existing = matches.first {
+            if support == nil && !verifyUpdate && existing.isFinishedLaunching { return .alreadyRunning }
+            record(.pending)
+            return .launchPending
         }
         let config = NSWorkspace.OpenConfiguration()
         config.allowsRunningApplicationSubstitution = false
         config.addsToRecentItems = false
         config.arguments = [handoff]
         if support != nil { config.arguments.append(QuotaLaunchStatus.prefix + token.uuidString) }
+        record(.requested)
+        let reply = await requestOpen { complete in
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
+                Task { @MainActor in complete(app, error) }
+            }
+        }
         let app: NSRunningApplication
-        do { app = try await NSWorkspace.shared.openApplication(at: url, configuration: config) }
-        catch {
-            return (error as? CocoaError)?.code == .userCancelled ? .cancelled : .openFailed
+        switch reply {
+        case .application(let launched): app = launched
+        case .issue(let issue):
+            if issue == .launchPending || !running(at: url).isEmpty {
+                record(.pending)
+                return .launchPending
+            }
+            return issue
         }
         let pid = app.processIdentifier
         let matchesTarget = app.bundleIdentifier == Bundle.main.bundleIdentifier &&
@@ -486,7 +610,10 @@ enum QuotaImageLauncher {
         }
         guard let support else {
             if verifyUpdate { try? await Task.sleep(nanoseconds: 500_000_000) }
-            return stillRunning() ? .started : .exited
+            guard stillRunning() else { return .exited }
+            if app.isFinishedLaunching { return .started }
+            record(.pending)
+            return .launchPending
         }
         func hasReceipt() -> Bool {
             QuotaImageInstall.confirms(QuotaLaunchStatus.read(in: support), token: token, version: version, pid: pid)
@@ -503,6 +630,10 @@ enum QuotaImageLauncher {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         let exited = app.isTerminated || processState(pid) == .gone
+        if !exited && !app.isFinishedLaunching {
+            record(.pending)
+            return .launchPending
+        }
         if verifyUpdate, !(await stop(app, pid: pid)) { return .unsafeToReplace }
         return exited ? .exited : .receiptTimeout
     }
@@ -522,7 +653,10 @@ enum QuotaImageLauncher {
             return await reopenOriginal(upgrade, at: url)
         }
         switch await open(url, support: support, verifyUpdate: true) {
-        case .unsafeToReplace, .unexpectedCopy, .sameProcess, .multiple: return .retained
+        case .launchPending:
+            // Preserve the rollback copy. A delayed open could still run.
+            return .retained
+        case .unsafeToReplace, .unexpectedCopy, .sameProcess, .multiple, .alreadyRunning: return .retained
         case .openFailed, .cancelled, .exited, .receiptTimeout: break
         case .started:
             do {
@@ -555,18 +689,47 @@ enum QuotaImageLauncher {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
+    enum ConfirmationState: String {
+        case notSeen, starting, waitingForReceipt, multiple
+
+        func message(_ language: QuotaLanguage) -> String {
+            switch self {
+            case .notSeen:
+                return language.text("暂未检测到已安装副本的进程。", "No installed process detected yet.")
+            case .starting:
+                return language.text("已检测到进程，系统尚未确认启动完成。", "Process detected. Waiting for macOS to confirm startup.")
+            case .waitingForReceipt:
+                return language.text("系统报告应用已启动，仍在等待本次启动回执。", "macOS reports a launch. Waiting for this app’s receipt.")
+            case .multiple:
+                return language.text("检测到多个进程，无法确认启动。请勿重复打开。", "Multiple processes detected. Do not open another copy.")
+            }
+        }
+    }
+
     // Observe only the installed copy. Never relaunch it repeatedly while the
     // user is reviewing the system prompt, or accept an earlier launch receipt.
     static func awaitConfirmation(at url: URL, support: URL, token: UUID?, timeout: TimeInterval = 120,
-                                  stopped: () -> Bool = { false }) async -> Bool {
+                                  stopped: () -> Bool = { false },
+                                  changed: (ConfirmationState) -> Void = { _ in }) async -> Bool {
+        var last: ConfirmationState?
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while !Task.isCancelled && !stopped() && ProcessInfo.processInfo.systemUptime < deadline {
             let matches = running(at: url)
-            if matches.count == 1, let app = matches.first, app.isFinishedLaunching {
-                guard let token else { return true }
-                if QuotaImageInstall.confirms(QuotaLaunchStatus.read(in: support), token: token,
-                                              version: version, pid: app.processIdentifier) { return true }
+            let state: ConfirmationState
+            if matches.count > 1 { state = .multiple }
+            else if let app = matches.first {
+                if app.isFinishedLaunching {
+                    guard let token else { return true }
+                    if QuotaImageInstall.confirms(QuotaLaunchStatus.read(in: support), token: token,
+                                                  version: version, pid: app.processIdentifier) { return true }
+                    state = .waitingForReceipt
+                } else {
+                    state = .starting
+                }
+            } else {
+                state = .notSeen
             }
+            if last != state { changed(state); last = state }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
         return false
@@ -576,6 +739,7 @@ enum QuotaImageLauncher {
         let url: URL
         let issue: LaunchResult
         let expectsReceipt: Bool
+        var state: ConfirmationState?
         init(url: URL, issue: LaunchResult, expectsReceipt: Bool) {
             self.url = url
             self.issue = issue
@@ -583,7 +747,7 @@ enum QuotaImageLauncher {
         }
         @objc func copyDiagnostics(_ sender: NSButton) {
             let text = QuotaImageLauncher.diagnostics(issue: issue, expectsReceipt: expectsReceipt,
-                                                      instances: running(at: url).count)
+                                                      instances: running(at: url).count, state: state)
             NSPasteboard.general.clearContents()
             if NSPasteboard.general.setString(text, forType: .string) {
                 sender.title = language.text("已复制", "Copied")
@@ -602,11 +766,11 @@ enum QuotaImageLauncher {
         }
     }
 
-    static func diagnostics(issue: LaunchResult, expectsReceipt: Bool, instances: Int) -> String {
+    static func diagnostics(issue: LaunchResult, expectsReceipt: Bool, instances: Int, state: ConfirmationState? = nil) -> String {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let source = Bundle.main.bundleURL.pathComponents.contains("AppTranslocation") ? "relocated" : "image"
         return "Codex Quota Overlay \(version) · macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)\n" +
-            "launch=\(issue.rawValue) source=\(source) receiptRequired=\(expectsReceipt) installedInstances=\(instances)"
+            "launch=\(issue.rawValue) source=\(source) receiptRequired=\(expectsReceipt) installedInstances=\(instances) state=\(state?.rawValue ?? "unknown")"
     }
 
     // Keep help nonmodal: macOS can start the installed copy while this window is open.
@@ -616,14 +780,17 @@ enum QuotaImageLauncher {
         let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = issue.canRetry ? language.text("已安装，等待应用打开", "Installed · Waiting for the indicator")
                                      : language.text("请从访达打开已安装的圆环", "Open the installed app in Finder")
+        if issue == .launchPending || issue == .receiptTimeout {
+            panel.title = language.text("正在等待启动确认", "Waiting for launch confirmation")
+        }
         panel.hidesOnDeactivate = false
         panel.isFloatingPanel = false
         let localBeta = issue == .openFailed && !QuotaRelease.isDeveloperIDBuild
         var detail = issue.explanation(language)
         if localBeta {
             detail += "\n\n" + language.text(
-                "仅当系统提示无法验证且来源和 SHA-256 可信时，才在「隐私与安全性」中选择「仍要打开」。若提示已损坏或有恶意软件，请停止。",
-                "Only for an unverified app warning, verify the source and SHA-256 before choosing Open Anyway in Privacy & Security. Stop for damage or malware warnings.")
+                "仅当提示无法验证且已核对来源和 SHA-256 时，在「隐私与安全性」选「仍要打开」。留意随后的「打开」确认框。若提示损坏或恶意软件，请停止。",
+                "For an unverified app warning only, check the source and SHA-256 before choosing Open Anyway in Privacy & Security. Look for a second Open prompt. Stop for damage or malware warnings.")
         }
         let message = NSTextField(wrappingLabelWithString: detail)
         let cancel = NSButton(title: language.text("取消", "Cancel"), target: decision, action: #selector(LaunchChoice.cancel))
@@ -643,7 +810,14 @@ enum QuotaImageLauncher {
         }
         let width = max(390, tools.fittingSize.width, actions.fittingSize.width)
         message.preferredMaxLayoutWidth = width
-        let content = NSStackView(views: [message, tools, actions])
+        let status = NSTextField(wrappingLabelWithString: "")
+        status.identifier = NSUserInterfaceItemIdentifier("launchConfirmationState")
+        status.textColor = .secondaryLabelColor
+        status.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        status.preferredMaxLayoutWidth = width
+        status.widthAnchor.constraint(equalToConstant: width).isActive = true
+        status.heightAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
+        let content = NSStackView(views: [message, status, tools, actions])
         content.orientation = .vertical
         content.alignment = .trailing
         content.spacing = 18
@@ -655,8 +829,15 @@ enum QuotaImageLauncher {
         panel.makeKeyAndOrderFront(nil)
         defer { panel.orderOut(nil) }
         let confirmed = await awaitConfirmation(at: url, support: support, token: token, timeout: timeout,
-                                                stopped: { decision.retry != nil })
-        return issue.canRetry && !confirmed && decision.retry == true
+                                                stopped: { decision.retry != nil }) { state in
+            decision.state = state
+            status.stringValue = state.message(language) + "\n" + language.text(
+                "本窗口最多等待 2 分钟，超时后关闭，不会自动重试。",
+                "This window closes after two minutes without retrying.")
+            retry.isEnabled = state == .notSeen
+        }
+        if !confirmed && decision.retry == nil && !Task.isCancelled { record(.unconfirmed) }
+        return issue.canRetry && !confirmed && decision.retry == true && decision.state == .notSeen
     }
 
     static func showUpgrade(at url: URL) {
@@ -674,7 +855,7 @@ enum QuotaImageLauncher {
                   reveal: url)
     }
 
-    private static func showAlert(_ title: String, detail: String, reveal: URL? = nil) {
+    private static func showAlert(_ title: String, detail: String, reveal: URL? = nil, identifier: String? = nil) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.activate(ignoringOtherApps: true)
@@ -685,6 +866,7 @@ enum QuotaImageLauncher {
             alert.addButton(withTitle: language.text("在访达中显示", "Show in Finder"))
             alert.addButton(withTitle: language.text("取消", "Cancel"))
         }
+        if let identifier { alert.window.identifier = NSUserInterfaceItemIdentifier(identifier) }
         if alert.runModal() == .alertFirstButtonReturn, let reveal {
             NSWorkspace.shared.activateFileViewerSelecting([reveal])
         }

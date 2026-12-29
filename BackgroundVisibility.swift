@@ -24,6 +24,21 @@ enum BackgroundVisibilityPolicy {
         abs(a.width - b.width) <= 0.5 && abs(a.height - b.height) <= 0.5
     }
 
+    // AX may report the same stale origin for the window and all descendants.
+    // An exact match is safe as usual. Translate only a single visible document
+    // of the same size, never another window behind a moving/resizing document.
+    static func foregroundWindow(pid: pid_t, ax: CGRect, windows: [Window]?) -> CGRect? {
+        guard let windows, !ax.isEmpty else { return nil }
+        let hosts = windows.filter {
+            $0.pid == pid && $0.layer == 0 && $0.alpha > 0 &&
+                $0.bounds.width >= 240 && $0.bounds.height >= 150
+        }
+        if hosts.contains(where: { sameFrame($0.bounds, ax) }) { return ax }
+        guard hosts.count == 1, let host = hosts.first,
+              sameFrame(host.bounds, CGRect(origin: host.bounds.origin, size: ax.size)) else { return nil }
+        return host.bounds
+    }
+
     static func evaluate(windows: [Window]?, pid: pid_t, number: Int?, window: CGRect,
                          region: CGRect, overlayNumber: Int, screens: [CGRect]) -> Decision {
         guard let windows else { return .hidden(.unavailable) }
@@ -57,13 +72,22 @@ enum BackgroundVisibilityPolicy {
         return .screenOverlays(number: target.number, needsOrdering: needsOrdering)
     }
 
-    static func readWindows() -> [Window]? {
-        guard let items = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                    kCGNullWindowID) as? [[String: Any]] else { return nil }
+    // An AX resize can arrive while the placement queue is waiting on the
+    // renderer. This independent, hide-only check requires the exact host.
+    static func outsideLiveWindow(pid: pid_t, number: Int, region: CGRect, windows: [Window]?) -> Bool {
+        guard let host = windows?.first(where: { $0.number == number && $0.pid == pid }),
+              host.layer == 0, host.alpha > 0, !host.bounds.isEmpty, !region.isEmpty else { return false }
+        return !host.bounds.contains(region)
+    }
+
+    static func readWindows(ownedBy owner: pid_t? = nil, number: CGWindowID? = nil) -> [Window]? {
+        let options: CGWindowListOption = number == nil ? [.optionOnScreenOnly, .excludeDesktopElements] : .optionIncludingWindow
+        guard let items = CGWindowListCopyWindowInfo(options, number ?? kCGNullWindowID) as? [[String: Any]] else { return nil }
         var result: [Window] = []
         for item in items {
+            guard let pid = item[kCGWindowOwnerPID as String] as? Int32 else { return nil }
+            if let owner, owner != pid { continue }
             guard let number = item[kCGWindowNumber as String] as? Int,
-                  let pid = item[kCGWindowOwnerPID as String] as? Int32,
                   let layer = item[kCGWindowLayer as String] as? Int,
                   let alpha = item[kCGWindowAlpha as String] as? CGFloat,
                   let bounds = item[kCGWindowBounds as String] as? [String: Any],
@@ -140,6 +164,15 @@ struct BackgroundVisibilityAnchor {
     let editorFrame: CGRect
     let indicatorFrame: CGRect
     let overlayFrame: CGRect
+    let screenWindowFrame: CGRect
+
+    // AX verification below must compare raw AX frames. Only WindowServer
+    // ordering/coverage and the panel itself use the corrected screen origin.
+    var screenRegion: CGRect {
+        overlayFrame.union(indicatorFrame).insetBy(dx: -2, dy: -2)
+            .offsetBy(dx: screenWindowFrame.minX - windowFrame.minX,
+                      dy: screenWindowFrame.minY - windowFrame.minY)
+    }
 
     func verify(cancelled: () -> Bool) -> Bool {
         for (node, expected, isWindow) in [(window, windowFrame, true),
@@ -298,9 +331,9 @@ final class BackgroundQuotaVisibility {
                 guard !cancel.isCancelled else { return (.hidden(.unavailable), 0, false, start, nil) }
                 let windows = BackgroundVisibilityPolicy.readWindows()
                 let duration = (ProcessInfo.processInfo.systemUptime - start) * 1000
-                let region = anchor.overlayFrame.union(anchor.indicatorFrame).insetBy(dx: -2, dy: -2)
+                let region = anchor.screenRegion
                 let decision = BackgroundVisibilityPolicy.evaluate(windows: windows, pid: anchor.pid,
-                    number: number, window: anchor.windowFrame, region: region,
+                    number: number, window: anchor.screenWindowFrame, region: region,
                     overlayNumber: overlayNumber, screens: screens)
                 // Covered windows need no AX calls. A visible lease is verified
                 // once, using three fixed geometry reads with a total budget.
@@ -371,7 +404,7 @@ final class BackgroundQuotaVisibility {
                 case .visible(let number, let needsOrdering):
                     show(number: number, needsOrdering: needsOrdering, screenOverlay: false)
                 case .screenOverlays(let number, let needsOrdering):
-                    let region = anchor.overlayFrame.union(anchor.indicatorFrame).insetBy(dx: -2, dy: -2)
+                    let region = anchor.screenRegion
                     let probeStart = ProcessInfo.processInfo.systemUptime
                     let confirmed = BackgroundExposureProbe.confirms(target: number, overlay: overlayNumber,
                         region: region, primaryTop: self.primaryTop)

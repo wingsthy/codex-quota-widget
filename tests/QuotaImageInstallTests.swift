@@ -1,8 +1,34 @@
+import AppKit
 import Foundation
 
 @main
 struct QuotaImageInstallTests {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
+        let stalled = NSError(domain: NSOSStatusErrorDomain, code: -1712)
+        let wrapped = NSError(domain: NSCocoaErrorDomain, code: 1, userInfo: [NSUnderlyingErrorKey: stalled])
+        typealias Launcher = QuotaImageLauncher
+        let slow = await Launcher.requestOpen(timeout: 0.05) { complete in
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                complete(nil, nil)
+            }
+        }
+        guard case .issue(.launchPending) = slow else { fatalError("No bound for a missing launch callback") }
+        let success = await Launcher.requestOpen { complete in
+            complete(NSRunningApplication.current, nil)
+            complete(nil, stalled)
+        }
+        guard case .application = success else { fatalError("First completion must win") }
+        for failure in [stalled, wrapped] {
+            let reply = await Launcher.requestOpen { $0(nil, failure) }
+            guard case .issue(.launchPending) = reply else { fatalError("AppleEvent timeout offered a duplicate launch") }
+        }
+        let cancelled = await Launcher.requestOpen { $0(nil, CocoaError(.userCancelled)) }
+        guard case .issue(.cancelled) = cancelled else { fatalError("Cancellation must remain distinct") }
+        try await Task.sleep(nanoseconds: 240_000_000) // allow the late reply to arrive
+        precondition(!Launcher.LaunchResult.launchPending.canRetry)
+        precondition(!Launcher.LaunchResult.receiptTimeout.canRetry)
+
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/true")
         try child.run()
@@ -17,9 +43,14 @@ struct QuotaImageInstallTests {
         precondition(Launch.validate(pid: 42, launcher: 42, matchesTarget: false) == .sameProcess)
         precondition(Launch.validate(pid: 43, launcher: 42, matchesTarget: false) == .unexpectedCopy)
         precondition(Launch.validate(pid: 43, launcher: 42, matchesTarget: true) == nil)
+        precondition(!Launch.alreadyRunning.canRetry)
+        for language in [QuotaLanguage.chinese, .english] {
+            let phases = [Launcher.ConfirmationState.notSeen, .starting, .waitingForReceipt, .multiple]
+            precondition(Set(phases.map { $0.message(language) }).count == phases.count)
+        }
         precondition(!Launch.sameProcess.canRetry && !Launch.multiple.canRetry && !Launch.unexpectedCopy.canRetry)
         for language in [QuotaLanguage.chinese, .english] {
-            let issues: [Launch] = [.openFailed, .sameProcess, .receiptTimeout, .cancelled, .exited]
+            let issues: [Launch] = [.openFailed, .sameProcess, .launchPending, .receiptTimeout, .cancelled, .exited]
             precondition(Set(issues.map { $0.explanation(language) }).count == issues.count)
         }
         let diagnostics = QuotaImageLauncher.diagnostics(issue: .sameProcess, expectsReceipt: false, instances: 0)
@@ -41,7 +72,11 @@ struct QuotaImageInstallTests {
             } catch {}
         }
 
-        let first = try install.prepare(source: source)
+        let route = try install.prepare(source: source)
+        precondition(route == .finder && !fm.fileExists(atPath: target.deletingLastPathComponent().path))
+        precondition(!fm.fileExists(atPath: install.support.appendingPathComponent("image-first-launch.json").path))
+        print("Opening a fresh image defaults to Finder without copying or requesting a handoff.")
+        let first = try install.prepare(source: source, personalInstall: true)
         precondition(first == .installed(target))
         // Finder can launch the installed copy through a read-only AppTranslocation
         // mount. Replay the OS path mapping while using real signed bundles.
@@ -105,7 +140,12 @@ struct QuotaImageInstallTests {
             let oldHome = root.appendingPathComponent("Older installation")
             let old = QuotaImageInstall(home: oldHome, sharedApplications: shared)
             let oldTarget = oldHome.appendingPathComponent("Applications/Codex Quota Overlay.app", isDirectory: true)
-            _ = try old.prepare(source: previous)
+            _ = try old.prepare(source: previous, personalInstall: true)
+            let settings = old.support.appendingPathComponent("appearance.json")
+            let custom = Data(#"{"fontSize":14}"#.utf8)
+            try custom.write(to: settings)
+            let normalUpdate = try old.prepare(source: source)
+            precondition(normalUpdate == .update(oldTarget))
             let agent = oldHome.appendingPathComponent("Library/LaunchAgents/com.wingsthy.codex.quotaoverlay.plist")
             let saved = try PropertyListSerialization.data(fromPropertyList: [
                 "Label": "com.wingsthy.codex.quotaoverlay",
@@ -149,6 +189,8 @@ struct QuotaImageInstallTests {
                 try pending.restore()
                 precondition(pending.canReopenOriginal(at: oldTarget))
             }
+            let restoredSettings = try Data(contentsOf: settings)
+            precondition(restoredSettings == custom)
             let restored = try fm.attributesOfItem(atPath: oldTarget.path)[.systemFileNumber] as? NSNumber
             precondition(original != nil && restored == original)
             let stillOld = try old.prepare(source: source)
@@ -160,6 +202,8 @@ struct QuotaImageInstallTests {
             }
             let upgraded = try old.prepare(source: source)
             let files = try fm.contentsOfDirectory(atPath: oldTarget.deletingLastPathComponent().path)
+            let finalSettings = try Data(contentsOf: settings)
+            precondition(finalSettings == custom)
             let originalSettings = try Data(contentsOf: agent)
             precondition(upgraded == .open(oldTarget) && files == [oldTarget.lastPathComponent] && originalSettings == saved)
             do {
@@ -171,7 +215,15 @@ struct QuotaImageInstallTests {
 
         try fm.createDirectory(at: shared, withIntermediateDirectories: false)
         let existing = shared.appendingPathComponent(target.lastPathComponent, isDirectory: true)
-        try fm.moveItem(at: target, to: existing)
+        try fm.copyItem(at: target, to: existing)
+        precondition(install.conflictsWithPersonalCopy(existing))
+        precondition(!install.conflictsWithPersonalCopy(target))
+        let preferred = try install.prepare(source: source)
+        precondition(preferred == .open(target))
+        try fm.removeItem(at: target)
+        precondition(!install.conflictsWithPersonalCopy(existing))
+        let raced = try install.prepare(source: source, personalInstall: true)
+        precondition(raced == .open(existing) && !fm.fileExists(atPath: target.path))
         let reused = try install.prepare(source: source)
         precondition(reused == .open(existing) && !fm.fileExists(atPath: target.path))
         do {

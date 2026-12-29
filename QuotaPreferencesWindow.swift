@@ -12,7 +12,6 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
         @Published var writingLogin = false
         @Published var loginError = false
         @Published var loginNeedsApproval = false
-        @Published var portalDraft = ""
         @Published var page = Page.general
         @Published var pause: QuotaDisplayPause = .none
         @Published var alerts: QuotaUsageNotifications.Status = .off
@@ -26,8 +25,6 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
     }
 
     private struct Settings: View {
-        @AppStorage(QuotaGateway.dashboardKey) private var gatewayAddress = ""
-
         @ObservedObject var model: Model
         @ObservedObject var updates: QuotaUpdates
         let save: (QuotaPreferences) -> Void
@@ -73,17 +70,6 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
                     }
                     Text(t("空间缩小时，双周期依次缩为短日期和带周期标签的单项。完整数据在额度概览中。", "In narrow windows, both periods use a short date, then collapse to one labeled period. The overview shows both."))
                         .font(.caption).foregroundStyle(.secondary)
-                    Divider()
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(t("公司网关控制台", "Company gateway dashboard")).font(.headline)
-                        TextField("https://…/dashboard", text: $model.portalDraft).textFieldStyle(.roundedBorder)
-                        HStack {
-                            Text(t("支持提供 /v1/usage 的网关。", "Supports gateways offering /v1/usage.")).font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Button(t("保存", "Save")) { gatewayAddress = QuotaGateway.dashboard(model.portalDraft)?.absoluteString ?? "" }
-                                .disabled(model.portalDraft == gatewayAddress || (!model.portalDraft.isEmpty && QuotaGateway.dashboard(model.portalDraft) == nil))
-                        }
-                    }.onAppear { model.portalDraft = gatewayAddress }
                     Divider()
                 }
                 Toggle(t("额度提醒", "Quota alerts"), isOn: setting(\.alerts.enabled))
@@ -247,8 +233,8 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
                             }
                         }
                         if updates.delivery == .checkSystem {
-                            Text(t("若提示无法验证，确认来源和 SHA-256 后，在「隐私与安全性」选「仍要打开」。找不到选项时可手动下载 DMG。若提示已损坏或有恶意软件，请停止。",
-                                   "Unverified app? Check the source and SHA-256 before choosing Open Anyway in Privacy & Security. If missing, download the DMG manually. Stop for damage or malware warnings."))
+                            Text(t("仅当提示无法验证且已核对来源和 SHA-256 时，选「仍要打开」，留意后续的「打开」确认。若镜像已推出，请核对后手动打开 DMG。损坏或恶意软件提示请停止。",
+                                   "For an unverified app, check the source and SHA-256 before Open Anyway. Watch for a second Open prompt. If ejected, verify and open the DMG manually. Stop for damage or malware warnings."))
                                 .font(.caption).fixedSize(horizontal: false, vertical: true)
                         } else if !release.summary.isEmpty {
                             ScrollView { Text(verbatim: release.summary).font(.caption).textSelection(.enabled)
@@ -322,6 +308,8 @@ final class QuotaPreferencesWindow: NSWindowController, NSWindowDelegate {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func showQuotaSettings() { model.page = .quota }
 
     func showUpdateDetails() { model.page = .about }
 

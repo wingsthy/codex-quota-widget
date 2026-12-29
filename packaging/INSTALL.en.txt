@@ -1,19 +1,27 @@
 Codex Quota Overlay · Apple silicon · macOS 13 or later · Beta
 
 First use
-1. Verify and open the downloaded DMG. Double-click Codex Quota Overlay. It copies itself to ~/Applications and opens automatically. No drag is needed.
-2. If you’re signed in to ChatGPT in Codex Desktop, check your menu bar for quota. Otherwise, sign in there. No separate CLI or Python install is needed. If the menu bar is unavailable, the status window opens. The first-use tip disappears when you dismiss the menu overview.
+Check the source and SHA-256 first. Existing users should check for updates in the original app or double-click the app in the image to upgrade in place. Do not install another copy.
+1. For a first installation, drag Codex Quota Overlay onto Applications. Wait for copying to finish, eject the disk image, then open the app once from Applications.
+   The shortcut points to /Applications, which uses manual updates. For in-app updates or if you lack write access, drag to ~/Applications instead (⇧⌘G in Finder, create Applications in your home folder if needed). Use only one folder. If you double-clicked by mistake, choose Back to Finder. Install for Me and Open explicitly selects the previous automatic copy process.
+2. If you’re signed in to ChatGPT in Codex Desktop, check your menu bar for quota. Otherwise, sign in there. No separate CLI or Python install is needed. A new installation opens a status window on first manual launch. The default is Menu bar only. Choose “Composer and menu bar” for both. Closing the window with ⌘W keeps the indicator running.
 3. Menu bar mode needs no Accessibility access. To add the ring, choose Show in Composer… and allow Codex Quota Overlay when prompted. Return to Codex to see the ring. If there is no prompt, choose Open Settings in the menu bar overview. Cancel keeps menu bar mode.
 
 If macOS cannot verify the developer
 Files ending in self-signed-beta.dmg are self-signed and not notarized. Verify the source and SHA-256, then read the “Can't Open” guide in “安装帮助 · Help” on the disk image.
-Confirm macOS prompts yourself. The waiting window closes when the installed copy starts (up to 2 minutes).
-If setup keeps reopening, choose Copy Diagnostics, close setup, eject the disk image, then open the indicator in ~/Applications. No repeated authorization is needed.
+Confirm macOS prompts yourself. Only the automatic personal installer waits for launch confirmation (up to 2 minutes).
+If personal installation keeps waiting, choose Copy Diagnostics and check for a pending system prompt.
 For updates started from 1.6.115 or later, check Settings → About if the installer did not open. Only for an unverified self-signed Beta whose source and checksum you trust, look for Open Anyway beside the app in Privacy & Security. If the temporary image has ejected, download and verify the DMG manually before opening it.
 If macOS cannot verify the developer of a notarized download, or reports damage or malware, stop and contact the distributor.
 https://support.apple.com/en-us/102445
 
-1.6.125 Beta · Checking quota
+No response after Open Anyway
+Look for a second macOS prompt. Choose Open only if you verified the source, checksum and intended copy. Do not disable system protections or reset Accessibility.
+Avoid switching between the disk image and the installed app. After a manual drag, wait for copying to finish and eject the image. If automatic installation or an update is in progress, leave the image mounted. Resolve pending prompts, save the available diagnostics and avoid repeated launches.
+If the indicator is in the menu bar, the app is running. Reopen the installed copy for status. If a launch is still pending, stop retrying. Note the time, launch location, macOS version and the last prompt.
+For diagnostics within 15 minutes, ask local support to review the optional read-only Bash script “只读启动检查 · Startup Check.txt” in the Help folder. It does not start the app or change permissions. Do not share raw system logs. Check current installed. The statusWindow event means the app reported opening the status window. Missing events are inconclusive.
+
+1.6.129 Beta · Checking quota
 Click the menu bar icon or the composer ring for quota and reset credits. Choose Show Status for details. Normal checks run every 30 seconds in the foreground and every 60 seconds in the background.
 If the CLI times out while reconnecting, a previously verified reading may remain visible while the account, workspace, login and CLI still match. The original ten-minute limit and each quota reset still apply. Switching accounts clears the previous reading.
 Credit colors use local calendar days. Green means more than 7 days left, orange means 3 to 7 days and red means fewer than 3 days. If the list contains more entries than the available count, the indicator keeps the count and hides conflicting dates. It can check again after 60 seconds.

@@ -1,6 +1,6 @@
 # macOS 安装包
 
-`./package.sh` 生成 `build/distribution/Codex-Quota-<version>-macOS-arm64-self-signed-beta.dmg`。在 DMG 内双击圆环会校验签名，将新应用暂存并原子移入 `~/Applications`，随后由 macOS 打开已安装副本。重复打开会检查两个 Applications 目录，复用同版或新版，个人目录的旧版经用户确认后原位更新。共享目录中的应用仍由用户在访达替换。1.6.112 起 DMG 顶层只有应用和「安装帮助 · Help」。首装时用短期本地记录关联无启动参数的副本；仅在启动未确认时等待，最长 120 秒，不代替用户确认。构建机器需要 Xcode Command Line Tools、Python 3.9+、OpenSSL 3；收件人使用预编译安装包时不需要这些构建依赖。
+`./package.sh` 生成 `build/distribution/Codex-Quota-<version>-macOS-arm64-self-signed-beta.dmg`。1.6.127 起，首次安装由用户拖入应用，推出 DMG 后再打开副本。根目录的 Applications 链接固定指向共享目录 /Applications，不能包含构建机的个人路径。共享目录仍由用户手动升级。需要应用内更新时可拖到个人目录 ~/Applications。双击镜像内的应用会先检查现有副本，没有安装时默认返回访达。只有明确选择个人目录自动安装才会暂存、验证、原子移入个人目录并请求启动。重复打开会检查两个 Applications 目录，复用同版或新版，个人目录的旧版经用户确认后原位更新。共享目录中的应用仍由用户在访达替换。个人目录自动安装时用短期本地记录关联无启动参数的副本；仅在启动未确认时等待，最长 120 秒，不代替用户确认。构建机器需要 Xcode Command Line Tools、Python 3.9+、OpenSSL 3；收件人使用预编译安装包时不需要这些构建依赖。
 
 本地开发包校验成功后，打包脚本按数字版本保留当前架构的本版和上一份校验通过的自签名 Beta DMG，以及对应的 SHA-256 文件。重新构建较旧版本时跳过清理。缺少校验文件、摘要不匹配或其他命名的文件保留供人工核对。此策略只作用于本工作区的 `build/distribution`。
 
@@ -30,9 +30,9 @@
 
 仅当 Apple 返回 Accepted，且票据附加、签名、DMG 和系统评估通过，才会在 `build/distribution/notarized-<版本>-arm64/` 中生成 `*-notarized.dmg` 和对应 SHA-256。请在独立 Mac 从真实下载渠道测试后再分发。当前公证命令流程仅经过模拟验证。
 
-## 双击安装与升级验证
+## 访达首装与升级验证
 
-在有图形会话的 macOS 开发机从仓库根目录执行 `python3 tests/verify_image_handoff.py`。脚本用唯一的测试应用标识、临时目录、只读 DMG 和独立签名测试程序，验证首装回执、无参数启动自动收起帮助窗口、运行中升级、替换失败、启动失败和回执后立即退出的回滚。它直接调用确认后的更新逻辑。仍需另测实际按钮和下载后的首次打开提示。
+在有图形会话的 macOS 开发机从仓库根目录执行 `python3 tests/verify_image_handoff.py`。脚本用唯一的测试应用标识、临时目录、只读 DMG 和独立签名测试程序，用 ditto 模拟拖入两个目标目录，推出镜像后通过 Launch Services 打开并核对进程数。另测误双击默认按钮、个人目录自动安装回执、无参数启动自动收起帮助窗口、运行中升级、替换失败、启动失败和回执后立即退出的回滚。它直接调用确认后的更新逻辑。仍需另测实际按钮和下载后的首次打开提示。
 
 ## 私有运行时
 

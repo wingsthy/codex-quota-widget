@@ -1,6 +1,8 @@
 第一次安装
-双击深色底、绿色圆环的「Codex 额度圆环」。不需要再拖到 Applications。
-装好后在屏幕顶部菜单栏查看额度。菜单栏模式无需辅助功能权限。
+首次安装前先核对来源和 SHA-256。已安装的用户请在原应用中检查更新，或双击镜像里的圆环按提示升级，不要另装一份。
+1. 初次安装时，将磁盘映像中的「Codex 额度圆环」拖到旁边的 Applications。等复制完成，推出磁盘映像，再从「应用程序」打开一次。
+   默认目标 /Applications 为共享目录，后续手动升级。如需应用内更新或共享目录不可写，请改为拖到个人目录 ~/Applications（访达中按 ⇧⌘G，可在个人主目录新建 Applications）。只选一个目录。若误双击，点「返回访达」。也可以明确选择「安装到个人目录并打开」，使用原自动复制流程。
+全新安装后首次手动打开会显示状态窗口。默认只在屏幕顶部菜单栏显示圆环，无需辅助功能权限。若希望在输入框旁也看到圆环，请选择「输入框与菜单栏」。
 
 打不开「Codex 额度圆环」？
 
@@ -11,15 +13,23 @@
 2. 确认可信后，打开「系统设置 → 隐私与安全性」，向下滚动。
 3. 找到「Codex Quota Overlay」对应的「仍要打开」，按系统提示确认。
 
-若已完成复制，打开应用后等待窗口将自动收起（最长 2 分钟）。
-如果一直回到安装窗口，请先点「复制诊断信息」，关闭安装窗口并推出磁盘映像，再从 ~/Applications 打开圆环。无需重复授权。
+仅个人目录自动安装时，打开应用后等待窗口将自动收起（最长 2 分钟）。
+若个人安装窗口一直在等待，请先点「复制诊断信息」，确认是否还有系统提示。
 如果圆环已在菜单栏出现，无需再安装。公司设备没有此选项时，请联系管理员。
+
+点「仍要打开」后没反应
+先看是否还有第二个系统确认框。只有核实来源和 SHA-256、确认是预期副本时，才在该提示中点「打开」。请勿关闭系统保护或反复授权辅助功能。
+如果镜像和应用程序目录都有同名图标，请勿交替打开。拖拽首装请先等复制完成，推出镜像。个人目录自动安装或升级正在等待时，请不要推出镜像、重复启动或覆盖安装。先处理系统提示并保存可见的诊断信息。
+若菜单栏已出现圆环，应用已运行。需要查看状态时可以从原安装位置再次打开。若未出现且仍有启动进程，请先暂停重试。无法确认时记录操作时间、打开位置、macOS 版本和最后看到的提示。
+如需排查，可在 15 分钟内将「安装帮助 · Help」中的「只读启动检查 · Startup Check.txt」交给本机技术支持审阅。文件为可选的只读 Bash 脚本，不会打开圆环或修改权限。请勿发送原始系统日志。查看 current installed 对应的记录。statusWindow 表示应用报告状态窗口已打开。没有匹配的记录时不能判断启动是否成功，也请勿反复授权。
 
 https://support.apple.com/zh-cn/102445
 
 First installation
-Double-click Codex Quota Overlay, the green ring on a dark background. No drag is needed.
-Look for your quota in the menu bar. Menu bar mode needs no Accessibility access.
+Check the source and SHA-256 first. Existing users should check for updates in the original app or double-click the app in the image to upgrade in place. Do not install another copy.
+1. For a first installation, drag Codex Quota Overlay onto Applications. Wait for copying to finish, eject the disk image, then open the app once from Applications.
+   The shortcut points to /Applications, which uses manual updates. For in-app updates or if you lack write access, drag to ~/Applications instead (⇧⌘G in Finder, create Applications in your home folder if needed). Use only one folder. If you double-clicked by mistake, choose Back to Finder. Install for Me and Open explicitly selects the previous automatic copy process.
+After a fresh install, the first manual launch opens a status window. The default is Menu bar only, which needs no Accessibility access. Choose “Composer and menu bar” to see both.
 
 Can't open Codex Quota Overlay?
 
@@ -30,9 +40,15 @@ Stop if the source is unknown, the checksum differs or macOS reports damage or m
 2. If you trust the download, open System Settings → Privacy & Security and scroll down.
 3. Find Codex Quota Overlay, choose Open Anyway and follow the macOS prompts.
 
-After copying, setup waits up to 2 minutes for the app to open.
-If setup keeps reopening, choose Copy Diagnostics, close setup, eject the disk image, then open the indicator in ~/Applications. No repeated authorization is needed.
+Only the automatic personal installer waits for up to 2 minutes for the app to open.
+If personal installation keeps waiting, choose Copy Diagnostics and check for a pending system prompt.
 Once the indicator appears in the menu bar, no reinstall is needed.
 If your organization manages your Mac and the option is missing, contact your administrator.
+
+No response after Open Anyway
+Look for a second macOS prompt. Choose Open only if you verified the source, checksum and intended copy. Do not disable system protections or reset Accessibility.
+Avoid switching between the disk image and the installed app. After a manual drag, wait for copying to finish and eject the image. If automatic installation or an update is in progress, leave the image mounted. Resolve pending prompts, save the available diagnostics and avoid repeated launches.
+If the indicator is in the menu bar, the app is running. Reopen the installed copy for status. If a launch is still pending, stop retrying. Note the time, launch location, macOS version and the last prompt.
+For diagnostics within 15 minutes, ask local support to review the optional read-only Bash script “只读启动检查 · Startup Check.txt” in the Help folder. It does not start the app or change permissions. Do not share raw system logs. Check current installed. The statusWindow event means the app reported opening the status window. Missing events are inconclusive.
 
 https://support.apple.com/en-us/102445

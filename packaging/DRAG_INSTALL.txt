@@ -1,0 +1,16 @@
+首次安装
+核对 DMG 的来源和 SHA-256，确认两个应用程序目录均无旧版。
+将「Codex 额度圆环」拖到旁边的 Applications。复制完成后，推出磁盘映像，再从「应用程序」打开一次。
+共享目录 /Applications 需手动更新。如果希望在应用内更新，改为拖到个人目录 ~/Applications（访达中按 ⇧⌘G）。两处只选一处。
+误双击时点「返回访达」。自签名 Beta 未经公证，点「仍要打开」后，留意第二次「打开」提示。系统提示损坏或恶意软件时请停止。遇到问题请看「安装帮助 · Help」。
+
+已有圆环
+请在原应用内检查更新，或双击磁盘映像里的圆环，按提示在原位置升级。不要另装一份。
+
+First installation
+Check the source and SHA-256. If neither Applications folder contains an older copy, drag Codex Quota Overlay onto Applications. Wait for the copy to finish, eject the disk image, then open the app once from Applications.
+Shared installations in /Applications need manual updates. For in-app updates, drag to ~/Applications instead (⇧⌘G in Finder). Use only one folder.
+If you double-clicked by mistake, choose Back to Finder. This self-signed Beta is not notarized. After Open Anyway, watch for a second Open prompt. Stop for damage or malware warnings. See the Help folder for details.
+
+Already installed
+Check for updates in the original app or double-click the app in the disk image and follow the prompts. Keep the original location.

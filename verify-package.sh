@@ -20,7 +20,16 @@ from pathlib import Path
 import sys
 root = Path(sys.argv[1])
 help_dir = root / '安装帮助 · Help'
-assert {p.name for p in root.iterdir() if not p.name.startswith('.')} == {'Codex Quota Overlay.app', help_dir.name}
+import os
+shortcut = root / 'Applications'
+guide = '首装拖入 · 升级双击 · Read Me.txt'
+assert {p.name for p in root.iterdir() if not p.name.startswith('.')} == {
+    'Codex Quota Overlay.app', shortcut.name, guide, help_dir.name}
+assert shortcut.is_symlink() and os.readlink(shortcut) == '/Applications'
+assert (root / guide).read_bytes() == Path('packaging/DRAG_INSTALL.txt').read_bytes()
+assert (help_dir / '只读启动检查 · Startup Check.txt').read_bytes() == Path('scripts/check-startup.sh').read_bytes()
+assert (help_dir / '安装说明.txt').read_bytes() == Path('packaging/INSTALL.zh-CN.txt').read_bytes()
+assert (help_dir / 'Installation Guide.txt').read_bytes() == Path('packaging/INSTALL.en.txt').read_bytes()
 for name in ['LICENSE', 'PRIVACY.md', '安装说明.txt', 'Installation Guide.txt']:
     assert (help_dir / name).is_file(), name
 PY
@@ -33,7 +42,7 @@ if [[ -z "${CODEX_QUOTA_VERIFY_IMAGE_ROOT:-}" ]]; then
   "$python_bin" -I -B tests/verify_beta_update.py "$APP"
 fi
 swiftc QuotaLanguage.swift InstallLifecycle.swift QuotaUpdates.swift QuotaImageInstall.swift tests/QuotaImageInstallTests.swift -o build/image-install-tests
-build/image-install-tests "$APP"
+build/image-install-tests "$APP" ${previous_app:+"$previous_app"}
 swiftc QuotaLanguage.swift InstallLifecycle.swift QuotaCLISource.swift PythonRuntime.swift packaging/InstallerCore.swift tests/InstallerCoreTests.swift -o build/installer-core-tests
 build/installer-core-tests "$APP"
 # Existing fake-CLI tests exercise protocol, timeout, retries, single-flight and

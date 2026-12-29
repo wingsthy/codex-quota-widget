@@ -1,94 +1,143 @@
 import SwiftUI
 
+extension QuotaTrend {
+    var hasChart: Bool {
+        guard let first = points.first, let last = points.last else { return false }
+        return last.date > first.date
+    }
+}
+
 struct QuotaTrendView: View {
     let trend: QuotaTrend?
     let language: QuotaLanguage
 
+    var compact = false
+
     var body: some View {
-        DisclosureGroup(language.text("用量趋势", "Quota history")) {
-            if let trend {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let observed = trend.observedToday {
-                        Text(language.text("今日已观测消耗 \(observed)%", "Observed today: \(observed)% used"))
-                    }
-                    Text(language.text("本周期已用 \(trend.usedThisCycle)%", "This period: \(trend.usedThisCycle)% used"))
-                    Text(language.text("预计重置 \(trend.resetsAt.formatted(.dateTime.month().day().hour().minute()))",
-                                       "Resets \(trend.resetsAt.formatted(.dateTime.month().day().hour().minute()))"))
-                    if let first = trend.points.first, let last = trend.points.last {
-                        HStack(spacing: 5) {
-                            VStack(alignment: .trailing) {
-                                Text("100%")
-                                Spacer()
-                                Text("0%")
-                            }.frame(height: 88).monospacedDigit()
-                            chart(trend.points)
-                        }.font(.caption2)
-                        HStack {
-                            Text(first.date, format: .dateTime.month().day().hour().minute())
-                            Spacer()
-                            if first.date != last.date {
-                                Text(last.date, format: .dateTime.month().day().hour().minute())
-                            }
-                        }.font(.caption2).monospacedDigit()
-                    }
-                    if let prediction = trend.prediction {
-                        if prediction.earlyBy > 0 {
-                            let remaining = duration(prediction.remainingSeconds)
-                            Text(language.text("本机估算 · 近期用量下预计还可使用 \(remaining)",
-                                               "Local estimate · About \(remaining) left at the recent pace"))
-                            if prediction.earlyBy >= 3_600 {
-                                let early = duration(prediction.earlyBy)
-                                Text(language.text("可能在重置前 \(early) 用尽", "May run out \(early) before reset"))
-                            }
-                        } else {
-                            Text(language.text("本机估算 · 按近期用量，额度预计可用到重置",
-                                               "Local estimate · Quota should last until reset at the recent pace"))
-                        }
-                    }
-                }.padding(.top, 7)
+        if compact {
+            if let trend, trend.hasChart { plot(trend.points).frame(width: 96, height: 36) }
+        } else {
+            details
+        }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(language.text("剩余额度趋势", "Quota history"), systemImage: "chart.xyaxis.line")
+                    .font(.subheadline.weight(.medium))
+                Spacer(minLength: 0)
+                if let observed = trend?.observedToday {
+                    Text(language.text("今日记录用量 \(observed)%", "Observed today · \(observed)% used"))
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            if let trend, let first = trend.points.first, let last = trend.points.last, last.date > first.date {
+                chart(trend.points)
+                HStack(spacing: 8) {
+                    Text(first.date, format: .dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
+                    Spacer(minLength: 0)
+                    Text(last.date, format: .dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
+                }
+                .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                if let prediction = trend.prediction {
+                    Text(estimate(prediction)).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else {
-                Text(language.text("等待当前额度周期的有效记录。", "Waiting for verified observations in this period."))
-                    .padding(.top, 7)
+                Text(language.text("本周期有两次有效记录后会显示剩余额度曲线。",
+                                   "The chart appears after two verified readings in this period."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
     }
 
     private func chart(_ points: [QuotaTrend.Point]) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .trailing, spacing: 0) {
+                Text("100%")
+                Spacer()
+                Text("0%")
+            }
+            .font(.caption2).monospacedDigit().foregroundStyle(.secondary).accessibilityHidden(true)
+            plot(points)
+        }
+        .frame(height: 76)
+    }
+
+    private func plot(_ points: [QuotaTrend.Point]) -> some View {
         Canvas { context, size in
             guard let first = points.first, let last = points.last else { return }
             let width = max(1, size.width - 10)
             let height = max(1, size.height - 10)
-            let duration = max(1, last.date.timeIntervalSince(first.date))
+            let span = max(1, last.date.timeIntervalSince(first.date))
             let guides = Path { path in
-                for fraction in [0.0, 0.5, 1.0] {
+                for fraction in [0.0, 0.5, 1.0] where !compact {
                     let y = 5 + fraction * height
                     path.move(to: CGPoint(x: 5, y: y))
                     path.addLine(to: CGPoint(x: 5 + width, y: y))
                 }
             }
-            context.stroke(guides, with: .color(.secondary.opacity(0.22)), lineWidth: 1)
-            var path = Path()
+            context.stroke(guides, with: .color(.secondary.opacity(0.2)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            // Fill each observed segment separately. Never bridge periods without readings.
+            var line = Path()
+            var fill = Path()
             var dots = Path()
-            var priorSegment: Int?
+            var previous: QuotaTrend.Point?
+            var end = CGPoint.zero
             for point in points {
-                let x = 5 + point.date.timeIntervalSince(first.date) / duration * width
+                let x = 5 + point.date.timeIntervalSince(first.date) / span * width
                 let y = 5 + (1 - Double(point.percent) / 100) * height
-                let coordinate = CGPoint(x: x, y: y)
-                if priorSegment != point.segment {
-                    path.move(to: coordinate)
-                    dots.addEllipse(in: CGRect(x: x - 1.5, y: y - 1.5, width: 3, height: 3))
+                let pos = CGPoint(x: x, y: y)
+                if previous?.segment != point.segment {
+                    if previous != nil {
+                        fill.addLine(to: CGPoint(x: end.x, y: height + 5))
+                        fill.closeSubpath()
+                    }
+                    line.move(to: pos)
+                    fill.move(to: CGPoint(x: x, y: height + 5))
+                    dots.addEllipse(in: CGRect(x: x - 2, y: y - 2, width: 4, height: 4))
                 } else {
-                    path.addLine(to: coordinate)
+                    line.addLine(to: pos)
                 }
-                priorSegment = point.segment
+                fill.addLine(to: pos)
+                end = pos
+                previous = point
             }
-            context.stroke(path, with: .color(.accentColor), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-            context.fill(dots, with: .color(.accentColor))
+            fill.addLine(to: CGPoint(x: end.x, y: height + 5))
+            fill.closeSubpath()
+            context.fill(fill, with: .linearGradient(Gradient(colors: [.teal.opacity(0.2), .teal.opacity(0.01)]),
+                startPoint: .zero, endPoint: CGPoint(x: 0, y: height + 5)))
+            context.stroke(line, with: .color(.teal), style: StrokeStyle(lineWidth: compact ? 1.6 : 2, lineCap: .round, lineJoin: .round))
+            let r: CGFloat = compact ? 2.5 : 3.5
+            dots.addEllipse(in: CGRect(x: end.x - r, y: end.y - r, width: 2 * r, height: 2 * r))
+            context.fill(dots, with: .color(.teal))
         }
-        .frame(height: 88)
-        .accessibilityHidden(true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(language.text("剩余额度趋势，", "Remaining quota trend, ") + chartSummary(points))
+    }
+
+    func chartSummary(_ points: [QuotaTrend.Point]) -> String {
+        guard let first = points.first, let last = points.last else { return "" }
+        let summary = language.text("首条 \(first.percent)%，最新 \(last.percent)%",
+                                    "First reading \(first.percent)%, latest \(last.percent)%")
+        return first.segment == last.segment ? summary :
+            summary + language.text("，中间有记录缺口", ", with gaps in observations")
+    }
+
+    private func estimate(_ prediction: QuotaTrend.Prediction) -> String {
+        if prediction.earlyBy >= 3_600 {
+            let early = duration(prediction.earlyBy)
+            return language.text("本机估算 · 按近期用量，可能在重置前 \(early) 用尽",
+                                 "Local estimate · May run out \(early) before reset at this pace")
+        }
+        if prediction.earlyBy > 0 {
+            let remaining = duration(prediction.remainingSeconds)
+            return language.text("本机估算 · 按近期用量，预计还可使用 \(remaining)",
+                                 "Local estimate · About \(remaining) left at this pace")
+        }
+        return language.text("本机估算 · 按近期用量，额度预计可用到重置",
+                             "Local estimate · Quota should last until reset at this pace")
     }
 
     private func duration(_ seconds: TimeInterval) -> String {

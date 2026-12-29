@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 STATES = {
+    'startup': {'entered', 'image', 'installed', 'requested', 'pending', 'ready', 'reopened', 'existing', 'unconfirmed', 'statusWindow'},
     'permission': {'true', 'false'},
     'overlay-instance': {'duplicate-blocked', 'lock-unavailable'},
     'activity': {'true', 'false'},
@@ -24,6 +25,8 @@ STATES = {
                          'model-hit-unavailable', 'model-hit-mismatch', 'model-hit-unconfirmed', 'no-free-gap',
                          'sidebar-covered', 'menu-covered'},
     'placement-recovery': {'scheduled', 'fired', 'cancelled', 'skipped', 'stopped', 'result'},
+    'placement-drift': {'editor-moved', 'model-moved', 'ring-moved', 'retained-mismatch', 'pair-mismatch', 'recheck-missing'},
+    'placement-window': {'translated', 'unconfirmed'},
     'placement-gap': {'missing', 'realigned'},
     'attachment': {'native-ring', 'model-button', 'question-card', 'question-card-without-footer'},
     'background': {'visible', 'visible-screen-overlay-verified', 'covered', 'screen-overlay-unconfirmed',
@@ -47,7 +50,8 @@ RECOVERY_VALUES = {
     'trigger': {'request', 'ax', 'periodic', 'recovery', 'position-watch', 'reflow-watch', 'probe32', 'anchor-watch', 'manual-placement'},
     'menu_probe': {'toolbar', 'content', 'retained', 'event'},
     'anchor': {'native-ring', 'model-button', 'none'},
-    'question': {'controls-missing', 'hit-missing', 'hit-mismatch', 'sidebar', 'clearance',
+    'question': {'footer-empty', 'footer-partial', 'actions-unverified', 'container-missing', 'container-depth', 'container-height', 'container-bounds',
+                 'scan-limited', 'hit-ancestor', 'controls-missing', 'hit-missing', 'hit-mismatch', 'sidebar', 'clearance',
                  'confirmed-live', 'confirmed-discovered', 'confirmed-system'},
     'outcome': STATES['placement'] | {'retained', 'modelVisibilityUnconfirmed'},
     'reason': {'new-request', 'not-frontmost', 'permission', 'in-flight', 'different-pid',
@@ -58,18 +62,29 @@ MAX_SCANNED = 100000
 MAX_LINE = 65536
 
 EVENT_LABELS = {
-    'permission': '辅助功能授权', 'overlay-instance': '圆环进程', 'activity': 'Codex 前后台',
+    'startup': '启动阶段', 'permission': '辅助功能授权', 'overlay-instance': '圆环进程', 'activity': 'Codex 前后台',
     'quota-started': '额度读取已启动', 'quota-status': '额度状态', 'quota-backoff': '额度查询退避', 'timeout-source': '超时诊断',
     'timeout-recovered': '额度读取已恢复', 'placement': '定位状态', 'placement-reason': '定位原因',
     'placement-recovery': '定位补查', 'attachment': '定位锚点', 'presentation': '圆环显示',
+    'placement-drift': '定位偏差（相对输入框右下角，单位为点）',
+    'placement-window': '窗口坐标校正（单位为点）',
     'placement-gap': '前台定位超过 2 秒',
     'background': '后台可见性', 'routine-summary': '常规统计', 'lookup-slow': '定位读取耗时',
     'presentation-slow': '界面更新耗时', 'anchor-slow': '锚点读取耗时', 'draw-slow': '绘制耗时',
     'diagnostics-dropped': '诊断记录达到上限', 'appearance-updated': '样式已更新', 'operation-error': '操作失败',
 }
 STATE_LABELS = {
+    'placement-drift': {'model-moved': '校验时模型按钮或输入框移动', 'retained-mismatch': '旧位置与当前锚点不符',
+                        'pair-mismatch': '锚点与输入框不匹配', 'ring-moved': '校验时圆环移动',
+                        'editor-moved': '校验时输入框已移动，锚点尚未更新',
+                        'recheck-missing': '复核时控件位置不可用'},
+    'placement-window': {'translated': '已按当前窗口平移', 'unconfirmed': '无法确认当前窗口，等待补查'},
     'placement-gap': {'missing': '尚未对齐', 'realigned': '重新对齐'},
     'permission': {'true': '已授权', 'false': '未授权'},
+    'startup': {'entered': '进入应用入口', 'image': '进入安装器', 'installed': '进入圆环启动流程',
+                'requested': '已请求系统打开', 'pending': '系统尚未确认启动',
+                'ready': '应用已完成初始化', 'reopened': '收到重新打开请求',
+                'existing': '检测到已安装副本正在运行', 'unconfirmed': '等待启动确认超时', 'statusWindow': '已打开状态窗口'},
     'overlay-instance': {'duplicate-blocked': '已阻止重复启动', 'lock-unavailable': '无法取得实例锁'},
     'activity': {'true': '前台', 'false': '后台'},
     'quota-status': {'restored': '已恢复上次额度', 'available': '已读到额度', 'timeout': '读取超时', 'auth-unavailable': '登录不可用',
@@ -91,7 +106,12 @@ STATE_LABELS = {
                            'skipped': '已跳过', 'stopped': '已停止', 'result': '结果'},
     'attachment': {'native-ring': '原生圆环', 'model-button': '模型按钮', 'question-card': '问答卡片',
                    'question-card-without-footer': '无原生锚点的问答卡片'},
-    'question': {'controls-missing': '未找到卡片操作按钮', 'hit-missing': '无法确认按钮可见',
+    'question': {'footer-empty': '底部未识别到操作按钮', 'footer-partial': '底部仅识别到一种操作按钮',
+                 'actions-unverified': '操作按钮组合未通过位置或归属校验', 'container-missing': '没有符合条件的卡片容器',
+                 'container-depth': '卡片祖先查找到达层数上限', 'container-height': '卡片容器高度不符',
+                 'container-bounds': '容器边界缺失或未包含输入框',
+                 'scan-limited': '卡片查找中断或达到上限', 'hit-ancestor': '仅命中卡片上层容器',
+                 'controls-missing': '未找到卡片操作按钮', 'hit-missing': '无法确认按钮可见',
                  'hit-mismatch': '按钮位置命中其他控件', 'sidebar': '侧栏遮挡',
                  'clearance': '没有确认空白区域', 'confirmed-live': '复核当前卡片通过',
                  'confirmed-discovered': '找到并确认卡片', 'confirmed-system': '系统复核卡片通过'},
@@ -128,11 +148,13 @@ DETAIL_LABELS = {
 }
 
 ENGLISH_EVENTS = {
-    'permission': 'Accessibility', 'overlay-instance': 'Indicator process', 'activity': 'Codex activity',
+    'startup': 'Launch stage', 'permission': 'Accessibility', 'overlay-instance': 'Indicator process', 'activity': 'Codex activity',
     'quota-started': 'Quota reader started', 'quota-status': 'Quota status', 'quota-backoff': 'Quota retry delay',
     'timeout-source': 'Timeout diagnostics', 'timeout-recovered': 'Quota read recovered',
     'placement': 'Placement status', 'placement-reason': 'Placement reason',
     'placement-recovery': 'Placement retry', 'attachment': 'Placement anchor', 'presentation': 'Visibility',
+    'placement-drift': 'Placement drift (points from editor bottom right)',
+    'placement-window': 'Window correction (points)',
     'placement-gap': 'Foreground placement over 2 seconds',
     'background': 'Background visibility', 'routine-summary': 'Routine summary', 'lookup-slow': 'Slow placement read',
     'presentation-slow': 'Slow interface update', 'anchor-slow': 'Slow anchor read', 'draw-slow': 'Slow draw',
@@ -140,8 +162,17 @@ ENGLISH_EVENTS = {
     'operation-error': 'Operation failed',
 }
 ENGLISH_STATES = {
+    'placement-drift': {'model-moved': 'Model or editor moved during lookup', 'retained-mismatch': 'Old position no longer matches',
+                        'pair-mismatch': 'Anchor and editor mismatch', 'ring-moved': 'Ring moved during lookup',
+                        'editor-moved': 'Editor moved before the anchor updated',
+                        'recheck-missing': 'Control geometry missing at recheck'},
+    'placement-window': {'translated': 'Applied current window offset', 'unconfirmed': 'Window unconfirmed, retry pending'},
     'placement-gap': {'missing': 'Still missing', 'realigned': 'Realigned'},
     'permission': {'true': 'Granted', 'false': 'Not granted'},
+    'startup': {'entered': 'Entered main', 'image': 'Installer started', 'installed': 'Indicator startup',
+                'requested': 'Open requested', 'pending': 'Launch pending',
+                'ready': 'App initialized', 'reopened': 'Reopen requested',
+                'existing': 'Installed copy running', 'unconfirmed': 'Launch confirmation timed out', 'statusWindow': 'Status window opened'},
     'overlay-instance': {'duplicate-blocked': 'Duplicate launch blocked', 'lock-unavailable': 'Instance lock unavailable'},
     'activity': {'true': 'Foreground', 'false': 'Background'},
     'quota-status': {'restored': 'Previous reading restored', 'available': 'Available', 'timeout': 'Timed out', 'auth-unavailable': 'Sign-in required',
@@ -165,7 +196,12 @@ ENGLISH_STATES = {
                            'skipped': 'Skipped', 'stopped': 'Stopped', 'result': 'Result'},
     'attachment': {'native-ring': 'Built-in ring', 'model-button': 'Model button', 'question-card': 'Question card',
                    'question-card-without-footer': 'Question card without a built-in anchor'},
-    'question': {'controls-missing': 'Card actions missing', 'hit-missing': 'Action visibility unconfirmed',
+    'question': {'footer-empty': 'No recognized footer actions', 'footer-partial': 'Only one footer action recognized',
+                 'actions-unverified': 'Action pair not verified', 'container-missing': 'No eligible card container',
+                 'container-depth': 'Card ancestor depth limit reached', 'container-height': 'Card container height rejected',
+                 'container-bounds': 'Container bounds unavailable or editor outside container',
+                 'scan-limited': 'Card search interrupted or bounded', 'hit-ancestor': 'Only a card ancestor was hit',
+                 'controls-missing': 'Card actions missing', 'hit-missing': 'Action visibility unconfirmed',
                  'hit-mismatch': 'Action position hit another control', 'sidebar': 'Covered by side chat',
                  'clearance': 'Free space unconfirmed', 'confirmed-live': 'Current card revalidated',
                  'confirmed-discovered': 'Card discovered and verified', 'confirmed-system': 'System confirmed current card'},
@@ -222,9 +258,23 @@ def sanitize(record):
         if state not in STATES[event]:
             return None
         result['state'] = state
+    if event in ('placement-drift', 'placement-window'):
+        keys = ('anchor_x', 'anchor_y', 'live_x', 'live_y', 'bar_x', 'bar_y')
+        if event == 'placement-window':
+            keys = ('dx', 'dy') if state == 'translated' else ()
+        for key in keys:
+            raw = record.get(key)
+            if type(raw) in (int, str):
+                try:
+                    number = int(raw)
+                except ValueError:
+                    continue
+                if -32768 <= number <= 32768:
+                    result[key] = number
+        return result
     numbers = NUMBERS | RECOVERY_NUMBERS if event == 'placement-recovery' else NUMBERS
     if event == 'placement-gap':
-        numbers = {'episode_ms', 'count', 'attempt', 'duration_max_ms'}
+        numbers = {'episode_ms', 'count', 'attempt', 'duration_max_ms', 'editor_seen', 'editor_valid', 'secondary_seen'}
     for key in numbers:
         value = record.get(key)
         try:
@@ -353,16 +403,67 @@ def text_event_lines(events, english):
                 label += ' · Hidden' if english else ' · 已隐藏'
             elif item.get('on_screen') is False:
                 label += ' · Temporarily not visible' if english else ' · 暂不可见'
+        if event == 'placement-window':
+            if 'dx' in item and 'dy' in item:
+                label += f"  ({item['dx']}, {item['dy']})"
+            yield f'{timing}  {instance}  {label}\n'
+            continue
+        if event == 'placement-drift':
+            for key, title in [('anchor', 'Anchor' if english else '候选锚点'),
+                               ('live', 'Recheck' if english else '复核锚点'),
+                               ('bar', 'Bar' if english else '横条右沿')]:
+                x, y = item.get(key + '_x'), item.get(key + '_y')
+                if x is not None and y is not None:
+                    label += f'  {title} ({x}, {y})'
+            yield f'{timing}  {instance}  {label}\n'
+            continue
         labels = detail_labels
         if event == 'placement-gap':
             labels = dict(detail_labels, count='Misses' if english else '未命中次数',
                           attempt='Retry misses' if english else '其中补查未命中',
-                          duration_max_ms='Longest lookup' if english else '最长定位耗时')
+                          duration_max_ms='Longest lookup' if english else '最长定位耗时',
+                          editor_seen='Editor candidates' if english else '输入框候选数',
+                          editor_valid='Eligible editors' if english else '初筛通过数',
+                          secondary_seen='Secondary pane detected' if english else '发现副面板')
         details = [detail_text(key, value, state_labels, labels, english) for key, value in sorted(item.items())
                    if key not in ('event', 'state', 'instance', 'offset_seconds')]
         if details:
             label += '  |  ' + ', '.join(details) if english else '  ｜  ' + '，'.join(details)
         yield f'{timing}  {instance}  {label}\n'
+
+
+def classify_copies(paths):
+    suffix = '/Codex Quota Overlay.app/Contents/MacOS/CodexQuotaOverlay'
+    installed = {str(Path.home() / 'Applications') + suffix, '/Applications' + suffix}
+    counts = [0, 0, 0]
+    for path in paths:
+        if not path.endswith(suffix):
+            continue
+        if path in installed:
+            counts[0] += 1
+        elif '/AppTranslocation/' in path:
+            counts[1] += 1
+        elif path.startswith('/Volumes/'):
+            counts[2] += 1
+    return tuple(counts)
+
+
+def launch_counts():
+    # Only for an empty TXT export. Do not contact the unresponsive app,
+    # inspect command arguments, or include paths or process IDs in reports.
+    try:
+        match = subprocess.run(['/usr/bin/pgrep', '-U', str(os.getuid()), '-x', 'CodexQuotaOverlay'],
+                               capture_output=True, timeout=2)
+        if match.returncode == 1:
+            return (0, 0, 0)
+        pids = match.stdout.split()
+        if match.returncode or not 0 < len(pids) <= 64 or not all(p.isdigit() for p in pids):
+            return None
+        paths = subprocess.run(['/bin/ps', '-ww', '-p', b','.join(pids).decode('ascii'), '-o', 'comm='],
+                               capture_output=True, timeout=2, check=True).stdout
+        return classify_copies(os.fsdecode(paths).splitlines())
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def write_text(stream, events, omitted, truncated, last, language='zh-CN', *, max_bytes=None):
@@ -383,6 +484,16 @@ def write_text(stream, events, omitted, truncated, last, language='zh-CN', *, ma
     stream.write(text_header(len(events), omitted, truncated, last, english))
     if not events:
         print('No diagnostic events in this time range.' if english else '这段时间内没有可导出的诊断事件。', file=stream)
+        counts = launch_counts()
+        if counts is None:
+            print('Process snapshot unavailable.' if english else '无法读取进程快照。', file=stream)
+        else:
+            fmt = ('Current snapshot only · installed {} · translocated {} · volume {}' if english
+                   else '导出时的进程快照 · 安装目录 {} · 临时转移 {} · 挂载卷 {}')
+            print(fmt.format(*counts), file=stream)
+            if sum(counts):
+                print('Launch not confirmed. Check for a macOS prompt before reopening.' if english else
+                      '仅凭进程无法确认启动成功。请先检查系统提示，避免重复打开。', file=stream)
     stream.writelines(text_event_lines(events, english))
 
 

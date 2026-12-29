@@ -9,6 +9,29 @@ struct BackgroundVisibilityTests {
         let screen = CGRect(x: 0, y: 0, width: 1600, height: 1000)
         let target = W(number: 10, pid: 100, bounds: window, layer: 0, alpha: 1)
         let overlay = W(number: 20, pid: 200, bounds: region, layer: 0, alpha: 1)
+        let displaced = window.offsetBy(dx: 347, dy: -42)
+        let sibling = W(number: 12, pid: 100, bounds: window.offsetBy(dx: -800, dy: -600), layer: 0, alpha: 1)
+        let hiddenHost = W(number: 13, pid: 100, bounds: displaced, layer: 0, alpha: 0)
+        let popup = W(number: 14, pid: 100, bounds: displaced, layer: 3, alpha: 1)
+        let resized = W(number: 15, pid: 100, bounds: window.insetBy(dx: 8, dy: 0), layer: 0, alpha: 1)
+        let smaller = W(number: 10, pid: 100, bounds: CGRect(x: 100, y: 100, width: 1000, height: 620), layer: 0, alpha: 1)
+        func outside(_ windows: [W]?) -> Bool {
+            BackgroundVisibilityPolicy.outsideLiveWindow(pid: 100, number: 10, region: region, windows: windows)
+        }
+        precondition(outside([smaller]) && !outside([target]))
+        precondition(!outside([sibling]) && !outside(nil))
+        precondition(!outside([W(number: 10, pid: 101, bounds: smaller.bounds, layer: 0, alpha: 1)]))
+        precondition(!outside([W(number: 10, pid: 100, bounds: .zero, layer: 0, alpha: 1)]))
+        func resolve(_ list: [W]?, _ ax: CGRect = displaced) -> CGRect? {
+            BackgroundVisibilityPolicy.foregroundWindow(pid: 100, ax: ax, windows: list)
+        }
+        precondition(resolve([overlay, hiddenHost, popup, target]) == window)
+        precondition(resolve([target, sibling], window) == window)
+        precondition(resolve([sibling]) == sibling.bounds)
+        precondition(resolve([target, sibling]) == nil)
+        precondition(resolve([resized, target]) == nil)
+        precondition(resolve([resized]) == nil)
+        precondition(resolve([overlay, hiddenHost, popup]) == nil && resolve(nil) == nil)
         func check(_ windows: [W]?, number: Int? = 10,
                    bounds: CGRect = window, screens: [CGRect] = [screen]) -> BackgroundVisibilityPolicy.Decision {
             BackgroundVisibilityPolicy.evaluate(windows: windows, pid: 100, number: number,

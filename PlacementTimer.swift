@@ -11,14 +11,16 @@ extension DispatchWorkItem: PlacementScheduledTask {}
 struct HorizontalTrackingWindow {
     private var deadline: TimeInterval = 0
     private var remaining = 0
-    mutating func arm(at now: TimeInterval) {
+    private var interval: TimeInterval = 0.064
+    mutating func arm(at now: TimeInterval, question: Bool = false) {
         guard now >= deadline else { return }
         deadline = now + 0.3
         remaining = 3
+        interval = question ? 0.032 : 0.064
     }
     mutating func cancel() { remaining = 0 }
     mutating func nextDelay(at now: TimeInterval) -> TimeInterval? {
-        let delay: TimeInterval = 0.064
+        let delay = interval
         guard remaining > 0, now + delay <= deadline else { return nil }
         remaining -= 1
         return delay
@@ -59,6 +61,8 @@ struct PlacementRecoverySchedule {
     private var deadline: TimeInterval = 0
     private var backoff = 0.03
     private var watchingForAnchor = false
+    private var questionRetryUntil: TimeInterval = 0
+    private var questionAttempts = 0
 
     static func scheduleFallback(_ action: @escaping () -> Void) -> Timer {
         let timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in action() }
@@ -66,10 +70,21 @@ struct PlacementRecoverySchedule {
         return timer
     }
 
-    mutating func reset(at now: TimeInterval) {
+    mutating func reset(at now: TimeInterval, movingQuestion: Bool = false) {
+        questionRetryUntil = movingQuestion ? now + 0.9 : 0
+        questionAttempts = 0
         deadline = now + 2
         backoff = 0.03
         stopAnchorWatch()
+    }
+
+    // A short follow-up can lose the visible card after an older recovery
+    // deadline has elapsed. A scheduled retry must never renew its own budget.
+    mutating func beginAfterLoss(at now: TimeInterval, reason: String, questionProbe: Bool, movingQuestion: Bool) {
+        guard reason != "recovery", reason != "anchor-watch" else { return }
+        if reason == "position-watch" || questionProbe || movingQuestion {
+            reset(at: now, movingQuestion: movingQuestion)
+        }
     }
 
     mutating func stopAnchorWatch() { watchingForAnchor = false }
@@ -78,24 +93,47 @@ struct PlacementRecoverySchedule {
 
     mutating func next(at now: TimeInterval, searching: Bool, controlsMissing: Bool,
                        modelHitUnconfirmed: Bool = false, modelFollowUpAt: TimeInterval? = nil,
-                       waitForMissingAnchor: Bool = false) -> Attempt? {
-        if now >= deadline && (!searching || waitForMissingAnchor) {
-            watchingForAnchor = waitForMissingAnchor
+                       waitForMissingAnchor: Bool = false, waitForMissingEditor: Bool = false,
+                       transientLoss: Bool = false, questionHitUnconfirmed: Bool = false) -> Attempt? {
+        let editorWatch = waitForMissingEditor && controlsMissing && deadline > 0 && now < deadline + 16
+        if now >= deadline && (!searching || waitForMissingAnchor || editorWatch) {
+            // A previously verified main window can replace the entire
+            // composer without an AX notification. Bridge the silent interval
+            // with the existing one-shot watch, then resume the 5 s fallback.
+            watchingForAnchor = waitForMissingAnchor || editorWatch
             guard watchingForAnchor else { return nil }
+            if editorWatch && searching && !waitForMissingAnchor {
+                return Attempt(delay: 0.25, modelRetry: nil, precise: false, anchorWatch: true)
+            }
             // A verified editor with no anchor may recover without an AX
             // event. Continue with a spaced check even if the footer search
             // still has work, keeping the fast burst bounded.
             return Attempt(delay: 1.25, modelRetry: nil, precise: false, anchorWatch: true)
         }
         stopAnchorWatch()
-        let delay = backoff
+        // Advance only the first scheduled check after a visible anchor's
+        // read failed. Keep the existing backoff progression and deadline.
+        let early = transientLoss && backoff == 0.03 && modelFollowUpAt == nil
+        let delay = early ? 0.016 : backoff
+        backoff = min(0.25, backoff * 2)
+        // Only shorten existing one-shot waits after a measured card move.
+        // The backoff above still advances. Do not replenish the budget on
+        // recovery, carry it into another surface or extend either deadline.
+        if questionRetryUntil > 0 {
+            let cardDelay = Double(questionAttempts + 1) * 0.016
+            if questionHitUnconfirmed && controlsMissing && !modelHitUnconfirmed && modelFollowUpAt == nil &&
+                questionAttempts < 8 && now + cardDelay <= questionRetryUntil {
+                questionAttempts += 1
+                return Attempt(delay: cardDelay, modelRetry: nil, precise: true, anchorWatch: false)
+            }
+            questionRetryUntil = 0
+        }
         let modelRetry = modelHitUnconfirmed
             ? ModelVisibilityRetry.plan(backoff: delay, now: now, followUpAt: modelFollowUpAt) : nil
-        backoff = min(0.25, delay * 2)
         // Keep one pending lookup and avoid timer coalescing on short retries
         // when rebinding a replaced control.
         return Attempt(delay: modelRetry?.delay ?? delay, modelRetry: modelRetry,
-                       precise: modelRetry != nil || (controlsMissing && delay <= 0.12), anchorWatch: false)
+                       precise: early || modelRetry != nil || (controlsMissing && delay <= 0.12), anchorWatch: false)
     }
 }
 

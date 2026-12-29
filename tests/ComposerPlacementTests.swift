@@ -26,6 +26,21 @@ struct ComposerPlacementTests {
         precondition(ComposerPlacement.questionVisibility(in: submit, application: { _ in .obstructed },
             system: { _ in .visible }, stillCurrent: { false }) == .unavailable)
 
+        // Even the final narrow check must require a current card and stop
+        // immediately on a blocker. An ancestor alone never proves visibility.
+        for last in [ComposerPlacement.ModelHit.visible, .sidebar, .obstructed, .unavailable, .broadMainGroup] {
+            for current in [true, false] {
+                var hits = 0
+                let result = ComposerPlacement.questionVisibility(in: submit, application: { _ in .broadMainGroup },
+                    system: { _ in
+                        hits += 1
+                        return hits < 5 ? .broadMainGroup : last
+                    }, retryAncestor: { true }, stillCurrent: { current })
+                precondition(result == (last == .visible && !current ? .unavailable : last))
+                precondition(hits == (last == .broadMainGroup ? 6 : 5))
+            }
+        }
+
         for label in ["GPT-6 Astra High", "GPT-6.1 Sol Ultra", "6.1 Sol High", "Select model", "选择模型"] {
             precondition(ComposerPlacement.isModelButtonLabel(label), label)
         }
@@ -120,19 +135,17 @@ struct ComposerPlacementTests {
         parents[9] = 8
         precondition(!scope.belongs(8, classify: mark, parent: { parents[$0] }),
             "A broken accessibility parent cycle must not stall placement")
-        var provisional = ComposerPlacement.ProvisionalFrame()
-        let guessed = CGRect(x: 925, y: 848, width: 61, height: 28)
-        let corrected = guessed.offsetBy(dx: -200, dy: 0)
-        let due = provisional.offer(guessed, at: 1)
-        precondition(provisional.consume(at: 1.04) == nil)
-        precondition(provisional.offer(corrected, at: 1.05) == due,
-            "Event bursts must update the provisional frame without extending the hold forever")
-        provisional.cancel()
-        precondition(provisional.consume(at: 1.1) == nil,
-            "A confirmed ring arriving within the hold must prevent an incorrect intermediate jump")
-        _ = provisional.offer(guessed, at: 2)
-        precondition(provisional.consume(at: 2.09) == guessed,
-            "If recovery takes longer, temporary tracking must resume after a bounded hold")
+        func driftMessage(dx: CGFloat, dy: CGFloat) -> String {
+            ComposerPlacement.driftDiagnostic("model-moved",
+                editor: CGRect(x: dx, y: dy, width: 300, height: 80),
+                anchor: CGRect(x: dx + 380, y: dy + 53, width: 80, height: 20),
+                live: CGRect(x: dx + 125, y: dy + 94, width: 80, height: 20),
+                bar: CGRect(x: dx + 272, y: dy + 53, width: 100, height: 20))
+        }
+        let diagnostic = driftMessage(dx: 0, dy: 0)
+        precondition(diagnostic == "Placement drift: state=model-moved anchor_x=80 anchor_y=-17 live_x=-175 live_y=24 bar_x=72 bar_y=-17")
+        precondition(driftMessage(dx: -1920, dy: 1080) == diagnostic,
+            "The diagnostic must be independent of display origin")
         precondition(ComposerPlacement.isContextIndicator("Context usage: 7%"))
         precondition(ComposerPlacement.isContextIndicator("上下文用量：7%"))
         precondition(!ComposerPlacement.isContextIndicator("Codex 额度剩余 7%"))

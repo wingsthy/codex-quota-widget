@@ -112,7 +112,14 @@ enum PlacementRejection: String, CaseIterable {
 
 // Main-thread summary only. The existing UI tick and validated lookups drive
 // this monitor; it neither probes AX nor changes the placement retry schedule.
+struct PlacementEditorScan {
+    let candidates: Int
+    let accepted: Int
+    let secondary: Bool
+}
+
 struct PlacementGapMonitor {
+    private var lastScan: PlacementEditorScan?
     private var start: TimeInterval?
     private var reported = false
     private var misses = 0
@@ -123,12 +130,14 @@ struct PlacementGapMonitor {
     var isTracking: Bool { start != nil }
     mutating func reset() { self = Self() }
 
-    mutating func miss(at now: TimeInterval, reason: PlacementRejection?, retry: Bool, durationMS: Int) {
+    mutating func miss(at now: TimeInterval, reason: PlacementRejection?, retry: Bool, durationMS: Int,
+                       scan: PlacementEditorScan? = nil) {
         if reason == .sidebarCovered || reason == .menuCovered || reason == .noFreeGap {
             reset()
             return
         }
         if start == nil { start = now }
+        if let scan { lastScan = scan }
         misses += 1
         if retry { retries += 1 }
         longest = max(longest, durationMS)
@@ -141,7 +150,10 @@ struct PlacementGapMonitor {
         reported = true
         let reason = rejection.map { " reason=\($0.rawValue)" } ?? ""
         let state = realigned ? "realigned" : "missing"
-        return "Placement gap: state=\(state) episode_ms=\(Int((now - start) * 1000)) count=\(misses) attempt=\(retries) duration_max_ms=\(longest)\(reason)"
+        let evidence = lastScan.map {
+            " editor_seen=\($0.candidates) editor_valid=\($0.accepted) secondary_seen=\($0.secondary ? 1 : 0)"
+        } ?? ""
+        return "Placement gap: state=\(state) episode_ms=\(Int((now - start) * 1000)) count=\(misses) attempt=\(retries) duration_max_ms=\(longest)\(reason)\(evidence)"
     }
 }
 
@@ -207,9 +219,31 @@ enum PublicDiagnosticEvent {
                 ? state("placement-reason", "sidebar-covered", allowed: ["sidebar-covered"]) : nil
         }
         if message.hasPrefix("Overlay presentation:") { return fields("presentation", flags: ["ordered", "on_screen"]) }
+        if message.hasPrefix("Placement window:") {
+            guard let reason = value("state"), var event = state("placement-window", reason,
+                allowed: ["translated", "unconfirmed"]) else { return nil }
+            if reason == "translated" {
+                for key in ["dx", "dy"] {
+                    if let text = value(key), let delta = Double(text), let n = Int(exactly: delta),
+                       (-32768...32768).contains(n) { event[key] = String(n) }
+                }
+            }
+            return event
+        }
+        if message.hasPrefix("Placement drift:") {
+            guard let reason = value("state"), var event = state("placement-drift", reason,
+                allowed: ["editor-moved", "model-moved", "ring-moved", "retained-mismatch", "pair-mismatch", "recheck-missing"]) else { return nil }
+            for key in ["anchor_x", "anchor_y", "live_x", "live_y", "bar_x", "bar_y"] {
+                if let text = value(key), let n = Int(text), (-32768...32768).contains(n) {
+                    event[key] = String(n)
+                }
+            }
+            return event
+        }
         if message.hasPrefix("Placement gap:") {
             guard let phase = value("state"), ["missing", "realigned"].contains(phase) else { return nil }
-            var event = fields("placement-gap", numbers: ["episode_ms", "count", "attempt", "duration_max_ms"])
+            var event = fields("placement-gap", numbers: ["episode_ms", "count", "attempt", "duration_max_ms",
+                                                        "editor_seen", "editor_valid", "secondary_seen"])
             event["state"] = phase
             if let reason = value("reason"), placementRejections.contains(reason) { event["reason"] = reason }
             return event
@@ -221,15 +255,17 @@ enum PublicDiagnosticEvent {
             event["state"] = phase
             if phase == "result" {
                 // Local correlation with WindowServer observations. These fields are omitted from exported reports.
-                let observation = fields("placement-recovery", numbers: ["lookup_at_ms", "result_at_ms", "window_generation"],
-                                         flags: ["sidebar_hit"])
-                for key in ["lookup_at_ms", "result_at_ms", "window_generation", "sidebar_hit"] { event[key] = observation[key] }
+                let numbers = ["lookup_at_ms", "result_at_ms", "window_generation"]
+                let flags = ["sidebar_hit", "card_motion", "card_editor_found"]
+                let observation = fields("placement-recovery", numbers: numbers, flags: flags)
+                for key in numbers + flags { event[key] = observation[key] }
             }
             let allowed = [
                 "trigger": ["request", "ax", "periodic", "recovery", "position-watch", "reflow-watch", "probe32", "anchor-watch", "manual-placement"],
                 "menu_probe": ["toolbar", "content", "retained", "event"],
                 "anchor": ["native-ring", "model-button", "none"],
-                "question": ["controls-missing", "hit-missing", "hit-mismatch", "sidebar", "clearance",
+                "question": ["footer-empty", "footer-partial", "actions-unverified", "container-missing", "container-depth", "container-height", "container-bounds",
+                             "scan-limited", "hit-ancestor", "controls-missing", "hit-missing", "hit-mismatch", "sidebar", "clearance",
                              "confirmed-live", "confirmed-discovered", "confirmed-system"],
                 "outcome": ["aligned", "retained", "windowUnavailable", "indicatorUnavailable", "mainIndicatorUnavailable", "obstructed", "modelVisibilityUnconfirmed"],
                 "reason": ["new-request", "not-frontmost", "permission", "in-flight", "different-pid", "result-invalidated", "superseded", "deadline", "display-mode"] + placementRejections
@@ -299,7 +335,7 @@ final class DiagnosticLog {
         guard var event else { return }
         let state = event["state"] ?? event["source_hint"] ?? ""
         let kind = event["event"]!
-        let key = kind + ":" + (kind == "placement-reason" ? state : event["kind"] ?? "")
+        let key = kind + ":" + (kind == "placement-reason" || kind == "placement-drift" ? state : event["kind"] ?? "")
         lock.lock()
         if let previous = repeats[key], previous.state == state, now - previous.at < configuration.summaryInterval,
            !["routine-summary", "timeout-source", "timeout-recovered", "quota-backoff", "presentation", "permission", "diagnostics-dropped", "placement-recovery", "placement-gap"].contains(kind) {

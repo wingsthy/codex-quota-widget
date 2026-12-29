@@ -47,11 +47,12 @@ final class QuotaController: NSObject {
         controls.automaticPlacementEnabled = false
         precondition(view.shortcutMenu(for: controls).items.contains { $0.action == openSettings && $0.target === controls })
         precondition(!view.shortcutMenu(for: controls, showsComposer: false).items.contains { $0.action == openSettings })
-        func bitmap() -> NSBitmapImageRep {
-            let width = Int(ceil(view.bounds.width)), height = Int(ceil(view.bounds.height))
+        func bitmap(scale: Int = 1) -> NSBitmapImageRep {
+            let width = Int(ceil(view.bounds.width)) * scale, height = Int(ceil(view.bounds.height)) * scale
             let result = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                 colorSpaceName: .deviceRGB, bytesPerRow: width * 4, bitsPerPixel: 32)!
+            result.size = view.bounds.size
             result.bitmapData!.initialize(repeating: 0, count: result.bytesPerRow * result.pixelsHigh)
             return result
         }
@@ -91,6 +92,52 @@ final class QuotaController: NSObject {
             guard actual == colored else {
                 print("FAIL: at \(percent)% remaining, used quota must open a counterclockwise gap from twelve o'clock")
                 exit(1)
+            }
+        }
+        // Exercise the real 12 pt composer ring at both standard and Retina scales.
+        // A gap must expose the track just LEFT of noon, even with rounded caps.
+        for scale in [1, 2] {
+            func ring(_ percent: Int) -> NSBitmapImageRep {
+                view.entries = [QuotaDisplay(percentText: "\(percent)%", resetText: "", detailText: "",
+                                             titleText: "", remainingPercent: percent)]
+                let image = bitmap(scale: scale)
+                view.cacheDisplay(in: view.bounds, to: image)
+                return image
+            }
+            // Green is positive, the neutral track is near zero and critical red is negative.
+            func ink(_ image: NSBitmapImageRep, _ x: Int, _ y: Int) -> CGFloat {
+                let c = image.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
+                return c.greenComponent - c.redComponent
+            }
+            let full = ring(100), first = ring(99), second = ring(98), used = ring(94)
+            let x = 12 * scale, y = 8 * scale
+            let solid = ink(full, x - 1, y)
+            // At 99% the first pixel must show mostly track, not just a faint seam.
+            // At 98% more of the same two-point section should be uncovered.
+            func leftOfNoon(_ image: NSBitmapImageRep) -> CGFloat {
+                ((x - 2 * scale)..<x).reduce(0) { $0 + ink(image, $1, y) }
+            }
+            guard solid > 0.45, ink(full, x, y) > 0.45,
+                  ink(first, x - 1, y) < solid * 0.35, ink(first, x, y) > solid * 0.65,
+                  leftOfNoon(second) < leftOfNoon(first),
+                  ink(used, 10 * scale, y) < solid * 0.25, ink(used, x, y) > solid * 0.65 else {
+                print("FAIL: \(scale)x gap at noon, full=\(solid), 99% left=\(ink(first, x-1, y)), right=\(ink(first, x, y)), 94% left=\(ink(used, 10*scale, y))")
+                exit(1)
+            }
+            // An endpoint must taper at the outer edge instead of becoming a square cut.
+            if scale == 2 && ink(used, x, y - 2) >= ink(used, x + 2, y - 2) * 0.6 {
+                print("FAIL: the leading end of the arc must remain round"); exit(1)
+            }
+            // For very short arcs the two caps must not cross and wrap around to a full ring.
+            for percent in [1, 5, 6] {
+                let small = ring(percent)
+                let top = (x..<(x + 3 * scale)).map { ink(small, $0, y) }
+                guard top.min()! < -0.3, abs(ink(small, x, 20 * scale)) < 0.15 else {
+                    print("FAIL: \(scale)x \(percent)% should leave a short red mark near noon"); exit(1)
+                }
+            }
+            guard ink(ring(0), x, 20 * scale) < -0.3 else {
+                print("FAIL: 0% must keep the existing red track"); exit(1)
             }
         }
         for fontSize in [CGFloat(8), 13, 20] {
@@ -265,7 +312,8 @@ class QuotaDrawingTests(unittest.TestCase):
                 "swiftc", "-target", platform.machine() + "-apple-macosx13.0", "-parse-as-library", "-framework", "AppKit",
                 str(ROOT / "QuotaLanguage.swift"), str(ROOT / "QuotaFormatter.swift"), str(ROOT / "QuotaAppearance.swift"),
                 str(ROOT / "QuotaUsage.swift"), str(ROOT / "QuotaHistory.swift"), str(ROOT / "QuotaTrendView.swift"),
-                str(ROOT / "InstallLifecycle.swift"), str(ROOT / "QuotaGatewayUsage.swift"), str(ROOT / "QuotaSetup.swift"),
+                str(ROOT / "InstallLifecycle.swift"), str(ROOT / "QuotaCycleView.swift"),
+                str(ROOT / "QuotaStatusView.swift"), str(ROOT / "QuotaSetup.swift"),
                 str(swift), "-o", str(binary),
             ], capture_output=True, text=True, timeout=60)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)

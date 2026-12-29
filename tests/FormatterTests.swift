@@ -48,8 +48,47 @@ struct FormatterTests {
         precondition(title.attribute(.foregroundColor, at: 5, effectiveRange: nil) as? NSColor == .white)
     }
 
+    static func testMenuBarRing() {
+        func entry(_ value: Int) -> QuotaDisplay {
+            QuotaDisplay(percentText: "\(value)%", resetText: "", detailText: "", titleText: "", remainingPercent: value)
+        }
+        for scale in [1, 2] {
+            func render(_ percent: Int) -> NSBitmapImageRep {
+                let icon = QuotaFormatter.menuBarIcon([entry(percent)])!
+                let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(icon.size.width) * scale,
+                    pixelsHigh: Int(icon.size.height) * scale, bitsPerSample: 8, samplesPerPixel: 4,
+                    hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 32)!
+                image.size = icon.size
+                NSGraphicsContext.saveGraphicsState()
+                defer { NSGraphicsContext.restoreGraphicsState() }
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: image)
+                icon.draw(in: NSRect(origin: .zero, size: icon.size), from: .zero, operation: .copy, fraction: 1)
+                return image
+            }
+            // macOS tints template images using their alpha channel.
+            let full = render(100), first = render(99), second = render(98), half = render(50)
+            let x = Int(full.size.width / 2) * scale, y = Int(full.size.height / 2) * scale
+            func alpha(_ image: NSBitmapImageRep, _ dx: Int, _ dy: Int) -> CGFloat {
+                image.colorAt(x: x + dx, y: y + dy)!.alphaComponent
+            }
+            let top = -6 * scale
+            guard alpha(full, -1, top) > 0.9, alpha(full, 0, top) > 0.9,
+                  alpha(first, -1, top) < 0.55, alpha(first, 0, top) > 0.75,
+                  alpha(second, -1, top) <= alpha(first, -1, top),
+                  alpha(half, -6 * scale, 0) < 0.45, alpha(half, 6 * scale, 0) > 0.9 else {
+                print("FAIL: \(scale)x menu bar must show a gap left of noon from 99% and use the right half at 50%")
+                exit(1)
+            }
+            let tiny = render(1), zero = render(0)
+            precondition(alpha(tiny, 0, top) > 0.8 && alpha(tiny, 0, -top) < 0.45)
+            let exhausted = zero.colorAt(x: x, y: y - top)!.usingColorSpace(.sRGB)!
+            precondition(exhausted.alphaComponent > 0.9 && exhausted.redComponent > exhausted.greenComponent)
+        }
+    }
+
     static func main() {
         testMenuWarning()
+        testMenuBarRing()
         let zone = TimeZone(secondsFromGMT: 8 * 3600)!
         let week = QuotaWindow(bucket: "codex", label: nil, window_minutes: 10080, remaining_percent: 54, resets_at: 86400)
         let other = QuotaWindow(bucket: "other", label: "Other", window_minutes: 300, remaining_percent: 80, resets_at: nil)
@@ -130,11 +169,12 @@ struct FormatterTests {
         let regularIcon = QuotaFormatter.menuBarIcon([])
         precondition(regularIcon?.isTemplate == true)
         precondition(QuotaFormatter.menuBarIcon(english) === regularIcon, "An expired window does not trigger a low-quota warning")
-        for percent in [100, 11, 10, 6, 1, 0] {
+        for percent in [100, 99, 11, 10, 6, 1, 0] {
             let low = QuotaDisplay(percentText: "\(percent)%", resetText: "", detailText: "", titleText: "", remainingPercent: percent)
             for entries in [[low], [low, ordered[0]], [ordered[0], low]] {
                 let icon = QuotaFormatter.menuBarIcon(entries)
-                precondition(icon != nil && (icon === regularIcon) == (percent > 10))
+                precondition(icon != nil && icon !== regularIcon)
+                precondition(QuotaFormatter.menuBarIcon(entries) === icon, "Unchanged quota should reuse the current icon")
                 precondition(icon?.isTemplate == (percent > 10))
                 precondition(icon?.size == regularIcon?.size, "A low-quota icon must not move the percentage")
                 let title = QuotaFormatter.menuBarTitle(entries)
@@ -153,7 +193,11 @@ struct FormatterTests {
                 }
             }
         }
-        precondition(QuotaFormatter.menuBarIcon([ordered[0]]) === regularIcon, "Recovered quota uses the system icon again")
+        let recovered = QuotaFormatter.menuBarIcon([ordered[0]])
+        precondition(recovered?.isTemplate == true && recovered !== regularIcon)
+        precondition(QuotaFormatter.menuBarIcon(ordered) === recovered, "The first percentage sets the ring length")
+        precondition(QuotaFormatter.menuBarIcon([ordered[1], ordered[0]]) !== recovered)
+        precondition(QuotaFormatter.menuBarIcon([QuotaFormatter.missingFiveHour(in: .english)]) === regularIcon)
         print("Formatter tests passed")
     }
 }

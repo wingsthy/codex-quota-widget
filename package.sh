@@ -52,9 +52,14 @@ APP="$IMAGE_ROOT/Codex Quota Overlay.app"
 rm -rf "$IMAGE_ROOT"
 mkdir -p "$IMAGE_ROOT"
 /usr/bin/ditto "$build_root/Codex Quota Overlay.app" "$APP"
+# A shell-expanded home would point at the build machine on other Macs.
+ln -s /Applications "$IMAGE_ROOT/Applications"
+cp packaging/DRAG_INSTALL.txt "$IMAGE_ROOT/首装拖入 · 升级双击 · Read Me.txt"
 GUIDES="$IMAGE_ROOT/安装帮助 · Help"
 mkdir "$GUIDES"
 cp LICENSE PRIVACY.md "$GUIDES/"
+# Keep diagnostics inspectable even when the app itself cannot start.
+install -m 644 scripts/check-startup.sh "$GUIDES/只读启动检查 · Startup Check.txt"
 cp packaging/INSTALL.zh-CN.txt "$GUIDES/安装说明.txt"
 cp packaging/INSTALL.en.txt "$GUIDES/Installation Guide.txt"
 if [[ "$mode" == --beta ]]; then

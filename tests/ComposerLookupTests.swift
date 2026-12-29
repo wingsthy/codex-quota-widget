@@ -368,7 +368,7 @@ struct ComposerLookupTests {
             Location.modelVisibilityUnconfirmed.whileSidebarCovered(readInterrupted: false) else {
             preconditionFailure("Ambiguous model hits must keep their retry reason after sidebar coverage")
         }
-        let unverified: [Location] = [.retainingAlignment(model), .aligned(model), .mainIndicatorUnavailable]
+        let unverified: [Location] = [.obstructed, .indicatorUnavailable, .aligned(model), .mainIndicatorUnavailable]
         for result in unverified {
             guard case .mainIndicatorUnavailable = result.whileSidebarCovered(readInterrupted: false) else {
                 preconditionFailure("Coverage must suppress unverified frames and preserve explicit sidebar hits")

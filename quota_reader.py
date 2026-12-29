@@ -77,18 +77,20 @@ class _WatchStopped(Exception):
 
 
 class _TimeoutEpisode:
-    """Bound detailed evidence to one record/minute, starting at timeout #2."""
+    """Log the first startup timeout or the second routine one, then at most once a minute."""
     def __init__(self):
         self.count = 0
         self.started = None
         self.last_detail = None
         self.details = 0
 
-    def timeout(self, now):
+    def timeout(self, now, *, awaiting_first_live=False):
         self.count += 1
         if self.started is None:
             self.started = now
-        if self.count < 2 or (self.last_detail is not None and now - self.last_detail < 60):
+        if self.count == 1 and not awaiting_first_live:
+            return False
+        if self.last_detail is not None and now - self.last_detail < 60:
             return False
         self.last_detail = now
         self.details += 1
@@ -96,7 +98,7 @@ class _TimeoutEpisode:
 
     def recovered(self, now):
         fields = {'consecutive_timeouts': self.count, 'source_records': self.details,
-                  'episode_ms': round(max(0, now - self.started) * 1000, 3)} if self.count >= 2 else None
+                  'episode_ms': round(max(0, now - self.started) * 1000, 3)} if self.details else None
         self.__init__()
         return fields
 
@@ -110,6 +112,7 @@ class _WatchControl:
         os.set_blocking(self._wake_write, False)
         self._wake_pending = False
         self._active = None
+        self._path_recovered = None
         self._refresh = False
         self._manual = False
         self._manual_id = None
@@ -130,6 +133,9 @@ class _WatchControl:
                 self._coalesced += 1
             if isinstance(command.get('active'), bool):
                 self._active = command['active']
+            recovered = command.get('path_recovered')
+            if type(recovered) is int and recovered > 0:
+                self._path_recovered = recovered
             if 'usage_salt' in command:
                 value = command['usage_salt']
                 self._usage_salt = value if isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) else None
@@ -147,9 +153,11 @@ class _WatchControl:
     def take(self):
         with self._lock:
             command = {'active': self._active, 'refresh': self._refresh, 'manual': self._manual,
+                       'path_recovered': self._path_recovered,
                        'manual_id': self._manual_id, 'credit_details': self._credit_details,
                        'stop': self._stop or self._termination_requested}
             self._active = None
+            self._path_recovered = None
             self._refresh = False
             self._manual = False
             self._manual_id = None
@@ -899,6 +907,7 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
     detail_id = None
     timeout_episode = _TimeoutEpisode()
     rate_limit_count = 0
+    path_retry_id, path_changed = None, False
 
     def trace(event, **fields):
         nonlocal sequence
@@ -930,6 +939,8 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
 
     def invalidate_account(logged_out, *, clear_disk=True):
         nonlocal previous, last_success_at, last_success_login, account_state, restored_until, reconnect_guard
+        nonlocal path_retry_id, path_changed
+        path_retry_id, path_changed = None, False
         reconnect_guard = None
         restored_until = None
         if cache and clear_disk:
@@ -1051,6 +1062,17 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
             changed_activity = isinstance(command['active'], bool) and command['active'] != active
             if changed_activity:
                 active = command['active']
+            # Consume at most one local path signal for this failed read. Only
+            # remove the excess timeout penalty, never issue a refresh intent.
+            old_deadline = next_read
+            path_signal = path_retry_id is not None and command['path_recovered'] == path_retry_id
+            if path_signal:
+                path_retry_id, path_changed = None, True
+            if path_changed and (path_signal or changed_activity):
+                next_read = next_connect = last_attempt + (interval if active else background_interval)
+                if path_signal:
+                    trace('refresh-applied', reason='path-change', deferred=next_read > now)
+            elif changed_activity:
                 # Cold retry deadlines do not change when focus changes.
                 if failed and not cold_retry and active and timeout_episode.count and not rate_limit_count:
                     # Returning to Codex caps a pending background timeout from
@@ -1064,6 +1086,8 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                     next_read = last_attempt + (interval if active else background_interval)
                     if active and not stale:
                         next_read = max(next_read, last_success_at + interval)
+            if (path_changed or path_retry_id is not None) and old_deadline != next_read:
+                emit({'type': 'quota_retry_delay', 'retry_in_seconds': round(max(0, next_read - now), 3)})
             foreground_refresh = changed_activity and active and stale
             manual_refresh = command['manual']
             earliest_refresh = last_attempt + manual_interval if last_attempt is not None else 0
@@ -1108,6 +1132,7 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                         if any(key.data == 'credentials' for key, _ in ready):
                             credential_changed()
                         continue
+                    path_retry_id, path_changed = None, False
                     stage = 'initialize'
                     waiting_for_sign_in = False
                     last_connect = time.monotonic()
@@ -1315,7 +1340,7 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                 optional_failure = (stage == 'read' and include_details and
                                     outcome not in ('auth-unavailable', 'rate-limited'))
                 if outcome == 'timeout' and not optional_failure:
-                    detail_due = timeout_episode.timeout(response_ended)
+                    detail_due = timeout_episode.timeout(response_ended, awaiting_first_live=last_success_at is None)
                     if diagnostic is not None and detail_due and rpc is not None:
                         trace('timeout-source', stage=stage,
                               consecutive_timeouts=timeout_episode.count,
@@ -1385,7 +1410,9 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                 cadence = interval if active else background_interval
                 if restored_until is not None and time.time() >= restored_until:
                     restored_until = None
-                cold_retry = (last_success_at is None and restored_until is None and not rate_limit_count
+                # A verified restart snapshot can be shown, but the new reader
+                # has not reached the quota service until its first live read.
+                cold_retry = (last_success_at is None and not rate_limit_count
                               and outcome == 'timeout' and timeout_episode.count <= len(COLD_RETRIES))
                 delay = retry_interval(cadence, background_interval, timeout_episode.count, rate_limit_count,
                                        cold=cold_retry)
@@ -1399,12 +1426,17 @@ def watch_limits(codex_path=None, timeout=None, interval=FOREGROUND_INTERVAL, ba
                           duration_ms=round((time.monotonic() - request_started) * 1000, 3),
                           response_ms=round((response_ended - request_started) * 1000, 3),
                           cleanup_ms=round((time.monotonic() - response_ended) * 1000, 3))
-                backoff = rate_limit_count > 0 or timeout_episode.count >= 2
+                backoff = cold_retry or rate_limit_count > 0 or timeout_episode.count >= 2
                 trace('retry-scheduled', stage=stage, outcome=outcome, backoff_ms=delay * 1000 if backoff else None)
                 if not obsolete:
-                    emit({'status': 'unavailable', 'message': str(exc), 'stage': stage,
-                          'retain_previous': retain_previous,
-                          'retry_in_seconds': round(max(0, max(next_read, next_connect) - time.monotonic()), 3)})
+                    failure = {'status': 'unavailable', 'message': str(exc), 'stage': stage,
+                               'retain_previous': retain_previous,
+                               'retry_in_seconds': round(max(0, max(next_read, next_connect) - time.monotonic()), 3)}
+                    if (outcome == 'timeout' and stage == 'read' and last_success_at is not None
+                            and not rate_limit_count and delay > cadence):
+                        path_retry_id = current_id
+                        failure['path_retry_id'] = path_retry_id
+                    emit(failure)
                 if manual_id is not None:
                     if obsolete:
                         outcome = 'auth-unavailable' if account_state is True else 'deferred'

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 import OSLog
 
 // Limit pending diagnostics and keep system logging off the quota pipe reader
@@ -116,6 +117,8 @@ struct QuotaReading {
             failure = nil
             retryUptime = nil
             checkingAccount = false
+        case .retryDelay(let delay):
+            if failure == .timeout { retryUptime = uptime + delay }
         case .failure(let retainPrevious, let reason, let retryDelay):
             failure = reason
             retryUptime = retryDelay.map { uptime + $0 }
@@ -260,7 +263,7 @@ final class QuotaFeed {
 
         func presentation(in language: QuotaLanguage) -> (label: String, detail: String)? {
             switch self {
-            case .apiKey: return ("API Key", language.text("当前为 API Key 登录。公司网关的用量和余额由网关提供。", "Signed in with an API key. Company gateway usage and balances are provided by the gateway."))
+            case .apiKey: return ("API Key", language.text("当前使用 API Key 登录，无法读取 ChatGPT 套餐额度。", "API key sign-in does not provide ChatGPT plan quota."))
             case .login: return (language.text("登录不可用", "Sign-in required"),
                                 language.text("请确认已选的 Codex CLI 使用 ChatGPT 登录，然后重新读取额度。",
                                               "Sign in to the selected Codex CLI with ChatGPT, then refresh quota."))
@@ -277,6 +280,7 @@ final class QuotaFeed {
     }
 
     enum Update {
+        case retryDelay(TimeInterval)
         case restored(QuotaSnapshot)
         case snapshot(QuotaSnapshot)
         case failure(retainPrevious: Bool, reason: FailureReason = .unavailable, retryDelay: TimeInterval? = nil)
@@ -320,6 +324,7 @@ final class QuotaFeed {
     }
 
     enum Record {
+        case retryDelay(TimeInterval)
         case restored(QuotaSnapshot)
         case diagnostic(String?)
         case snapshot(QuotaSnapshot?)
@@ -337,6 +342,12 @@ final class QuotaFeed {
         }
         if payload?["type"] as? String == "quota_diagnostic" {
             return .diagnostic(payload.flatMap(diagnosticMessage))
+        }
+        if payload?["type"] as? String == "quota_retry_delay" {
+            guard let value = payload?["retry_in_seconds"] as? NSNumber,
+                  CFGetTypeID(value) != CFBooleanGetTypeID(),
+                  (0...300).contains(value.doubleValue) else { return .diagnostic(nil) }
+            return .retryDelay(value.doubleValue)
         }
         if payload?["type"] as? String == "quota_account_changed" {
             guard let loggedOut = payload?["logged_out"] as? Bool else { return .diagnostic(nil) }
@@ -394,7 +405,7 @@ final class QuotaFeed {
         for name in ["pending_refresh", "changed", "deferred", "reset_details_excluded", "retain_previous", "server_running"] {
             if let flag = payload[name] as? Bool { fields.append("\(name)=\(flag)") }
         }
-        let labels = ["reason": ["startup", "periodic", "refresh", "foreground", "notification", "retry"],
+        let labels = ["reason": ["startup", "periodic", "refresh", "foreground", "notification", "retry", "path-change"],
                       "stage": ["initialize", "read", "idle"],
                       "outcome": ["ok", "timeout", "connection-failed", "connection-closed", "rpc-error",
                                   "transient-rpc-error", "rate-limited", "auth-unavailable",
@@ -427,6 +438,9 @@ final class QuotaFeed {
     private var enabled = false
     private var active = true
     private var restart: DispatchWorkItem?
+    private var pathMonitor: NWPathMonitor?
+    private var retryPath = RetryPath()
+    private var pathSettling: DispatchWorkItem?
     private var manualRefresh: PendingManualRefresh?
     private var launchedAt: TimeInterval?
     private var usageSalt: String?
@@ -447,9 +461,9 @@ final class QuotaFeed {
 
     static func decodeFailureRecord(_ line: Data) -> (reason: String, retainPrevious: Bool, retryDelay: TimeInterval?,
                                                      executable: CodexCLIConfiguration.ExecutableStamp?,
-                                                     desktopRetryDelay: TimeInterval?) {
+                                                     desktopRetryDelay: TimeInterval?, pathRetryID: Int?) {
         guard let payload = try? JSONDecoder().decode(FailurePayload.self, from: line),
-              payload.status == "unavailable" else { return ("invalid-response", false, nil, nil, nil) }
+              payload.status == "unavailable" else { return ("invalid-response", false, nil, nil, nil, nil) }
         let reasons = ["读取额度超时": "timeout", "Codex 连接失败": "connection-failed",
                        "Codex 已停止响应": "connection-closed", "Codex 未返回额度数据": "rpc-error",
                        "Codex 额度接口暂时不可用": "transient-rpc-error", "Codex 登录不可用": "auth-unavailable",
@@ -464,8 +478,58 @@ final class QuotaFeed {
                   (0...5).contains(delay) else { return nil }
             return delay
         }
+        let retryID = payload.path_retry_id.flatMap {
+            reason == "timeout" && payload.stage == "read" && $0 > 0 ? $0 : nil
+        }
         return (reason, ["timeout", "transient-rpc-error", "rate-limited"].contains(reason) && payload.retain_previous == true,
-                estimated, executable, desktopDelay)
+                estimated, executable, desktopDelay, retryID)
+    }
+
+    // The initial OS callback is a baseline, not proof of a recovered link.
+    // Keep tunnel interfaces too. Their indices can change even on the same Wi-Fi.
+    struct RetryPath {
+        enum Action { case unchanged, cancel, settle }
+        private var previous: Set<Int>?
+
+        mutating func observe(available: Bool, interfaces: Set<Int>) -> Action {
+            let current = available ? interfaces : []
+            defer { previous = current }
+            guard let previous, previous != current else { return .unchanged }
+            return current.isEmpty ? .cancel : .settle
+        }
+    }
+
+    private func stopWatchingPath() {
+        guard pathMonitor != nil else { return }
+        pathSettling?.cancel()
+        pathSettling = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        retryPath = RetryPath()
+    }
+
+    // Listen only while the reader has extra timeout backoff. No probes,
+    // addresses or interface names are sent to the reader or diagnostic log.
+    private func watchPath(for requestID: Int) {
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            guard let self, let monitor, self.pathMonitor === monitor else { return }
+            let action = self.retryPath.observe(available: path.status == .satisfied,
+                                                interfaces: Set(path.availableInterfaces.map(\.index)))
+            guard action != .unchanged else { return }
+            self.pathSettling?.cancel()
+            self.pathSettling = nil
+            guard action == .settle else { return }
+            let work = DispatchWorkItem { [weak self, weak monitor] in
+                guard let self, let monitor, self.pathMonitor === monitor else { return }
+                self.stopWatchingPath()
+                self.send(["path_recovered": requestID])
+            }
+            self.pathSettling = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+        }
+        monitor.start(queue: .main)
     }
 
     init(onUpdate: @escaping (Update) -> Void) { self.onUpdate = onUpdate }
@@ -549,6 +613,7 @@ final class QuotaFeed {
     }
 
     func stop() {
+        stopWatchingPath()
         recordActivity("stop")
         enabled = false
         epoch = UUID()
@@ -716,6 +781,13 @@ final class QuotaFeed {
                             if let message { diagnosticLog.record(message) }
                             continue
                         }
+                        if case .retryDelay(let delay) = record {
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, self.enabled, self.epoch == token else { return }
+                                self.onUpdate(.retryDelay(delay))
+                            }
+                            continue
+                        }
                         if case .manualRefresh(let id, let result) = record {
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.enabled, self.epoch == token else { return }
@@ -729,6 +801,7 @@ final class QuotaFeed {
                             desktopRetryDelay = nil
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.enabled, self.epoch == token else { return }
+                                self.stopWatchingPath()
                                 self.lastLoggedWindows = nil
                                 self.onUpdate(.accountChanged(loggedOut: loggedOut))
                             }
@@ -760,7 +833,9 @@ final class QuotaFeed {
                             (failure?.reason == FailureReason.cliMissing.rawValue ? .cliMissing : nil)
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.enabled, self.epoch == token else { return }
-                            if let (reason, retainPrevious, estimated, _, _) = failure {
+                            self.stopWatchingPath()
+                            if let (reason, retainPrevious, estimated, _, _, retryID) = failure {
+                                if let retryID { self.watchPath(for: retryID) }
                                 self.lastLoggedWindows = nil
                                 self.diagnostics.record("Quota refresh unavailable: reason=\(reason); reader retries on polling cadence")
                                 self.onUpdate(.failure(retainPrevious: retainPrevious,
@@ -812,6 +887,7 @@ final class QuotaFeed {
                               failedDesktop: CodexCLIConfiguration.FailedDesktopExecutable? = nil,
                               desktopRetryDelay: TimeInterval? = nil) {
         guard enabled, epoch == token else { return }
+        stopWatchingPath()
         try? input?.close()
         input = nil
         process = nil
@@ -832,6 +908,7 @@ final class QuotaFeed {
         let message: String
         let retain_previous: Bool?
         let retry_in_seconds: TimeInterval?
+        let path_retry_id: Int?
         let desktop_retry_in_seconds: TimeInterval?
         let stage: String?
         let failed_executable: CodexCLIConfiguration.ExecutableStamp?

@@ -457,7 +457,9 @@ for line in sys.stdin:
         snapshots, _ = self._watch(server, interval=1.8, timeout=1.2, diagnostic=traces.append)
         self.assertEqual([snapshots.get(timeout=5)['status'] for _ in range(3)],
                          ['unavailable', 'unavailable', 'ok'])
-        detail = next(r for r in traces if r['event'] == 'timeout-source')
+        details = [r for r in traces if r['event'] == 'timeout-source']
+        self.assertEqual([r['consecutive_timeouts'] for r in details], [1])
+        detail = details[0]
         self.assertEqual(detail['source_hint'], 'unmatched-reply')
         self.assertEqual(detail['unmatched_replies'], 1)
         self.assertGreater(detail['stdout_bytes'], 0)
@@ -477,7 +479,7 @@ for line in sys.stdin:
         snapshots, _ = self._watch(server, timeout=None)
         self.assertEqual(snapshots.get(timeout=12)['status'], 'ok')
 
-    def _routing_restart(self, order, scenario='timeout'):
+    def _routing_restart(self, order, scenario='timeout', diagnostic=None):
         import time
         root = pathlib.Path(os.environ['CODEX_HOME'])
         (root / 'auth.json').touch()
@@ -533,7 +535,8 @@ for line in sys.stdin:
             'secondary':{'usedPercent':92,'windowDurationMins':10080,'resetsAt':now+300}}}, now-20), login)
         if scenario == 'cold':
             cache.clear()
-        return self._watch(script, cli=cli, cache_dir=cache_dir, timeout=1.2, manual_interval=5)
+        return self._watch(script, cli=cli, cache_dir=cache_dir, timeout=1.2, manual_interval=5,
+                           interval=30, background_interval=60, diagnostic=diagnostic)
 
     def test_routing_ready_without_prior_cache_is_not_an_account_change(self):
         rows, _ = self._routing_restart('later', 'cold')
@@ -550,6 +553,33 @@ for line in sys.stdin:
                 self.assertEqual(failure.get('message'), '读取额度超时')
                 self.assertTrue(failure['retain_previous'])
                 control.write('{"stop":true}\n')
+
+    def test_restored_cache_does_not_delay_first_live_retry_on_focus_change(self):
+        import uuid
+        traces = []
+        rows, control = self._routing_restart('together', diagnostic=traces.append)
+        self.assertEqual(rows.get(timeout=4)['type'], 'quota_restored')
+        failure = rows.get(timeout=4)
+        self.assertEqual(failure['message'], '读取额度超时')
+        self.assertTrue(failure['retain_previous'])
+        start = next(r for r in traces if r['event'] == 'request-start')
+        retry = next(r for r in traces if r['event'] == 'retry-scheduled')
+        self.assertAlmostEqual(retry['next_read_ms'] - start['at_ms'], 10_000, delta=100)
+        details = [r for r in traces if r['event'] == 'timeout-source']
+        self.assertEqual([(r['stage'], r['source_hint'], r['consecutive_timeouts']) for r in details],
+                         [('read', 'stdout-without-reply', 1)])
+        self.assertEqual(retry['backoff_ms'], 10_000)
+        for active in (False, True):
+            token = str(uuid.uuid4())
+            control.write(json.dumps({'active': active, 'refresh': True, 'manual_id': token}) + '\n')
+            feedback = rows.get(timeout=3)
+            self.assertEqual((feedback['id'], feedback['outcome']), (token, 'retry-scheduled'))
+            self.assertLessEqual(feedback['retry_in_seconds'], failure['retry_in_seconds'] + .05)
+            applied = [r for r in traces if r['event'] == 'activity-applied'][-1]
+            self.assertEqual(applied['active'], active)
+            self.assertAlmostEqual(applied['next_read_ms'], retry['next_read_ms'], delta=50)
+            self.assertAlmostEqual(applied['next_connect_ms'], retry['next_read_ms'], delta=50)
+        self.assertEqual([r['in_flight'] for r in traces if r['event'] == 'request-start'], [1])
 
     def test_routing_ready_never_rebinds_old_quota_after_account_change(self):
         import queue
@@ -1256,6 +1286,82 @@ for line in sys.stdin:''').replace("'usedPercent':82", "'usedPercent':startup_us
         self.assertEqual([r['reason'] for r in traces if r['event'] == 'request-start'],
                          ['startup', 'periodic', 'foreground'])
 
+    def test_changed_path_only_removes_extra_live_timeout_backoff(self):
+        import queue
+        server, _ = self._attempt_server('    if count in (2, 3): time.sleep(30)')
+        events, records = queue.Queue(), []
+
+        def diagnostic(record):
+            records.append(record)
+            if record['event'] == 'activity-applied':
+                events.put(record)
+
+        snapshots, control = self._watch(server, interval=1.6, background_interval=3.2,
+                                         timeout=0.8, diagnostic=diagnostic)
+        self.assertEqual(snapshots.get(timeout=4)['status'], 'ok')
+        first = snapshots.get(timeout=6)
+        self.assertEqual(first['message'], '读取额度超时')
+        self.assertNotIn('path_retry_id', first)
+        second = snapshots.get(timeout=6)
+        self.assertEqual(second['message'], '读取额度超时')
+        starts = [r for r in records if r['event'] == 'request-start']
+        self.assertEqual(len(starts), 3)
+        last = starts[-1]
+        token = last['request_id']
+        self.assertEqual(second.get('path_retry_id'), token)
+
+        def signal(active, identifier):
+            control.write(json.dumps({'active': active, 'path_recovered': identifier}) + '\n')
+            return events.get(timeout=2)
+
+        stale = signal(True, token - 1)
+        self.assertAlmostEqual(stale['next_read_ms'] - last['next_read_ms'], 1600, delta=50)
+        # A reconnect in the background must respect its full interval. Switching
+        # back to the foreground reuses the same request's start time.
+        background = signal(False, token)
+        self.assertAlmostEqual(background['next_read_ms'] - last['next_read_ms'], 1600, delta=50)
+        foreground = signal(True, token)
+        self.assertAlmostEqual(foreground['next_read_ms'], last['next_read_ms'], delta=50)
+        self.assertEqual(foreground['next_read_ms'], foreground['next_connect_ms'])
+        update = snapshots.get(timeout=5)
+        self.assertEqual(update.get('type'), 'quota_retry_delay')
+        self.assertAlmostEqual(update['retry_in_seconds'] * 1000,
+                               max(0, foreground['next_read_ms'] - foreground['at_ms']), delta=50)
+        for _ in range(20):
+            control.write(json.dumps({'path_recovered': token, 'refresh': True}) + '\n')
+        self.assertEqual(snapshots.get(timeout=5)['status'], 'ok')
+        starts = [r for r in records if r['event'] == 'request-start']
+        self.assertEqual(len(starts), 4)
+        self.assertGreaterEqual(starts[-1]['at_ms'] - last['at_ms'], 1590)
+        self.assertEqual(sum(r.get('reason') == 'path-change' for r in records), 1)
+        self.assertEqual(max(r['in_flight'] for r in records), 1)
+
+    def test_network_signal_never_shortens_startup_or_throttle(self):
+        import queue
+        server, _ = self._attempt_server('''    if count == 4:
+        error = {'code': -32603, 'message': 'failed to fetch codex rate limits: GET https://example.test/usage failed: 429 Too Many Requests; body=PRIVATE'}
+        print(json.dumps({'id': request['id'], 'error': error}), flush=True)
+        continue
+    if count != 3: time.sleep(30)''')
+        events = queue.Queue()
+        def diagnostic(record):
+            if record['event'] in ('retry-scheduled', 'activity-applied'):
+                events.put(record)
+
+        snapshots, control = self._watch(server, interval=1.8, background_interval=2.5,
+                                         timeout=0.8, diagnostic=diagnostic)
+        for expected in ('timeout', 'timeout', 'ok', 'rate-limited', 'timeout', 'timeout'):
+            failure = snapshots.get(timeout=6)
+            self.assertNotIn('path_retry_id', failure)
+            if expected == 'ok':
+                self.assertEqual(failure['status'], 'ok')
+                continue
+            before = events.get(timeout=2)
+            self.assertEqual(before.get('outcome'), expected)
+            control.write(json.dumps({'active': True, 'path_recovered': before['request_id']}) + '\n')
+            after = events.get(timeout=2)
+            self.assertAlmostEqual(after['next_read_ms'], before['next_read_ms'], delta=15)
+
     def test_return_to_foreground_caps_pending_background_timeout(self):
         from unittest.mock import patch
         server, _ = self._attempt_server('    if count == 2: time.sleep(30)')
@@ -1648,10 +1754,14 @@ boot.write_text('started')
 if first: time.sleep(30)
 '''
         server = server.replace(marker, setup + marker)
-        snapshots, _ = self._watch(server, interval=2.4, timeout=2)
+        traces = []
+        snapshots, _ = self._watch(server, interval=2.4, timeout=2, diagnostic=traces.append)
         error = snapshots.get(timeout=3)
         self.assertEqual((error['status'], error['stage']), ('unavailable', 'initialize'))
         self.assertEqual(snapshots.get(timeout=3)['windows'][0]['remaining_percent'], 18)
+        self.assertEqual([(r['stage'], r['in_flight']) for r in traces if r['event'] == 'timeout-source'],
+                         [('initialize', 0)])
+        self.assertEqual([r['consecutive_timeouts'] for r in traces if r['event'] == 'timeout-recovered'], [1])
 
     def test_eof_during_retry_wait_stops_without_waiting_for_next_attempt(self):
         import time
@@ -1758,6 +1868,9 @@ time.sleep(30)
         self.assertEqual(end['in_flight'], 0)
         self.assertGreaterEqual(end['cleanup_ms'], 0)
         self.assertGreaterEqual(end['response_ms'], 1100)
+        self.assertEqual([(r['stage'], r['source_hint']) for r in traces if r['event'] == 'timeout-source'],
+                         [('read', 'no-stdout-reply')])
+        self.assertEqual([r['consecutive_timeouts'] for r in traces if r['event'] == 'timeout-recovered'], [1])
         starts = [r for r in traces if r['event'] == 'request-start']
         self.assertGreaterEqual(starts[1]['at_ms'], retry['next_read_ms'])
         self.assertTrue(any(r['event'] == 'connection-closed' for r in traces))

@@ -47,6 +47,10 @@ struct ComposerEventTests {
         let arrivals = burst.timestamps.split(separator: ",")
         precondition(burst.count == 20 && arrivals.count == 12 && arrivals.first == "layout@0" &&
                      arrivals.last == "layout@19000", "A coalesced burst must retain its actual start, end and total count")
+        precondition(!burst.windowGeometryNotified)
+        burst.record("AXResized", at: 20)
+        burst.record("AXLayoutChanged", at: 21)
+        precondition(burst.windowGeometryNotified && !ComposerEventBatch().windowGeometryNotified)
         var menu = ComposerEventBatch()
         menu.record(kAXMenuOpenedNotification, at: 2)
         precondition(menu.supersedes(sampledAt: 1))

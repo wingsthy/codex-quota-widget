@@ -9,10 +9,12 @@ struct DiagnosticLogTests {
         precondition(gap.check(at: 12, realigned: true) == nil)
         precondition(gap.check(at: 13) == nil)
         gap.miss(at: 20, reason: .axInterrupted, retry: false, durationMS: 24)
-        gap.miss(at: 21, reason: .anchorMissing, retry: true, durationMS: 97)
+        gap.miss(at: 21, reason: .anchorMissing, retry: true, durationMS: 97,
+                 scan: PlacementEditorScan(candidates: 2, accepted: 1, secondary: true))
         let first = PublicDiagnosticEvent.from(gap.check(at: 22.5)! + " title=PRIVATE x=10")!
         precondition(first["state"] == "missing" && first["episode_ms"] == "2500")
         precondition(first["reason"] == "anchor-missing" && first["attempt"] == "1")
+        precondition(first["editor_seen"] == "2" && first["editor_valid"] == "1" && first["secondary_seen"] == "1")
         precondition(first["count"] == "2" && first["duration_max_ms"] == "97" && first["title"] == nil && first["x"] == nil)
         precondition(gap.check(at: 27) == nil)
         let end = PublicDiagnosticEvent.from(gap.check(at: 28, realigned: true)!)!
@@ -66,6 +68,28 @@ struct DiagnosticLogTests {
         precondition(DiagnosticConfiguration(values: ["placementRecoveryMinutes": true]).placementRecoveryDeadline == nil)
         precondition(DiagnosticConfiguration(values: ["summarySeconds": 1]).summaryInterval == 300)
         precondition(DiagnosticConfiguration(values: ["debugMinutes": Double.infinity]).summaryInterval == 300)
+        let movement = PublicDiagnosticEvent.from("Placement window: state=translated dx=-347.0 dy=42.0 pid=123 title=PRIVATE")
+        precondition(movement?["event"] == "placement-window" && movement?["dx"] == "-347" && movement?["dy"] == "42")
+        precondition(movement?["pid"] == nil && movement?["title"] == nil)
+        precondition(PublicDiagnosticEvent.from("Placement window: state=unconfirmed dx=2")?["dx"] == nil)
+        precondition(PublicDiagnosticEvent.from("Placement window: state=translated dx=9999999 dy=NaN")?["dx"] == nil)
+        precondition(PublicDiagnosticEvent.from("Placement window: state=PRIVATE") == nil)
+        let drift = PublicDiagnosticEvent.from("Placement drift: state=model-moved anchor_x=80 anchor_y=-17 live_x=-175 live_y=24 bar_x=72 bar_y=-17 pid=9000 label=PRIVATE")
+        guard drift?["event"] == "placement-drift", drift?["live_x"] == "-175",
+              drift?["bar_y"] == "-17", drift?["pid"] == nil, drift?["label"] == nil else {
+            fputs("Missing or unsafe placement drift coordinates\n", stderr)
+            exit(1)
+        }
+        precondition(PublicDiagnosticEvent.from("Placement drift: state=PRIVATE anchor_x=3") == nil)
+        precondition(PublicDiagnosticEvent.from("Placement drift: state=model-moved bar_x=123456789")?["bar_x"] == nil)
+        guard PublicDiagnosticEvent.from("Placement drift: state=ring-moved live_y=24")?["live_y"] == "24" else {
+            fputs("Native ring drift missing from diagnostics\n", stderr)
+            exit(1)
+        }
+        guard PublicDiagnosticEvent.from("Placement drift: state=editor-moved anchor_x=115 bar_x=107")?["bar_x"] == "107" else {
+            fputs("Missing editor reflow diagnostics\n", stderr)
+            exit(1)
+        }
         let cases = [
             "Quota updated: remaining=75, fetched_at=1796302001.0",
             "Overlay attachment: native-ring, frame=(657.0, 851.0, 144.0, 28.0)",
@@ -128,6 +152,9 @@ struct DiagnosticLogTests {
         precondition(PublicDiagnosticEvent.from(trace.replacingOccurrences(of: "periodic=true", with: "periodic=PRIVATE"))?["periodic"] == nil)
         precondition(PublicDiagnosticEvent.from(trace.replacingOccurrences(of: "reason=sidebar-covered", with: "reason=PRIVATE"))?["reason"] == nil)
         precondition(PublicDiagnosticEvent.from(trace + " question=confirmed-live")?["question"] == "confirmed-live")
+        for tag in ["footer-empty", "footer-partial", "actions-unverified", "container-missing", "container-depth", "container-height", "container-bounds", "scan-limited", "hit-ancestor"] {
+            precondition(PublicDiagnosticEvent.from(trace + " question=" + tag)?["question"] == tag)
+        }
         precondition(PublicDiagnosticEvent.from(trace + " question=PRIVATE")?["question"] == nil)
         let menuTrace = "Placement recovery: phase=result trigger=ax reason=menu-covered menu_opened=true menu_closed=false gap_points=4 gap_hits=3 menu_probe=retained"
         let menuEvent = PublicDiagnosticEvent.from(menuTrace)!
@@ -138,11 +165,17 @@ struct DiagnosticLogTests {
         let announcedMenu = PublicDiagnosticEvent.from("Placement recovery: phase=result menu_probe=event menu_candidates=2 menu_bounds=1 menu_text=PRIVATE")!
         precondition(announcedMenu["menu_probe"] == "event" && announcedMenu["menu_candidates"] == "2" &&
                      announcedMenu["menu_bounds"] == "1" && announcedMenu["menu_text"] == nil)
-        let observation = " sidebar_hit=true lookup_at_ms=1200 result_at_ms=1250 window_generation=8"
+        let observation = " sidebar_hit=true lookup_at_ms=1200 result_at_ms=1250 window_generation=8 card_motion=true card_editor_found=true"
         let sidebarHit = PublicDiagnosticEvent.from(trace + observation)
         precondition(sidebarHit?["sidebar_hit"] == "true" && sidebarHit?["lookup_at_ms"] == "1200" &&
                      sidebarHit?["result_at_ms"] == "1250" && sidebarHit?["window_generation"] == "8")
+        guard sidebarHit?["card_motion"] == "true", sidebarHit?["card_editor_found"] == "true" else {
+            fputs("Missing local question recovery markers\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+        precondition(PublicDiagnosticEvent.from(trace + " card_motion=PRIVATE")?["card_motion"] == nil)
         let scheduled = PublicDiagnosticEvent.from("Placement recovery: phase=scheduled" + observation)
+        precondition(scheduled?["card_motion"] == nil && scheduled?["card_editor_found"] == nil)
         precondition(scheduled?["sidebar_hit"] == nil && scheduled?["lookup_at_ms"] == nil &&
                      scheduled?["window_generation"] == nil)
         let traceCount = captured.count

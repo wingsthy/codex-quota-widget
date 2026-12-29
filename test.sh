@@ -17,7 +17,7 @@ installer_core = ['InstallLifecycle.swift', 'QuotaCLISource.swift', 'PythonRunti
 swiftc = ['swiftc', '-target', platform.machine() + '-apple-macosx13.0', 'QuotaLanguage.swift']
 payload = root / 'build/Codex Quota Overlay.app'
 setup = ['InstallLifecycle.swift', 'QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift',
-         'QuotaHistory.swift', 'QuotaTrendView.swift', 'QuotaGatewayUsage.swift', 'QuotaSetup.swift']
+         'QuotaHistory.swift', 'QuotaTrendView.swift', 'QuotaCycleView.swift', 'QuotaStatusView.swift', 'QuotaSetup.swift']
 suites = {
     'DiagnosticLog': ['DiagnosticLog.swift'],
     'RoutineLogPolicy': base,
@@ -25,7 +25,6 @@ suites = {
     'QuotaDisplayCache': ['QuotaFormatter.swift'],
     'Appearance': ['QuotaAppearance.swift'],
     'QuotaSetup': setup,
-    'QuotaGatewayUsage': ['QuotaGatewayUsage.swift'],
     'QuotaUpdates': ['InstallLifecycle.swift', 'QuotaUpdates.swift'],
     'QuotaImageInstall': ['InstallLifecycle.swift', 'QuotaUpdates.swift', 'QuotaImageInstall.swift'],
     'QuotaUsage': ['QuotaFormatter.swift', 'QuotaAppearance.swift', 'QuotaUsage.swift'],
@@ -50,7 +49,7 @@ suites = {
 if mode == '--gui':
     suites = {
         'BackgroundWindowOrdering': ['DiagnosticLog.swift', 'BackgroundVisibility.swift'],
-        'ComposerWindowRecovery': placement + ['PlacementTimer.swift', 'ComposerEvents.swift'],
+        'ComposerWindowRecovery': placement + ['PlacementTimer.swift', 'ComposerEvents.swift', 'BackgroundVisibility.swift'],
         'QuotaOverviewWindow': setup,
         'QuotaSettingsWindow': setup + ['DiagnosticLog.swift', 'PythonRuntime.swift', 'QuotaPreferences.swift', 'QuotaPreferencesWindow.swift',
                                        'QuotaUsageNotifications.swift', 'QuotaUpdates.swift', 'QuotaDiagnosticsWindow.swift'],
@@ -84,11 +83,29 @@ with tempfile.TemporaryDirectory(prefix='codex-quota-tests-') as directory:
             continue
         subprocess.run([binary], cwd=root, check=True, timeout=60 if mode == '--gui' else None)
         if name == 'ComposerWindowRecovery':
+            for scenario in ('foreground', 'moving', 'moving-cover', 'silent-editor',
+                             'model-refresh', 'model-refresh-cover', 'model-missing', 'model-missing-cover',
+                             'resizing', 'resizing-cover',
+                             'host-race', 'host-race-cover', 'question-refresh', 'question-drag',
+                             'first-resize', 'window-burst', 'window-burst-cover', 'window-burst-boundary',
+                             'slow-card', 'slow-card-cover', 'card-footer', 'next-card', 'deep-card', 'split-card',
+                             'card-native', 'narrow-card-sidebar',
+                             'card-clearance', 'card-clearance-cover', 'card-retries', 'card-event-retries',
+                             'card-drag-series', 'card-drag-series-cover',
+                             'narrow-card-crowded', 'narrow-card-crowded-cover',
+                             'narrow-card-rebuilt', 'narrow-card-rebuilt-cover',
+                             'card-race-slow', 'card-race-slow-cover', 'narrow-card', 'narrow-card-cover',
+                             'card-race', 'card-race-cover', 'card-race-missing', 'card-race-missing-cover',
+                             'card-ancestor-burst', 'card-ancestor-burst-cover',
+                             'persistent-ancestor', 'persistent-ancestor-cover', 'move-delivery', 'cross-display',
+                             'window-delivery', 'window-shrink', 'continuous', 'continuous-cover'):
+                subprocess.run([binary, '--check-' + scenario], cwd=root, check=True, timeout=12)
             hidden = subprocess.run([binary, '--verify-hidden-deadline'], cwd=root, capture_output=True, text=True, timeout=10)
             if hidden.returncode != 1 or 'Overlay remained invisible for 2 seconds' not in hidden.stderr or 'aligned=true' not in hidden.stderr:
                 raise SystemExit(f'The visible-overlay deadline was not enforced: {hidden.stderr}')
             print('The two-second check rejects a located anchor with a hidden overlay.', flush=True)
         if name == 'QuotaOverviewWindow':
+            subprocess.run([binary, '--first-install-ordering'], check=True, timeout=30)
             test_root = pathlib.Path(directory)
             def focus_app(title):
                 app = test_root / f'{title}.app'

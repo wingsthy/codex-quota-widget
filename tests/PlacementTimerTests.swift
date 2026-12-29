@@ -3,9 +3,12 @@ import Foundation
 @main
 struct PlacementTimerTests {
     static func main() {
+        testCardAndTransientLoss()
+        testMovingQuestionRecovery()
         testModelVisibilityRetry()
         testRecoverySchedule()
         testMissingAnchorWatch()
+        testSilentEditorWatch()
         testRequestCoalescing()
         var tracking = HorizontalTrackingWindow()
         precondition(tracking.nextDelay(at: 1) == nil, "Steady watching must not start a burst")
@@ -69,6 +72,93 @@ struct PlacementTimerTests {
         precondition(!requests.hasRequest, "The following lookup must not inherit the previous source")
     }
 
+    private static func testCardAndTransientLoss() {
+        var burst = HorizontalTrackingWindow()
+        burst.arm(at: 1, question: true)
+        for t in [1.0, 1.07, 1.14] {
+            guard let delay = burst.nextDelay(at: t), delay <= 0.032 else {
+                fputs("Moving question card missed its short follow-up.\n", stderr)
+                exit(EXIT_FAILURE)
+            }
+            burst.arm(at: t, question: true)
+        }
+        precondition(burst.nextDelay(at: 1.2) == nil)
+        burst.arm(at: 2)
+        precondition(burst.nextDelay(at: 2) == 0.064, "Native watch inherited card timing")
+        for model in [false, true] {
+            var recovery = PlacementRecoverySchedule()
+            recovery.reset(at: 10)
+            let first = recovery.next(at: 10, searching: false, controlsMissing: false,
+                                      modelHitUnconfirmed: model, transientLoss: true)
+            guard let first, first.precise, first.delay <= 0.016 else {
+                fputs("An interrupted or unconfirmed visible anchor missed its first follow-up.\n", stderr)
+                exit(EXIT_FAILURE)
+            }
+            precondition(recovery.next(at: 10.02, searching: false, controlsMissing: false,
+                                       modelHitUnconfirmed: model, transientLoss: true)?.delay == 0.06)
+            precondition(recovery.next(at: 12, searching: false, controlsMissing: false,
+                                       transientLoss: true) == nil)
+        }
+    }
+
+    private static func testMovingQuestionRecovery() {
+        // Reproduce the nine read durations from a drag. Only the eight
+        // waits are simulated. A new read never starts before its predecessor.
+        let reads = [28, 35, 31, 31, 27, 44, 35, 24, 22]
+        for moving in [false, true] {
+            var recovery = PlacementRecoverySchedule()
+            var now = 10.0
+            recovery.reset(at: now, movingQuestion: moving)
+            var waits = [Int]()
+            for ms in reads.dropFirst() {
+                guard let attempt = recovery.next(at: now, searching: true, controlsMissing: true,
+                                                  questionHitUnconfirmed: true) else { exit(EXIT_FAILURE) }
+                if moving { precondition(attempt.precise && !attempt.anchorWatch && attempt.modelRetry == nil) }
+                waits.append(Int((attempt.delay * 1000).rounded()))
+                now += attempt.delay + Double(ms) / 1000
+            }
+            let elapsed = waits.reduce(0, +) + reads.reduce(0, +)
+            print("Moving question \(moving): waits_ms=\(waits), replay_ms=\(elapsed)")
+            precondition(moving ? elapsed < 1000 : elapsed == 1727)
+            precondition(recovery.next(at: now, searching: true, controlsMissing: true,
+                                       questionHitUnconfirmed: true)?.delay == 0.25)
+            precondition(recovery.next(at: 12, searching: false, controlsMissing: true,
+                                       questionHitUnconfirmed: true) == nil)
+        }
+
+        var recovery = PlacementRecoverySchedule()
+        recovery.reset(at: 10, movingQuestion: true)
+        precondition(recovery.next(at: 10, searching: false, controlsMissing: true,
+                                   questionHitUnconfirmed: true)?.delay == 0.016)
+        // A sidebar, different anchor or interrupted read ends the burst.
+        precondition(recovery.next(at: 10.02, searching: false, controlsMissing: false)?.delay == 0.06)
+        precondition(recovery.next(at: 10.10, searching: false, controlsMissing: true,
+                                   questionHitUnconfirmed: true)?.delay == 0.12)
+        recovery.reset(at: 20, movingQuestion: true)
+        precondition(recovery.next(at: 20.89, searching: false, controlsMissing: true,
+                                   questionHitUnconfirmed: true)?.delay == 0.03)
+        recovery.reset(at: 30, movingQuestion: true)
+        precondition(recovery.next(at: 30, searching: false, controlsMissing: true,
+                                   modelHitUnconfirmed: true, questionHitUnconfirmed: true)?.modelRetry?.delay == 0.03)
+        recovery.reset(at: 40)
+        precondition(recovery.next(at: 40, searching: false, controlsMissing: true,
+                                   questionHitUnconfirmed: true)?.delay == 0.03)
+        // A probe after the previous deadline must get a fresh recovery.
+        // A retry itself must never reset that deadline or refill the burst.
+        for reason in ["probe32", "reflow-watch"] {
+            recovery.beginAfterLoss(at: 50, reason: reason, questionProbe: true, movingQuestion: true)
+            precondition(recovery.next(at: 50, searching: false, controlsMissing: true,
+                                       questionHitUnconfirmed: true)?.delay == 0.016)
+            recovery.beginAfterLoss(at: 50.02, reason: "recovery", questionProbe: false, movingQuestion: true)
+            precondition(recovery.next(at: 50.02, searching: false, controlsMissing: true,
+                                       questionHitUnconfirmed: true)?.delay == 0.032)
+            recovery.beginAfterLoss(at: 52, reason: "anchor-watch", questionProbe: false, movingQuestion: true)
+            precondition(recovery.next(at: 52, searching: false, controlsMissing: true) == nil)
+        }
+        recovery.beginAfterLoss(at: 55, reason: "position-watch", questionProbe: false, movingQuestion: false)
+        precondition(recovery.next(at: 55, searching: false, controlsMissing: true)?.delay == 0.03)
+    }
+
     private static func testRecoverySchedule() {
         var recovery = PlacementRecoverySchedule()
         recovery.reset(at: 10)
@@ -83,6 +173,24 @@ struct PlacementTimerTests {
         let retry = recovery.next(at: 13, searching: false, controlsMissing: false, modelHitUnconfirmed: true)
         precondition(retry?.modelRetry?.delay == 0.03)
         precondition(retry?.precise == true)
+    }
+
+    private static func testSilentEditorWatch() {
+        var recovery = PlacementRecoverySchedule()
+        recovery.reset(at: 5)
+        func next(_ time: Double, eligible: Bool = true) -> PlacementRecoverySchedule.Attempt? {
+            recovery.next(at: time, searching: false, controlsMissing: true, waitForMissingEditor: eligible)
+        }
+        precondition(next(5)?.delay == 0.03)
+        precondition(next(7)?.delay == 1.25)
+        let partial = recovery.next(at: 8, searching: true, controlsMissing: true, waitForMissingEditor: true)
+        precondition(partial?.delay == 0.25 && partial?.anchorWatch == true)
+        precondition(recovery.coversFallback(hasPlacementWork: true))
+        precondition(next(8.25, eligible: false) == nil)
+        precondition(!recovery.coversFallback(hasPlacementWork: true))
+        precondition(next(22)?.anchorWatch == true)
+        precondition(next(23) == nil)
+        precondition(!recovery.coversFallback(hasPlacementWork: true))
     }
 
     private static func testMissingAnchorWatch() {

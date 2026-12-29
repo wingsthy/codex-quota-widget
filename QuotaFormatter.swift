@@ -293,6 +293,52 @@ struct MenuBarQuotaWarning {
     }
 }
 
+// Composer and menu bar both draw in flipped coordinates, with noon at the top.
+enum QuotaRing {
+    static func draw(_ percent: Int?, in ring: NSRect, lineWidth: CGFloat = 2,
+                     trackColor: NSColor, progressColor: (Int) -> NSColor) {
+        let track = NSBezierPath(ovalIn: ring)
+        track.lineWidth = lineWidth
+        trackColor.setStroke()
+        track.stroke()
+        guard let percent, percent > 0 else { return }
+
+        let color = progressColor(percent)
+        color.setStroke()
+        if percent >= 100 {
+            track.stroke()
+            return
+        }
+
+        // In flipped coordinates the used portion opens counterclockwise from noon.
+        // Inset both endpoints by the angle subtended by a round cap's radius.
+        let center = NSPoint(x: ring.midX, y: ring.midY)
+        let radius = ring.width / 2
+        let capRadius = track.lineWidth / 2
+        let capAngle = asin(capRadius / radius) * 180 / .pi
+        let noon: CGFloat = 270
+        // A 6° minimum gap exposes the track at 1×. Only 99% needs this floor.
+        let usedAngle = max(6, 360 * CGFloat(100 - percent) / 100)
+        let sweep = 360 - usedAngle
+        if sweep <= 2 * capAngle {
+            // A shorter stroke would wrap around. Keep one cap at the arc midpoint.
+            let angle = (noon + sweep / 2) * .pi / 180
+            let dot = NSRect(x: center.x + radius * cos(angle) - capRadius,
+                             y: center.y + radius * sin(angle) - capRadius,
+                             width: track.lineWidth, height: track.lineWidth)
+            color.setFill()
+            NSBezierPath(ovalIn: dot).fill()
+            return
+        }
+        let progress = NSBezierPath()
+        progress.lineWidth = track.lineWidth
+        progress.lineCapStyle = .round
+        progress.appendArc(withCenter: center, radius: radius, startAngle: noon + capAngle,
+                           endAngle: noon + sweep - capAngle, clockwise: false)
+        progress.stroke()
+    }
+}
+
 enum QuotaFormatter {
     private static let menuBarPercentFont = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
     private static let menuBarGauge = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: nil)
@@ -304,6 +350,12 @@ enum QuotaFormatter {
         image.isTemplate = false
         return image
     }()
+    // Reuse the same image on identical reads and when only the title's warning pulse changes.
+    private static let menuBarRings: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 4
+        return cache
+    }()
 
     static func missingFiveHour(in language: QuotaLanguage) -> QuotaDisplay {
         let detail = language.text("本次读取未返回 5 小时额度", "5-hour quota was not returned")
@@ -312,7 +364,30 @@ enum QuotaFormatter {
     }
 
     static func menuBarIcon(_ entries: [QuotaDisplay]) -> NSImage? {
-        entries.contains(where: \.isLowInMenuBar) ? lowMenuBarGauge : menuBarGauge
+        // The arc follows the first displayed percentage. Either period can still warn.
+        let low = entries.contains(where: \.isLowInMenuBar)
+        guard let percent = entries.first?.remainingPercent else {
+            return low ? lowMenuBarGauge : menuBarGauge
+        }
+        let key = "\(percent)-\(low)" as NSString
+        if let icon = menuBarRings.object(forKey: key) { return icon }
+        let size = menuBarGauge?.size ?? NSSize(width: 15, height: 15)
+        let image = NSImage(size: size, flipped: true) { bounds in
+            let width: CGFloat = low ? 2.5 : 2
+            // Align noon to a pixel boundary even when the symbol canvas is an odd size.
+            let radius = min(7, floor(min(bounds.width, bounds.height) / 2)) - width / 2
+            let ring = NSRect(x: floor(bounds.midX) - radius, y: floor(bounds.midY) - radius,
+                              width: 2 * radius, height: 2 * radius)
+            let ink: NSColor = low ? .systemRed : .black
+            QuotaRing.draw(percent, in: ring, lineWidth: width,
+                           trackColor: percent == 0 ? ink : ink.withAlphaComponent(0.25),
+                           progressColor: { _ in ink })
+            return true
+        }
+        image.isTemplate = !low
+        if let gauge = menuBarGauge { image.alignmentRect = gauge.alignmentRect }
+        menuBarRings.setObject(image, forKey: key)
+        return image
     }
 
     static func menuBarTitle(_ entries: [QuotaDisplay], redIndices: IndexSet = []) -> NSAttributedString {

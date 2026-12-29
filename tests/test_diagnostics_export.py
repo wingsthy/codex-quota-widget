@@ -3,6 +3,7 @@ import io
 import json
 import pathlib
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('diagnostics_export', pathlib.Path(__file__).resolve().parents[1] / 'export_diagnostics.py')
 export = importlib.util.module_from_spec(spec)
@@ -10,6 +11,67 @@ spec.loader.exec_module(export)
 
 
 class DiagnosticsExportTests(unittest.TestCase):
+    def test_window_correction_only_includes_deltas(self):
+        entry = dict(type="quota-overlay-event", event="placement-window", state="translated",
+                     dx="-347", dy="42", pid="123", title="PRIVATE", window_x="9999")
+        item = export.sanitize(entry)
+        self.assertEqual(item, dict(event="placement-window", state="translated", dx=-347, dy=42))
+        for english in (False, True):
+            line = next(export.text_event_lines([item], english))
+            self.assertIn("(-347, 42)", line)
+            self.assertNotIn("PRIVATE", line)
+        self.assertNotIn("dx", export.sanitize(dict(entry, dx=1000000)))
+        self.assertNotIn("dx", export.sanitize(dict(entry, state="unconfirmed")))
+        self.assertIsNone(export.sanitize(dict(entry, state="PRIVATE")))
+
+    def test_drift_only_includes_relative_points(self):
+        entry = dict(type="quota-overlay-event", event="placement-drift", state="model-moved",
+                     anchor_x="80", anchor_y="-17", live_x="-175", live_y="24", bar_x="72", bar_y="-17",
+                     pid="9000", title="PRIVATE", window_x="1340")
+        item = export.sanitize(entry)
+        self.assertEqual(item, dict(event="placement-drift", state="model-moved", anchor_x=80, anchor_y=-17,
+                                    live_x=-175, live_y=24, bar_x=72, bar_y=-17))
+        for english in (False, True):
+            line = next(export.text_event_lines([item], english))
+            self.assertIn("(-175, 24)", line)
+            self.assertNotIn("PRIVATE", line)
+        for state in ("editor-moved", "ring-moved", "retained-mismatch", "pair-mismatch", "recheck-missing"):
+            translated = export.sanitize(dict(entry, state=state))
+            self.assertIsNotNone(translated)
+            for english in (False, True):
+                self.assertNotIn(state, next(export.text_event_lines([translated], english)))
+        self.assertNotIn("live_y", export.sanitize(dict(entry, live_y="12345678")))
+        self.assertIsNone(export.sanitize(dict(entry, state="PRIVATE")))
+
+    def test_empty_launch_export_distinguishes_copies_without_paths(self):
+        tail = '/Codex Quota Overlay.app/Contents/MacOS/CodexQuotaOverlay'
+        paths = ['/private/PRIVATE/AppTranslocation/x/d' + tail,
+                 str(pathlib.Path.home() / 'Applications') + tail, '/bad' + tail + '-other']
+        with patch.object(export, 'launch_counts', return_value=export.classify_copies(paths)):
+            output = io.StringIO()
+            export.write_text(output, [], 1, False, '15m', max_bytes=1024)
+            text = output.getvalue()
+            self.assertIn('安装目录 1', text)
+            self.assertIn('临时转移 1', text)
+            self.assertNotIn('PRIVATE', text)
+            self.assertNotIn(str(pathlib.Path.home()), text)
+            self.assertLessEqual(len(text.encode()), 1024)
+        with patch.object(export, 'launch_counts', return_value=None) as probe:
+            export.write_text(io.StringIO(), [{'event': 'startup', 'state': 'entered'}], 0, False, '15m')
+            probe.assert_not_called()
+            output = io.StringIO()
+            export.write_text(output, [], 0, False, '15m', 'en')
+            self.assertIn('unavailable', output.getvalue())
+
+    def test_launch_milestones_are_allowlisted(self):
+        for state in ('entered', 'image', 'installed', 'requested', 'pending', 'ready', 'reopened', 'existing', 'unconfirmed', 'statusWindow'):
+            event = export.sanitize(dict(type='quota-overlay-event', event='startup', state=state,
+                                         path='/Users/PRIVATE', pid=23877))
+            self.assertEqual(event, dict(event='startup', state=state))
+            for english in (True, False):
+                self.assertNotIn('PRIVATE', next(export.text_event_lines([event], english)))
+        self.assertIsNone(export.sanitize(dict(type='quota-overlay-event', event='startup', state='PRIVATE')))
+
     def test_restart_cache_status_contains_no_quota_or_identity(self):
         record = export.sanitize({'type':'quota-overlay-event', 'event':'quota-status', 'state':'restored',
                                   'remaining_percent':42, 'userId':'PRIVATE'})
@@ -20,6 +82,7 @@ class DiagnosticsExportTests(unittest.TestCase):
 
     def test_slow_placement_summary_is_sanitized_and_localized(self):
         event = {'type':'quota-overlay-event', 'event':'placement-gap', 'state':'realigned',
+                 'editor_seen':2, 'editor_valid':1, 'secondary_seen':0,
                  'reason':'anchor-missing', 'attempt':3, 'episode_ms':2900, 'title':'PRIVATE', 'x':75}
         record = export.sanitize(event)
         self.assertIsNotNone(record)
@@ -30,6 +93,9 @@ class DiagnosticsExportTests(unittest.TestCase):
             line = next(export.text_event_lines([record], english))
             self.assertIn(expected, line)
             self.assertIn('2900 ms', line)
+            self.assertIn('Editor candidates' if english else '输入框候选数', line)
+            self.assertIn('Eligible editors' if english else '初筛通过数', line)
+            self.assertIn('Secondary pane detected' if english else '发现副面板', line)
             self.assertIn('3', line)
 
     def test_export_drops_private_fields_and_raw_debug(self):
@@ -124,7 +190,7 @@ class DiagnosticsExportTests(unittest.TestCase):
         message = {'type': 'quota-overlay-event', 'event': 'placement-recovery', 'state': 'result',
                    'attempt': '4', 'episode_ms': '2000', 'anchor': 'model-button', 'sidebar': 'true',
                    'sidebar_hit': 'true', 'lookup_at_ms': '1200', 'result_at_ms': '1250', 'hostWindow': 42,
-                   'window_generation': '8',
+                   'window_generation': '8', 'card_motion': 'true', 'card_editor_found': 'true',
                    'trigger': 'recovery', 'outcome': 'obstructed', 'reason': '/Users/PRIVATE', 'pid': 4567}
         rows = [json.dumps({'subsystem': 'com.wingsthy.codex.quotaoverlay', 'processID': pid,
                             'bootUUID': boot, 'timestamp': 'PRIVATE', 'eventMessage': json.dumps(message)})
@@ -136,6 +202,12 @@ class DiagnosticsExportTests(unittest.TestCase):
         self.assertEqual(records[0], {'event': 'placement-recovery', 'state': 'result', 'instance': 1,
                                       'attempt': 4, 'episode_ms': 2000, 'anchor': 'model-button',
                                       'sidebar': True, 'trigger': 'recovery', 'outcome': 'obstructed'})
+
+    def test_card_scan_diagnoses_are_bounded(self):
+        base = dict(type='quota-overlay-event', event='placement-recovery', state='result')
+        for value in ('footer-empty', 'footer-partial', 'actions-unverified', 'container-missing', 'container-depth', 'container-height', 'container-bounds', 'scan-limited', 'hit-ancestor'):
+            self.assertEqual(export.sanitize(dict(base, question=value)).get('question'), value)
+        self.assertNotIn('question', export.sanitize(dict(base, question='PRIVATE')))
 
     def test_menu_coverage_reason_survives_diagnostic_export(self):
         reason = {'type': 'quota-overlay-event', 'event': 'placement-reason', 'state': 'menu-covered'}

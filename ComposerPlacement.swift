@@ -161,24 +161,20 @@ enum ComposerPlacement {
         mutating func mainIsVisible() { self = Self() }
     }
 
-    struct ProvisionalFrame {
-        private(set) var frame: CGRect?
-        private var deadline: TimeInterval?
-
-        mutating func offer(_ frame: CGRect, at time: TimeInterval) -> TimeInterval {
-            self.frame = frame
-            if deadline == nil { deadline = time + 0.08 }
-            return deadline!
+    // All points share one AX origin. Never include absolute screen coordinates.
+    static func driftDiagnostic(_ reason: String, editor: CGRect, anchor: CGRect,
+                                live: CGRect? = nil, bar: CGRect? = nil) -> String {
+        var fields = ["Placement drift: state=\(reason)"]
+        func append(_ name: String, x: CGFloat, y: CGFloat) {
+            let dx = (x - editor.maxX).rounded()
+            let dy = (y - editor.maxY).rounded()
+            guard abs(dx) <= 32768, abs(dy) <= 32768 else { return }
+            fields.append("\(name)_x=\(Int(dx)) \(name)_y=\(Int(dy))")
         }
-
-        mutating func consume(at time: TimeInterval) -> CGRect? {
-            guard let deadline, time >= deadline else { return nil }
-            let result = frame
-            cancel()
-            return result
-        }
-
-        mutating func cancel() { frame = nil; deadline = nil }
+        append("anchor", x: anchor.minX, y: anchor.midY)
+        if let live { append("live", x: live.minX, y: live.midY) }
+        if let bar { append("bar", x: bar.maxX, y: bar.midY) }
+        return fields.joined(separator: " ")
     }
 
     struct TreePath: Hashable {
@@ -546,8 +542,13 @@ enum ComposerPlacement {
     enum AnchorKind { case nativeRing, modelButton }
 
     struct FooterSearchBudget {
-        private var remaining = 80
+        private var remaining: Int
         private var deadline: TimeInterval?
+
+        init(remaining: Int = 80, deadline: TimeInterval? = nil) {
+            self.remaining = remaining
+            self.deadline = deadline
+        }
 
         func hasRoom(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
             remaining > 0 && (deadline.map { now < $0 } ?? true)
@@ -586,10 +587,18 @@ enum ComposerPlacement {
     }
 
     static func questionVisibility(in bounds: CGRect, application: (CGPoint) -> ModelHit,
-                                   system: (CGPoint) -> ModelHit, stillCurrent: () -> Bool) -> ModelHit {
+                                   system: (CGPoint) -> ModelHit, retryAncestor: () -> Bool = { false },
+                                   stillCurrent: () -> Bool) -> ModelHit {
         let initial = application(CGPoint(x: bounds.midX, y: bounds.midY))
         guard initial != .visible, initial != .sidebar else { return initial }
-        let verified = modelVisibility(in: bounds, sample: system, pairStillCurrent: { true })
+        var verified = modelVisibility(in: bounds, sample: system, pairStillCurrent: { true })
+        // Only a verified ancestor is ambiguous. Never retry a sidebar,
+        // a different window, an interactive blocker or an interrupted read.
+        if initial == .broadMainGroup, verified == .broadMainGroup, retryAncestor() {
+            // A second center hit may still be the window. Recheck inside
+            // the live button, never treating a container as proof of visibility.
+            verified = modelVisibility(in: bounds, sample: system, pairStillCurrent: { true })
+        }
         if verified == .visible && !stillCurrent() { return .unavailable }
         return verified
     }
@@ -735,7 +744,6 @@ final class ComposerLocator {
         case mainIndicatorUnavailable
         case obstructed
         case modelVisibilityUnconfirmed
-        case retainingAlignment(CGRect)
         case aligned(CGRect)
 
         // Both outcomes keep the overlay hidden. Preserve a model hit that
@@ -842,7 +850,10 @@ final class ComposerLocator {
         let card: AXUIElement
         let skip: AXUIElement
         let submit: AXUIElement
+        let answer: AXUIElement?
     }
+
+    private typealias Question = (snapshot: ComposerSnapshot, actionFrame: CGRect, skipFrame: CGRect, controls: QuestionControls)
 
     private enum QuestionAction {
         case skip, submit
@@ -860,11 +871,29 @@ final class ComposerLocator {
         var hasMainPane = false
         var rightPaneBoundary: CGFloat?
         var visited = 0
+        var editorCandidates = 0
         var editors: [Editor] = []
+
+        mutating func beginFullSearch(in window: AXUIElement) {
+            spatialOnly = false
+            pending = [(window, .unmarked)]
+            candidates.removeAll()
+            editorCandidates = 0
+            editors.removeAll()
+        }
     }
 
     private var cachedWindow: AXUIElement?
     private var cachedWindowFromMain = false
+    private var validatedMainWindow = false
+    private(set) var completedEditorScan: PlacementEditorScan?
+    private enum PresentationRecheck { case ringMoved, resizing, window, changedWindow, model, missingModelHit, question }
+    private var presentationRecheck: PresentationRecheck?
+    private var nextPresentationCheck: TimeInterval = 0
+    private var resizeDeadline: TimeInterval?
+    private var questionRebindDeadline: TimeInterval?
+    private var shrinkHandler: ((CGRect) -> Void)?
+    private var ringBlockedGap = false
     private var windowBatchSupported = true
     private(set) var windowReadSource = "application"
     private var cachedIndicator: Indicator?
@@ -906,14 +935,22 @@ final class ComposerLocator {
     private var lastGapSummary = ""
     private var alternativeSurface: AXUIElement?
     private var cachedQuestionControls: QuestionControls?
+    // Only child indices are retained when the card subtree is replaced.
+    private struct QuestionPath {
+        let editor: ComposerPlacement.TreePath?
+        let card: ComposerPlacement.TreePath?
+    }
+    private var questionPath: QuestionPath?
     private var questionTrace: String?
+    private(set) var questionMotionDetected = false
+    private(set) var questionHitUnconfirmed = false
+    private var questionEditorFound = false
     private var attachmentMode = ""
     private var lastLayoutFailure = ""
     private var currentSizes: [CGSize] = []
     private var lastPlacedWidth: CGFloat?
     private var lastContextLabel: String?
     private(set) var quotaActivity = false
-    private(set) var mayDeferRetainedMovement = false
     private(set) var composerResizedHorizontally = false
 
     // A changed position is only a wake-up hint. locate() still validates the
@@ -927,32 +964,49 @@ final class ComposerLocator {
         cachedIndicator.flatMap { $0.kind == .nativeRing ? RingSample(x: $0.frame.minX, at: $0.readAt) : nil }
     }
 
-    var anchorSampledAt: TimeInterval? { cachedIndicator?.readAt }
+    private var cardWatch: (bounds: CGRect, readAt: TimeInterval)?
+    var anchorSampledAt: TimeInterval? { cardWatch?.readAt ?? cachedIndicator?.readAt }
 
     // Expose handles from the already validated pass without making any new
     // AX calls in the foreground. Background display never changes geometry.
     var backgroundSnapshot: (window: AXUIElement, editor: AXUIElement, indicator: AXUIElement,
                              windowFrame: CGRect, editorFrame: CGRect,
-                             indicatorFrame: CGRect, overlayFrame: CGRect)? {
+                             indicatorFrame: CGRect, overlayFrame: CGRect, screenWindowFrame: CGRect)? {
         guard passPlacementValidated, !readPass.interrupted, !sidebarCoverage.hidden,
               attachmentMode == "native-ring", alternativeSurface == nil,
               preferredRouteKind == .normal, cachedWindowFromMain,
               let window = cachedWindow, let editor = cachedEditor, let ring = cachedIndicator,
-              let bounds = lastAlignedWindow, let overlay = lastAlignedOverlay else { return nil }
-        return (window, editor.element, ring.element, bounds, editor.frame, ring.frame, overlay)
+              let bounds = lastAlignedWindow, let overlay = lastAlignedOverlay, let screenWindowFrame else { return nil }
+        return (window, editor.element, ring.element, bounds, editor.frame, ring.frame, overlay, screenWindowFrame)
     }
+
+    var trackingQuestion: Bool { cardWatch != nil && hasVisibleTrackingAnchor }
 
     var hasVisibleTrackingAnchor: Bool {
-        cachedIndicator != nil && ["native-ring", "model-button"].contains(attachmentMode) && !sidebarCoverage.hidden
+        guard !sidebarCoverage.hidden else { return false }
+        if cardWatch != nil { return passPlacementValidated && cachedQuestionControls != nil }
+        return cachedIndicator != nil && ["native-ring", "model-button"].contains(attachmentMode)
     }
 
-    private var lastModelScanAt: TimeInterval = 0
+    private var nextModelScanAt: TimeInterval = 0
 
     enum ProbeState { case stationary, moved, detached, unavailable, revalidate }
 
     func probeRing(pid: pid_t) -> (sample: RingSample?, state: ProbeState) {
-        guard lookupPID == pid, hasVisibleTrackingAnchor, let ring = cachedIndicator else { return (nil, .unavailable) }
-        if ring.kind == .modelButton && ProcessInfo.processInfo.systemUptime - lastModelScanAt >= 0.6 {
+        guard lookupPID == pid, hasVisibleTrackingAnchor else { return (nil, .unavailable) }
+        if let cardWatch, let card = cachedQuestionControls?.card {
+            // Dragging just the right edge can leave the origin unchanged.
+            // A stationary card needs a single IPC, no hit tests or window list.
+            var values: CFArray?
+            let error = AXUIElementCopyMultipleAttributeValues(card,
+                [kAXPositionAttribute, kAXSizeAttribute] as CFArray, [], &values)
+            if error == .invalidUIElement { return (nil, .detached) }
+            guard error == .success, let values, let bounds = ComposerPlacement.geometry(from: values as [CFTypeRef])
+            else { return (nil, .unavailable) }
+            return (nil, bounds == cardWatch.bounds ? .stationary : .moved)
+        }
+        guard let ring = cachedIndicator else { return (nil, .unavailable) }
+        if ring.kind == .modelButton && ProcessInfo.processInfo.systemUptime >= nextModelScanAt {
             return (nil, .revalidate)
         }
         var value: CFTypeRef?
@@ -978,7 +1032,11 @@ final class ComposerLocator {
     private var lastAlignedOverlay: CGRect?
     private var lastAlignedComposer: AXUIElement?
 
-    init() {
+    private let resolveWindow: (pid_t, CGRect) -> CGRect?
+    private var screenWindowFrame: CGRect?
+
+    init(resolveWindow: @escaping (pid_t, CGRect) -> CGRect?) {
+        self.resolveWindow = resolveWindow
         // The SDK defines this as the default for AX messaging in this process;
         // it does not change the target app or other accessibility clients.
         let error = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), ComposerPlacement.accessibilityReadTimeout)
@@ -1002,6 +1060,10 @@ final class ComposerLocator {
     var canWatchMissingAnchor: Bool {
         canRetryMissingControlsSoon && passRejection == .anchorMissing && cachedEditor != nil
     }
+    var canWatchMissingEditor: Bool {
+        validatedMainWindow && canRetryMissingControlsSoon && passRejection == .editorMissing &&
+            cachedEditor == nil && !hasSecondaryPane && !observedSidebarHit && openMenus.isEmpty
+    }
     var searchInProgress: Bool { search != nil && !sidebarCoverage.hidden }
     var placementRejection: PlacementRejection? { sidebarCoverage.hidden ? .sidebarCovered : passRejection }
 
@@ -1010,7 +1072,9 @@ final class ComposerLocator {
         let anchor = cachedIndicator.map { $0.kind == .nativeRing ? "native-ring" : "model-button" } ?? "none"
         let freshAnchor = cachedIndicator.map { $0.readAt >= startedAt } ?? false
         let reason = placementRejection.map { " reason=\($0.rawValue)" } ?? ""
-        let question = questionTrace.map { " question=\($0)" } ?? ""
+        var question = questionTrace.map { " question=\($0)" } ?? ""
+        if questionMotionDetected { question += " card_motion=true" }
+        if questionEditorFound { question += " card_editor_found=true" }
         let clearance = gapTrace.map { trace in
             let probe = trace.menuProbe.map { " menu_probe=\($0)" } ?? ""
             return " gap_points=\(trace.points) gap_hits=\(trace.hits) menu_candidates=\(openMenus.count) menu_bounds=\(menuFrames?.count ?? 0)\(probe)"
@@ -1022,7 +1086,9 @@ final class ComposerLocator {
     // existing sidebar guard and learned routes, but discard stale handles
     // and last-frame hints before reading the current window.
     func invalidateLastPlacement() {
+        cardWatch = nil
         cachedWindow = nil
+        validatedMainWindow = false
         cachedWindowFromMain = false
         cachedEditor = nil
         cachedIndicator = nil
@@ -1032,6 +1098,7 @@ final class ComposerLocator {
         blockingInputCache = []
         alternativeSurface = nil
         cachedQuestionControls = nil
+        questionPath = nil
         alignment = .init()
         lastWindowFrame = nil
         lastAlignedWindow = nil
@@ -1043,14 +1110,79 @@ final class ComposerLocator {
         search = nil
     }
 
+    // A fast but inconclusive read during reflow may get one new pass. Share
+    // the existing budget across causes and never present the first frame.
+    func locateForPresentation(pid: pid_t, sizes: [CGSize], checkKnownWindow: Bool = false,
+                               trigger: String = "request", openMenus: [AXUIElement] = [],
+                               collectClearance: Bool = false, windowGeometryNotified: Bool = false,
+                               onShrink: ((CGRect) -> Void)? = nil) -> Location {
+        let start = ProcessInfo.processInfo.systemUptime
+        // A moving pair can be verified locally, without starting another
+        // window lookup or scanning the document. Never extend recovery.
+        let mayRebind = trigger != "recovery" && trigger != "anchor-watch"
+        resizeDeadline = mayRebind ? start + 0.016 : nil
+        questionRebindDeadline = mayRebind ? start + 0.060 : nil
+        // An AX rectangle cannot invalidate a screen-space panel if the
+        // previous successful pass required a WindowServer translation.
+        if validatedMainWindow, let host = screenWindowFrame, host == lastWindowFrame {
+            shrinkHandler = onShrink
+        }
+        defer { resizeDeadline = nil; shrinkHandler = nil }
+        let previousCard = cardWatch
+        let previousWindow = lastWindowFrame
+        // A layout event may bypass the lightweight probe. Compare only
+        // sizes, only for scheduling, after deciding whether to recheck.
+        defer {
+            if questionHitUnconfirmed, let previousCard, let currentComposer,
+               previousCard.bounds.size != currentComposer.bounds.size {
+                questionMotionDetected = true
+            }
+        }
+        let result = locate(pid: pid, sizes: sizes, checkKnownWindow: checkKnownWindow,
+                            trigger: trigger, openMenus: openMenus, collectClearance: collectClearance, windowGeometryNotified: windowGeometryNotified)
+        resizeDeadline = nil
+        questionRebindDeadline = nil
+        guard !questionMotionDetected, let recheck = presentationRecheck,
+              canRetryMissingControlsSoon, !observedSidebarHit, openMenus.isEmpty else { return result }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        // A measured size change invalidates a different sample each time.
+        // Only fast first passes may rebind once. An unresolved host without
+        // a confirmed resize still uses the original shared throttle.
+        let changedDuringRead = recheck == .changedWindow && elapsed < 0.016
+        guard changedDuringRead || (start >= nextPresentationCheck && elapsed < 0.030) else { return result }
+        switch (recheck, result) {
+        case (.ringMoved, .indicatorUnavailable): break
+        case (.resizing, .indicatorUnavailable), (.window, .indicatorUnavailable), (.changedWindow, .indicatorUnavailable),
+             (.question, .indicatorUnavailable), (.model, .modelVisibilityUnconfirmed),
+             (.missingModelHit, .indicatorUnavailable):
+            guard validatedMainWindow, trigger != "recovery", trigger != "anchor-watch" else { return result }
+        default: return result
+        }
+        if !changedDuringRead { nextPresentationCheck = start + 0.2 }
+        let refreshed = locate(pid: pid, sizes: sizes, trigger: trigger, openMenus: openMenus,
+                               collectClearance: collectClearance, windowGeometryNotified: windowGeometryNotified)
+        // A failed first pass clears the watch. The old width may only arm
+        // bounded tracking, never supply any part of the returned frame.
+        if case .aligned = refreshed, let previousCard, let cardWatch, previousWindow == lastWindowFrame {
+            composerResizedHorizontally = abs(cardWatch.bounds.width - previousCard.bounds.width) >= 8
+        }
+        return refreshed
+    }
+
     func locate(pid: pid_t, sizes: [CGSize], checkKnownWindow: Bool = false, trigger: String = "request",
-                openMenus: [AXUIElement] = [], collectClearance: Bool = false) -> Location {
+                openMenus: [AXUIElement] = [], collectClearance: Bool = false, windowGeometryNotified: Bool = false) -> Location {
+        presentationRecheck = nil
+        completedEditorScan = nil
         passRejection = nil
+        screenWindowFrame = nil
         gapTrace = collectClearance ? (0, 0, nil) : nil
         observedSidebarHit = false
         self.openMenus = openMenus
         menuFrames = nil
         questionTrace = nil
+        questionEditorFound = false
+        questionMotionDetected = false
+        questionHitUnconfirmed = false
         metadataPass.reset()
         scopePass.reset()
         containerPass.reset()
@@ -1087,6 +1219,7 @@ final class ComposerLocator {
             lastWindowFrame = nil
             alignment = .init()
             cachedQuestionControls = nil
+            questionPath = nil
             sidebarCoverage.mainIsVisible()
             routes.reset()
             capturedRouteOrigin = nil
@@ -1102,31 +1235,75 @@ final class ComposerLocator {
         if currentSizes != sizes { lastPlacedWidth = nil }
         currentSizes = sizes
         quotaActivity = false
-        mayDeferRetainedMovement = false
         composerResizedHorizontally = false
         let startedAt = ProcessInfo.processInfo.systemUptime
         passPhaseStarted = startedAt
         defer { recordPass(startedAt: startedAt) }
-        let location = locateCurrent(pid: pid, sizes: sizes, checkKnownWindow: checkKnownWindow)
-        if case .aligned = location, passPlacementValidated {
+        let priorWindow = lastWindowFrame
+        let previousCard = cardWatch
+        cardWatch = nil
+        let location = locateCurrent(pid: pid, sizes: sizes, checkKnownWindow: checkKnownWindow, trigger: trigger)
+        if case .aligned(let bar) = location, passPlacementValidated {
+            // All controls, hit tests and recovery hints are in AX space. The
+            // complete AX tree can be internally consistent and still displaced.
+            // Resolve only the current successful pass, never a stationary probe.
+            guard let window = lastWindowFrame else { return .windowUnavailable }
+            let host = resolveWindow(pid, window)
+            // A move can change only the origin, including between displays.
+            // Compare both dimensions and origin before committing either pass.
+            let checkGeometry = windowGeometryNotified || (priorWindow != nil && priorWindow != window)
+            let live = checkGeometry && (host != nil || windowGeometryNotified || resizeDeadline != nil)
+                ? cachedWindow.flatMap { frame($0) } : window
+            guard let host, live == window, !readPass.interrupted else {
+                passPlacementValidated = false
+                if let live, live.size != window.size, live.origin == window.origin,
+                   validatedMainWindow, cachedWindowFromMain, !readPass.interrupted {
+                    if live.width < window.width || live.height < window.height {
+                        shrinkHandler?(live)
+                        // Suppress a duplicate callback, not a further shrink.
+                        if let notify = shrinkHandler {
+                            shrinkHandler = { if $0 != live { notify($0) } }
+                        }
+                    }
+                    presentationRecheck = .changedWindow
+                } else if cachedIndicator?.kind == .nativeRing { presentationRecheck = .window }
+                log.notice("Placement window: state=unconfirmed")
+                return sidebarCoverage.hidden ? .mainIndicatorUnavailable : .indicatorUnavailable
+            }
+            // During a display handoff AX and WindowServer may publish
+            // different screens in either order. A size match alone cannot
+            // tell which one is current. Wait for a fresh, coherent pass.
+            guard host.intersects(window) else {
+                passPlacementValidated = false
+                log.notice("Placement window: state=unconfirmed")
+                return sidebarCoverage.hidden ? .mainIndicatorUnavailable : .indicatorUnavailable
+            }
+            let dx = host.minX - window.minX
+            let dy = host.minY - window.minY
+            let target = bar.offsetBy(dx: dx, dy: dy)
+            guard host.contains(target) else {
+                passPlacementValidated = false
+                log.notice("Placement window: state=unconfirmed")
+                return .indicatorUnavailable
+            }
+            if dx != 0 || dy != 0 {
+                log.notice("Placement window: state=translated dx=\(dx.rounded()) dy=\(dy.rounded())")
+            }
+            screenWindowFrame = host
+            if let previousCard, let cardWatch, priorWindow == window {
+                composerResizedHorizontally = abs(cardWatch.bounds.width - previousCard.bounds.width) >= 8
+            }
+            validatedMainWindow = cachedWindowFromMain
             sidebarCoverage.mainIsVisible()
-        } else {
-            if case .retainingAlignment(let rect) = location, !sidebarCoverage.hidden,
-               !readPass.interrupted, hasSecondaryPane || cachedEditor == nil,
-               let hit = hitTest(AXUIElementCreateApplication(pid), at: CGPoint(x: rect.midX, y: rect.midY)),
-               isInSidebar(hit) {
-                noteCovered("retained-position")
-            }
-            if sidebarCoverage.hidden {
-                return location.whileSidebarCovered(readInterrupted: readPass.interrupted)
-            }
+            return .aligned(target)
+        } else if sidebarCoverage.hidden {
+            return location.whileSidebarCovered(readInterrupted: readPass.interrupted)
         }
         guard readPass.interrupted, !passPlacementValidated else { return location }
         // A partial read cannot establish the current chat's anchor. In
         // particular, do not project the last chat's ring onto this editor.
         search = nil
         quotaActivity = false
-        mayDeferRetainedMovement = false
         if recoveryStartedAt == nil { recoveryStartedAt = startedAt }
         noteRejection(.axInterrupted)
         return .indicatorUnavailable
@@ -1169,10 +1346,10 @@ final class ComposerLocator {
            geometry: { self.frame(window) })
     }
 
-    private func locateCurrent(pid: pid_t, sizes: [CGSize], checkKnownWindow: Bool) -> Location {
+    private func locateCurrent(pid: pid_t, sizes: [CGSize], checkKnownWindow: Bool, trigger: String) -> Location {
         let startedAt = ProcessInfo.processInfo.systemUptime
         var recoverySource = "cache"
-        guard let size = sizes.first else { return .windowUnavailable }
+        guard !sizes.isEmpty else { return .windowUnavailable }
         let app = AXUIElementCreateApplication(pid)
         // A popup may temporarily own keyboard focus during a chat switch.
         // Its focused window is not the native main chat window.
@@ -1195,6 +1372,7 @@ final class ComposerLocator {
             let sameBounds = lastWindowFrame == windowFrame
             log.notice("Window anchor rebound: retained=\(sameBounds), main=\(mainWindow != nil), width=\(Int(windowFrame.width)), height=\(Int(windowFrame.height))")
             cachedWindow = window
+            validatedMainWindow = false
             cachedIndicator = nil
             cachedMainComposer = nil
             cachedEditor = nil
@@ -1203,6 +1381,7 @@ final class ComposerLocator {
             cachedDivider = nil
             blockingInputCache = []
             cachedQuestionControls = nil
+            questionPath = nil
             hasSecondaryPane = false
             hasMainEditor = false
             if !sameBounds { alignment = .init(); alternativeSurface = nil }
@@ -1210,6 +1389,11 @@ final class ComposerLocator {
             recoveryStartedAt = nil
         }
         cachedWindowFromMain = mainWindow != nil
+        if validatedMainWindow, cachedWindowFromMain, let previous = lastWindowFrame,
+           previous.origin == windowFrame.origin,
+           windowFrame.width < previous.width || windowFrame.height < previous.height {
+            shrinkHandler?(windowFrame)
+        }
         lastWindowFrame = windowFrame
         beginPhase("anchors")
         passReadContext = "anchor-rebind"
@@ -1261,8 +1445,28 @@ final class ComposerLocator {
            !ComposerPlacement.matchesComposer(indicator: indicator.frame, editor: editor.frame) {
             cachedEditor = nil
         }
+        if cachedEditor == nil, cachedIndicator == nil, mainWindow != nil, validatedMainWindow,
+           attachmentMode == "question-card-without-footer", !readPass.interrupted {
+            beginPhase("question-editor")
+            cachedEditor = recoverQuestionEditor(in: window, windowFrame: windowFrame)
+            questionEditorFound = cachedEditor != nil
+        }
         if cachedIndicator == nil || cachedIndicator?.kind == .modelButton {
             recoverFooter(in: windowFrame)
+        }
+        // During tracking the known card can be revalidated locally. Give
+        // a restored native footer first refusal, and fall back to discovery
+        // if any of the live controls have changed identity or ownership.
+        if cachedIndicator == nil, mainWindow != nil, validatedMainWindow,
+           let editor = cachedEditor, let controls = cachedQuestionControls,
+           ["position-watch", "probe32", "reflow-watch", "ax", "recovery"].contains(trigger) {
+            beginPhase("question-card")
+            let sampledAt = ProcessInfo.processInfo.systemUptime
+            if let question = validateQuestionCard(controls, editor: editor, window: windowFrame) {
+                return placeQuestion(question, editor: editor, window: window, windowFrame: windowFrame,
+                    app: app, pid: pid, sizes: sizes, startedAt: startedAt, sampledAt: sampledAt,
+                    known: true, mayRecheck: trigger != "recovery")
+            }
         }
         if cachedEditor == nil || cachedIndicator == nil {
             if recoveryStartedAt == nil { recoveryStartedAt = startedAt }
@@ -1302,7 +1506,6 @@ final class ComposerLocator {
             if cachedIndicator == nil { recoverFooter(in: windowFrame) }
             if cachedIndicator != nil { recoverySource = "editor-hit" }
         }
-        var indicatorFrame = cachedIndicator?.frame
         if cachedIndicator == nil, let editor = cachedEditor,
            let previous = alignment.indicatorFrame(in: windowFrame, composer: editor.frame) {
             beginPhase("hit-recovery")
@@ -1313,7 +1516,6 @@ final class ComposerLocator {
                     if let indicator = contextIndicator(node, role: attribute(node, kAXRoleAttribute) as? String,
                                                         pane: .main, windowFrame: windowFrame) {
                         cachedIndicator = indicator
-                        indicatorFrame = indicator.frame
                         search = nil
                         recoverySource = "previous-position"
                         break
@@ -1328,73 +1530,28 @@ final class ComposerLocator {
             hasSecondaryPane = result.hasSecondaryPane
             if let indicator = result.indicator {
                 cachedIndicator = indicator
-                indicatorFrame = indicator.frame
                 recoverySource = "primary-pair"
             }
         }
 
         if cachedIndicator == nil, cachedEditor != nil {
             recoverFooter(in: windowFrame)
-            indicatorFrame = cachedIndicator?.frame
         }
         guard !readPass.interrupted else { return .indicatorUnavailable }
-        guard let indicatorFrame, let editor = cachedEditor else {
+        guard let anchor = cachedIndicator, let editor = cachedEditor else {
             if mainWindow != nil, let editor = cachedEditor {
                 beginPhase("question-card")
+                let sampledAt = ProcessInfo.processInfo.systemUptime
                 let revalidated = cachedQuestionControls.flatMap {
                     validateQuestionCard($0, editor: editor, window: windowFrame)
                 }
                 let question = revalidated ?? questionCard(around: editor, in: windowFrame)
                 if let question {
-                    var usedSystemHit = false
-                    let visibility = ComposerPlacement.questionVisibility(in: question.actionFrame, application: {
-                        self.questionHit(app, point: $0, card: question.snapshot)
-                    }, system: {
-                        guard !self.readPass.interrupted else { return .unavailable }
-                        usedSystemHit = true
-                        return self.questionHit(AXUIElementCreateSystemWide(), point: $0, card: question.snapshot)
-                    }, stillCurrent: {
-                        guard let current = self.validateQuestionCard(question.controls, editor: editor, window: windowFrame)
-                        else { return false }
-                        return current.actionFrame == question.actionFrame && current.snapshot.bounds == question.snapshot.bounds &&
-                            self.frame(editor.element) == editor.frame
-                    })
-                    switch visibility {
-                    case .visible: break
-                    case .sidebar:
-                        questionTrace = "sidebar"
-                        noteCovered("sidebar-at-question-card")
-                        return .mainIndicatorUnavailable
-                    case .unavailable:
-                        questionTrace = "hit-missing"
-                        return .indicatorUnavailable
-                    case .broadMainGroup, .obstructed:
-                        questionTrace = "hit-mismatch"
-                        return .indicatorUnavailable
-                    }
-                    questionTrace = "clearance"
-                    currentComposer = question.snapshot
-                    blockingInputs = [editor.element]
-                    gapBlockRects = [editor.frame]
-                    if let alternative = alternativePlacement(app: app, pid: pid, windowFrame: windowFrame,
-                        editor: editor, sizes: sizes, allowRetainedPosition: false), !readPass.interrupted {
-                        passPlacementValidated = true
-                        questionTrace = usedSystemHit ? "confirmed-system" :
-                            (revalidated == nil ? "confirmed-discovered" : "confirmed-live")
-                        cachedQuestionControls = question.controls
-                        alternativeSurface = alternative.surface
-                        blockingInputCache = blockingInputs
-                        lastPlacedWidth = alternative.frame.width
-                        search = nil
-                        recoveryStartedAt = nil
-                        if attachmentMode != "question-card-without-footer" {
-                            attachmentMode = "question-card-without-footer"
-                            log.notice("Overlay attachment: question-card-without-footer")
-                        }
-                        return .aligned(alternative.frame)
-                    }
+                    return placeQuestion(question, editor: editor, window: window, windowFrame: windowFrame,
+                        app: app, pid: pid, sizes: sizes, startedAt: startedAt, sampledAt: sampledAt,
+                        known: revalidated != nil, mayRecheck: trigger != "recovery" && trigger != "anchor-watch")
                 } else {
-                    questionTrace = "controls-missing"
+                    if questionTrace == nil { questionTrace = "controls-missing" }
                     if !readPass.interrupted { cachedQuestionControls = nil }
                 }
             }
@@ -1402,14 +1559,142 @@ final class ComposerLocator {
             return hasSecondaryPane ? .mainIndicatorUnavailable : .indicatorUnavailable
         }
         cachedQuestionControls = nil
+        questionPath = nil
+        return placePair(anchor, editor, window: window, windowFrame: windowFrame,
+                         app: app, pid: pid, sizes: sizes, recoverySource: recoverySource)
+    }
+
+    private func placeQuestion(_ question: Question, editor: Editor, window: AXUIElement, windowFrame: CGRect,
+                               app: AXUIElement, pid: pid_t, sizes: [CGSize], startedAt: TimeInterval,
+                               sampledAt: TimeInterval, known: Bool, mayRecheck: Bool) -> Location {
+        questionHitUnconfirmed = false
+        currentComposer = question.snapshot
+        var retriedAncestor = false
+        var usedSystemHit = false
+        var applicationHit: ComposerPlacement.ModelHit = .unavailable
+        let visibility = ComposerPlacement.questionVisibility(in: question.actionFrame, application: {
+            applicationHit = self.questionHit(app, point: $0, card: question.snapshot)
+            return applicationHit
+        }, system: {
+            guard !self.readPass.interrupted,
+                  !retriedAncestor || ProcessInfo.processInfo.systemUptime - startedAt < 0.060
+            else { return .unavailable }
+            usedSystemHit = true
+            return self.questionHit(AXUIElementCreateSystemWide(), point: $0, card: question.snapshot)
+        }, retryAncestor: {
+            retriedAncestor = known && mayRecheck && self.validatedMainWindow && self.canRetryMissingControlsSoon &&
+                !self.observedSidebarHit && self.openMenus.isEmpty &&
+                ProcessInfo.processInfo.systemUptime - startedAt < 0.060
+            return retriedAncestor
+        }, stillCurrent: {
+            guard let current = self.validateQuestionCard(question.controls, editor: editor, window: windowFrame)
+            else { return false }
+            return current.actionFrame == question.actionFrame && current.skipFrame == question.skipFrame &&
+                current.snapshot.bounds == question.snapshot.bounds &&
+                self.frame(editor.element) == editor.frame
+        })
+        // Only a measured change can invalidate a concrete obstruction.
+        // Rebind once inside this window, without another transcript search,
+        // and never chain a local retry into a second presentation pass.
+        func recheck(requiresMovement: Bool, geometryChanged: Bool = false) -> Location {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard known, validatedMainWindow, canRetryMissingControlsSoon,
+                  !observedSidebarHit, openMenus.isEmpty, passRejection != .menuCovered else { return .indicatorUnavailable }
+            questionHitUnconfirmed = true
+            guard mayRecheck, let deadline = questionRebindDeadline, now < deadline else { return .indicatorUnavailable }
+            let moved = geometryChanged || frame(question.controls.submit).map {
+                $0 != question.actionFrame && windowFrame.contains($0)
+            } == true
+            guard moved else {
+                if !requiresMovement && !readPass.interrupted && startedAt >= nextPresentationCheck &&
+                    now - startedAt < 0.030 { presentationRecheck = .question }
+                return .indicatorUnavailable
+            }
+            metadataPass.reset()
+            scopePass.reset()
+            containerPass.reset()
+            let resampledAt = ProcessInfo.processInfo.systemUptime
+            guard resampledAt < deadline, frame(window) == windowFrame,
+                  let fresh = makeEditor(editor.element, pane: editor.pane, windowFrame: windowFrame),
+                  let live = validateQuestionCard(question.controls, editor: fresh, window: windowFrame),
+                  !readPass.interrupted, ProcessInfo.processInfo.systemUptime < deadline,
+                  live.snapshot.bounds != question.snapshot.bounds || live.actionFrame != question.actionFrame ||
+                    live.skipFrame != question.skipFrame || fresh.frame != editor.frame else { return .indicatorUnavailable }
+            questionMotionDetected = true
+            cachedEditor = fresh
+            passRejection = nil
+            gapBlocks.removeAll(keepingCapacity: true)
+            return placeQuestion(live, editor: fresh, window: window, windowFrame: windowFrame,
+                app: app, pid: pid, sizes: sizes, startedAt: startedAt, sampledAt: resampledAt,
+                known: true, mayRecheck: false)
+        }
+        switch visibility {
+        case .visible: break
+        case .sidebar:
+            questionTrace = "sidebar"
+            noteCovered("sidebar-at-question-card")
+            return .mainIndicatorUnavailable
+        case .unavailable:
+            questionTrace = "hit-missing"
+            return recheck(requiresMovement: false)
+        case .broadMainGroup, .obstructed:
+            questionTrace = visibility == .broadMainGroup ? "hit-ancestor" : "hit-mismatch"
+            return recheck(requiresMovement: visibility != .broadMainGroup || applicationHit != .broadMainGroup)
+        }
+        questionTrace = "clearance"
+        blockingInputs = [editor.element]
+        gapBlockRects = [editor.frame]
+        if let alternative = alternativePlacement(app: app, pid: pid, windowFrame: windowFrame,
+            editor: editor, sizes: sizes, allowRetainedPosition: false), !readPass.interrupted {
+            // Learn the short editor path first, once on discovery. Only
+            // commit it after the final live geometry check succeeds.
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.012
+            let discoveredPath = known ? nil : QuestionPath(
+                editor: path(to: editor.element, from: question.controls.card, deadline: deadline),
+                card: path(to: question.controls.card, from: window, deadline: deadline))
+            guard frame(question.controls.card) == question.snapshot.bounds,
+                  frame(question.controls.skip) == question.skipFrame,
+                  frame(question.controls.submit) == question.actionFrame,
+                  frame(editor.element) == editor.frame, !readPass.interrupted else {
+                noteRejection(.pairMismatch)
+                if !known { presentationRecheck = .question }
+                return recheck(requiresMovement: true, geometryChanged: true)
+            }
+            cardWatch = (question.snapshot.bounds, sampledAt)
+            passPlacementValidated = true
+            questionTrace = usedSystemHit ? "confirmed-system" :
+                (known ? "confirmed-live" : "confirmed-discovered")
+            if let discoveredPath { questionPath = discoveredPath }
+            cachedQuestionControls = question.controls
+            alternativeSurface = alternative.surface
+            blockingInputCache = blockingInputs
+            lastPlacedWidth = alternative.frame.width
+            search = nil
+            recoveryStartedAt = nil
+            if attachmentMode != "question-card-without-footer" {
+                attachmentMode = "question-card-without-footer"
+                log.notice("Overlay attachment: question-card-without-footer")
+            }
+            return .aligned(alternative.frame)
+        }
+        if !sidebarCoverage.hidden && passRejection != .menuCovered && !readPass.interrupted {
+            noteRejection(.anchorMissing)
+        }
+        return hasSecondaryPane ? .mainIndicatorUnavailable : .indicatorUnavailable
+    }
+
+    private func placePair(_ anchor: Indicator, _ editor: Editor, window: AXUIElement, windowFrame: CGRect,
+                           app: AXUIElement, pid: pid_t, sizes: [CGSize], recoverySource: String) -> Location {
+        let indicatorFrame = anchor.frame
         guard ComposerPlacement.matchesComposer(indicator: indicatorFrame, editor: editor.frame) else {
+            log.notice(ComposerPlacement.driftDiagnostic("pair-mismatch", editor: editor.frame, anchor: indicatorFrame))
             noteRejection(.pairMismatch)
             cachedIndicator = nil
             cachedEditor = nil
             return .mainIndicatorUnavailable
         }
-        let isModelAnchor = cachedIndicator?.kind == .modelButton
-        if isModelAnchor, let anchor = cachedIndicator {
+        let isModelAnchor = anchor.kind == .modelButton
+        if isModelAnchor {
             // A hidden main footer can remain in AX when the side chat covers it.
             switch modelHit(app: app, anchor: anchor, editor: editor, window: windowFrame) {
             case .visible: break
@@ -1427,11 +1712,13 @@ final class ComposerLocator {
                 return .modelVisibilityUnconfirmed
             }
         }
-        if !isModelAnchor, let label = cachedIndicator?.label {
-            quotaActivity = lastContextLabel.map { $0 != label } ?? false
+        if !isModelAnchor {
+            let label = anchor.label
+            quotaActivity = quotaActivity || (lastContextLabel.map { $0 != label } ?? false)
             lastContextLabel = label
         }
         beginPhase("clearance")
+        ringBlockedGap = false
         gapBlocks = []
         gapBlockRects = []
         blockingInputs = []
@@ -1469,6 +1756,9 @@ final class ComposerLocator {
         }
         guard !readPass.interrupted else { return .indicatorUnavailable }
         if passRejection == .menuCovered { return .obstructed }
+        // During a shrink, the native ring itself can move over the slot
+        // being tested. Other controls, menus and sidebars remain blockers.
+        if proposed == nil, ringBlockedGap, let result = recheckResize() { return result }
         guard let proposed else {
             if isModelAnchor { fallbackReport("clearance", "reason=no-free-space blocks=\(gapBlocks.joined(separator: ";"))") }
             let summary = gapBlocks.joined(separator: "; ")
@@ -1476,17 +1766,75 @@ final class ComposerLocator {
                 lastGapSummary = summary
                 log.notice("Overlay gap rejected: \(summary)")
             }
+            // The previous slot can identify a covering menu or sidebar. Even
+            // when clear, it is not an alternative to the live anchor's slot.
             if !isModelAnchor, (blockingInputs.isEmpty || alternativeSurface != nil),
                !alignment.obstructionIsPersistent(at: ProcessInfo.processInfo.systemUptime,
                     grace: alternativeSurface == nil ? 0.4 : 2),
-               let retained = retainedFrame(in: windowFrame, size: size, composer: editor.frame),
-               ComposerPlacement.avoidsInputs(retained, inputs: gapBlockRects),
-               gapIsClear(app: app, pid: pid, frame: retained,
-                          checking: alternativeSurface == nil ? .retained : .content) {
-                return .retainingAlignment(retained)
+               let previous = lastAlignedOverlay, lastAlignedWindow == windowFrame,
+               ComposerPlacement.avoidsInputs(previous, inputs: gapBlockRects) {
+                if alternativeSurface == nil,
+                   abs(previous.maxX + 8 - indicatorFrame.minX) > 1 || abs(previous.midY - indicatorFrame.midY) > 1 {
+                    log.notice(ComposerPlacement.driftDiagnostic("retained-mismatch", editor: editor.frame,
+                        anchor: indicatorFrame, bar: previous))
+                }
+                _ = gapIsClear(app: app, pid: pid, frame: previous, checking: .retained)
             }
             if !readPass.interrupted, !sidebarCoverage.hidden, passRejection != .menuCovered { noteRejection(.noFreeGap) }
             return .obstructed
+        }
+        // A reflow during clearance invalidates all hit points. Check the live
+        // anchor at the end of a full lookup, never in the periodic position probe.
+        // AX can publish the resized editor before updating either footer
+        // control. A stationary ring alone does not validate the original row.
+        let liveEditor = frame(editor.element)
+        let liveAnchor = readPass.interrupted ? nil : frame(anchor.element)
+        guard !readPass.interrupted else { return .indicatorUnavailable }
+        func recheckResize() -> Location? {
+            guard let deadline = resizeDeadline, ProcessInfo.processInfo.systemUptime < deadline,
+                  validatedMainWindow, canRetryMissingControlsSoon, !observedSidebarHit, openMenus.isEmpty,
+                  !isModelAnchor, attachmentMode == "native-ring", blockingInputs.isEmpty,
+                  alternative == nil, let container = currentComposer?.element else { return nil }
+            resizeDeadline = nil
+            // Do not carry ownership, geometry or hit-test answers across the reflow.
+            metadataPass.reset()
+            scopePass.reset()
+            containerPass.reset()
+            guard let freshEditor = makeEditor(editor.element, pane: editor.pane, windowFrame: windowFrame),
+                  freshEditor.frame != editor.frame,
+                  let freshRing = contextIndicator(anchor.element, role: attribute(anchor.element, kAXRoleAttribute) as? String,
+                                                   pane: anchor.pane, windowFrame: windowFrame),
+                  freshRing.frame != indicatorFrame,
+                  ComposerPlacement.matchesComposer(indicator: freshRing.frame, editor: freshEditor.frame),
+                  isDescendant(freshEditor.element, of: container), isDescendant(freshRing.element, of: container),
+                  !readPass.interrupted, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            cachedEditor = freshEditor
+            cachedIndicator = freshRing
+            return placePair(freshRing, freshEditor, window: window, windowFrame: windowFrame,
+                             app: app, pid: pid, sizes: sizes, recoverySource: recoverySource)
+        }
+        guard liveEditor == editor.frame, liveAnchor == indicatorFrame else {
+            let missing = liveEditor == nil || liveAnchor == nil
+            if !missing, liveEditor != editor.frame, liveAnchor != indicatorFrame,
+               let result = recheckResize() { return result }
+            let reason: String
+            if missing { reason = "recheck-missing" }
+            else if liveAnchor == indicatorFrame { reason = "editor-moved" }
+            else { reason = isModelAnchor ? "model-moved" : "ring-moved" }
+            log.notice(ComposerPlacement.driftDiagnostic(reason, editor: liveEditor ?? editor.frame,
+                anchor: indicatorFrame, live: liveAnchor, bar: proposed))
+            noteRejection(missing ? .anchorMissing : .pairMismatch)
+            if !missing && !isModelAnchor && liveAnchor != indicatorFrame {
+                presentationRecheck = liveEditor == editor.frame ? .ringMoved : .resizing
+            }
+            // The next pass rechecks role, ownership and both frames before
+            // use. Losing both handles here could force an unbounded tree scan.
+            if missing || isModelAnchor || liveAnchor == indicatorFrame || liveEditor == editor.frame {
+                cachedIndicator = nil
+                if liveEditor != editor.frame { cachedEditor = nil }
+            }
+            search = nil
+            return .indicatorUnavailable
         }
         passPlacementValidated = true
         if let previous = lastAlignedContentBounds, let current = currentComposer?.bounds,
@@ -1507,6 +1855,10 @@ final class ComposerLocator {
                          overlay: alternative?.frame, surface: alternative?.bounds)
         let mode = alternative == nil ? (isModelAnchor ? "model-button" : "native-ring") : "question-card"
         if attachmentMode != mode {
+            // A native ring may reappear underneath the fallback without
+            // moving the model button. Use the first scheduled position watch
+            // for a full check, then keep the normal model scan interval.
+            if mode == "model-button" { nextModelScanAt = 0 }
             attachmentMode = mode
             log.notice("Overlay attachment: \(mode), frame=\(String(describing: proposed))")
             if let alternative {
@@ -1538,15 +1890,6 @@ final class ComposerLocator {
 
     private func retainedFrame(in window: CGRect, size: CGSize, composer: CGRect? = nil) -> CGRect? {
         let content = currentComposer?.bounds ?? cachedMainComposer.flatMap { frame($0) }
-        // When a side chat closes, model labels expand and the ring's offset
-        // from the editor changes. A provisional extrapolation can overshoot.
-        // Keep the old, still-in-bounds placement briefly; actual ring frames
-        // always bypass this hold, as do physical window moves and card mode.
-        if alternativeSurface == nil, window == lastAlignedWindow,
-           let content, let previous = lastAlignedContentBounds, let held = lastAlignedOverlay,
-           content.width > previous.width + 1, content.contains(held) {
-            mayDeferRetainedMovement = true
-        }
         let surface = alternativeSurface.flatMap { element in
             currentComposer.flatMap { CFEqual($0.element, element) ? $0.bounds : nil } ?? frame(element)
         }
@@ -1583,25 +1926,83 @@ final class ComposerLocator {
         return nil
     }
 
+    // A compact layout may replace the unfocused editor or the whole card.
+    // Look inside the live main card before walking an unrelated transcript.
+    // A route alone never establishes an editor, an action or visibility.
+    private func recoverQuestionEditor(in window: AXUIElement, windowFrame: CGRect) -> Editor? {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.016
+        func allowed(_ node: AXUIElement) -> Bool {
+            !readPass.interrupted && ProcessInfo.processInfo.systemUptime < deadline &&
+                paneOf(node) != .secondary && attribute(node, "AXHidden") as? Bool != true
+        }
+        func resolve(_ path: ComposerPlacement.TreePath?, from root: AXUIElement) -> AXUIElement? {
+            path?.resolve(from: root, children: {
+                self.attribute($0, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            }, isAllowed: allowed)
+        }
+        let root = alternativeSurface.flatMap { belongsToMainWindow($0) ? $0 : nil }
+            ?? resolve(questionPath?.card, from: window)
+        guard let card = root, allowed(card), belongsToMainWindow(card),
+              attribute(card, kAXRoleAttribute) as? String != kAXWindowRole,
+              let bounds = frame(card), windowFrame.contains(bounds), bounds.height <= 420 else { return nil }
+        func fits(_ editor: Editor) -> Bool {
+            bounds.contains(editor.frame) && bounds.height > editor.frame.height + 24 &&
+                isDescendant(editor.element, of: card) && !readPass.interrupted
+        }
+        if let node = resolve(questionPath?.editor, from: card),
+           let editor = makeEditor(node, pane: .unmarked, windowFrame: windowFrame), fits(editor) {
+            return editor
+        }
+        var budget = ComposerPlacement.FooterSearchBudget(remaining: 48, deadline: deadline)
+        let controls = findControlsInComposer(card, windowFrame: windowFrame, budget: &budget)
+        guard controls.complete, let editor = controls.editor, fits(editor) else { return nil }
+        return editor
+    }
+
     // Recognize the current request form from its two adjacent fixed actions.
     // Restrict discovery to small ancestors of the live editor and their
     // footer bands. Do not inspect question or answer text.
     private func questionCard(around editor: Editor, in window: CGRect)
-        -> (snapshot: ComposerSnapshot, actionFrame: CGRect, controls: QuestionControls)? {
+        -> Question? {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.06
         var ancestor = element(attribute(editor.element, kAXParentAttribute))
         var visited = Set<ElementKey>()
         var dismiss: [(AXUIElement, CGRect)] = []
         var submit: [(AXUIElement, CGRect)] = []
-        for _ in 0..<6 {
+        var answerFields: [(AXUIElement, CGRect)] = []
+        var inspectedFooter = false
+        var missing = "container-missing"
+        defer {
+            if readPass.interrupted || visited.count >= 64 || ProcessInfo.processInfo.systemUptime >= deadline {
+                questionTrace = "scan-limited"
+            } else if !inspectedFooter { questionTrace = missing }
+            else if dismiss.isEmpty && submit.isEmpty { questionTrace = "footer-empty" }
+            else if dismiss.isEmpty || submit.isEmpty { questionTrace = "footer-partial" }
+            else { questionTrace = "actions-unverified" }
+        }
+        // A text area can be wrapped in multiple editor-sized AX groups.
+        // Keep the same time and node limits, and never scan a window-sized
+        // document or a different pane as a substitute for the card.
+        for depth in 0..<10 {
             guard !readPass.interrupted, ProcessInfo.processInfo.systemUptime < deadline,
                   let card = ancestor, attribute(card, kAXRoleAttribute) as? String != kAXWindowRole,
                   paneOf(card) != .secondary else { break }
             ancestor = element(attribute(card, kAXParentAttribute))
-            guard let bounds = frame(card), window.contains(bounds), bounds.contains(editor.frame),
-                  bounds.height > editor.frame.height + 24, bounds.height <= 420 else { continue }
-            let footer = CGRect(x: bounds.minX, y: max(editor.frame.minY, bounds.maxY - 80),
-                                width: bounds.width, height: min(80, bounds.maxY - editor.frame.minY))
+            if depth == 9 && ancestor != nil { missing = "container-depth" }
+            guard let bounds = frame(card), window.contains(bounds), bounds.contains(editor.frame) else {
+                if missing == "container-missing" { missing = "container-bounds" }
+                continue
+            }
+            guard bounds.height > editor.frame.height + 24, bounds.height <= 420 else {
+                if missing == "container-missing" { missing = "container-height" }
+                continue
+            }
+            inspectedFooter = true
+            // A compact chat editor may sit below a separate answer row.
+            // Keep discovery within the same 80 pt footer. Actions above
+            // the chat editor require their own verified sibling text area.
+            let footer = CGRect(x: bounds.minX, y: max(bounds.minY, bounds.maxY - 80),
+                                width: bounds.width, height: min(80, bounds.height))
             var nodes = attribute(card, kAXChildrenAttribute) as? [AXUIElement] ?? []
             while let node = nodes.popLast(), visited.count < 64 {
                 guard !readPass.interrupted, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
@@ -1616,14 +2017,17 @@ final class ComposerLocator {
                     case .submit: submit.append((node, nodeFrame))
                     case nil: break
                     }
+                } else if role == kAXTextAreaRole && bounds.contains(nodeFrame) {
+                    answerFields.append((node, nodeFrame))
                 } else if role == kAXGroupRole || role == "AXRadioGroup" {
                     nodes.append(contentsOf: attribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? [])
                 }
             }
             for (submitButton, submitFrame) in submit {
                 if let (skipButton, _) = dismiss.first(where: { questionActionsShareRow($0.1, submitFrame) }),
-                   let result = validateQuestionCard(QuestionControls(card: card, skip: skipButton, submit: submitButton),
-                                                     editor: editor, window: window) {
+                   let result = validateQuestionCard(QuestionControls(card: card, skip: skipButton, submit: submitButton,
+                       answer: answerFields.first { abs($0.1.midY - submitFrame.midY) <= 8 }?.0),
+                       editor: editor, window: window) {
                     return result
                 }
             }
@@ -1636,7 +2040,8 @@ final class ComposerLocator {
         for key in [kAXTitleAttribute, kAXDescriptionAttribute] {
             switch attribute(button, key) as? String {
             case "Skip", "Dismiss", "跳过", "略過", "忽略": return .skip
-            case "Send", "Send update", "Submit", "Continue", "发送", "傳送", "提交", "繼續", "继续": return .submit
+            case "Send", "Send update", "Submit", "Continue", "Next",
+                 "发送", "傳送", "提交", "繼續", "继续", "下一步", "下一题", "下一題": return .submit
             default: break
             }
         }
@@ -1670,7 +2075,7 @@ final class ComposerLocator {
     // Recheck AX identities and fresh bounds, including during periodic
     // lookups. A cached handle is a search hint, not a previous position.
     private func validateQuestionCard(_ controls: QuestionControls, editor: Editor, window: CGRect)
-        -> (snapshot: ComposerSnapshot, actionFrame: CGRect, controls: QuestionControls)? {
+        -> Question? {
         guard !readPass.interrupted, belongsToMainWindow(controls.card),
               isDescendant(editor.element, of: controls.card), isDescendant(controls.skip, of: controls.card),
               isDescendant(controls.submit, of: controls.card), belongsToMainWindow(controls.skip),
@@ -1680,7 +2085,19 @@ final class ComposerLocator {
               let skip = frame(controls.skip), let submit = frame(controls.submit),
               card.contains(skip), card.contains(submit), questionActionsShareRow(skip, submit),
               !readPass.interrupted else { return nil }
-        return (ComposerSnapshot(element: controls.card, bounds: card), submit, controls)
+        if min(skip.maxY, submit.maxY) <= editor.frame.minY {
+            guard let field = controls.answer, !CFEqual(field, editor.element),
+                  let answer = makeEditor(field, pane: .unmarked, windowFrame: window),
+                  card.contains(answer.frame), answer.frame.maxX <= skip.minX,
+                  abs(answer.frame.midY - submit.midY) <= 8,
+                  let row = element(attribute(field, kAXParentAttribute)),
+                  let left = element(attribute(controls.skip, kAXParentAttribute)),
+                  let right = element(attribute(controls.submit, kAXParentAttribute)),
+                  CFEqual(row, left), CFEqual(row, right), !CFEqual(row, controls.card),
+                  let bounds = frame(row), card.contains(bounds), bounds.maxY <= editor.frame.minY,
+                  editor.frame.minY - bounds.maxY <= 24, !readPass.interrupted else { return nil }
+        }
+        return (ComposerSnapshot(element: controls.card, bounds: card), submit, skip, controls)
     }
 
     private func alternativePlacement(app: AXUIElement, pid: pid_t, windowFrame: CGRect,
@@ -1737,6 +2154,7 @@ final class ComposerLocator {
             if gapIsClear(app: app, pid: pid, frame: candidate, checking: .content) {
                 return (candidate, surface, card)
             }
+            if observedSidebarHit || passRejection == .menuCovered || readPass.interrupted { return nil }
             occupied.append(contentsOf: gapBlockRects)
         }
         return nil
@@ -1745,9 +2163,13 @@ final class ComposerLocator {
     private func modelHit(app: AXUIElement, anchor: Indicator, editor: Editor,
                           window: CGRect) -> ComposerPlacement.ModelHit {
         var probes = 0
-        let result = ComposerPlacement.modelVisibility(in: anchor.frame, sample: { point in
+        var centerDocument: AXUIElement?
+        var result = ComposerPlacement.modelVisibility(in: anchor.frame, sample: { point in
             probes += 1
-            guard let hit = hitTest(app, at: point) else { return .unavailable }
+            guard let hit = hitTest(app, at: point) else {
+                if probes == 1 && !readPass.interrupted { presentationRecheck = .missingModelHit }
+                return .unavailable
+            }
             if isInSidebar(hit) { return .sidebar }
             if (isDescendant(hit, of: anchor.element) && belongsToMainWindow(hit)) ||
                 confirmModelContainerHit(hit, anchor: anchor, editor: editor, window: window) {
@@ -1757,8 +2179,26 @@ final class ComposerLocator {
                   let bounds = frame(hit), bounds.contains(anchor.frame), bounds.contains(editor.frame),
                   bounds.width >= window.width * 0.9, bounds.height >= window.height * 0.75,
                   belongsToMainWindow(hit), !readPass.interrupted else { return .obstructed }
+            if probes == 1 { centerDocument = hit }
             return .broadMainGroup
         }, pairStillCurrent: { currentModelPairLabel(anchor: anchor, editor: editor) != nil })
+        // Only when all three app probes saw the document, ask the system
+        // once. A generic group, even the composer parent, is not enough.
+        if result == .broadMainGroup, !readPass.interrupted {
+            let point = CGPoint(x: anchor.frame.midX, y: anchor.frame.midY)
+            probes += 1
+            var owner: pid_t = 0
+            if let hit = hitTest(AXUIElementCreateSystemWide(), at: point),
+               AXUIElementGetPid(hit, &owner) == .success, owner == lookupPID {
+                if isInSidebar(hit) {
+                    result = .sidebar
+                } else if isDescendant(hit, of: anchor.element), belongsToMainWindow(hit) {
+                    result = currentModelPairLabel(anchor: anchor, editor: editor) != nil ? .visible : .unavailable
+                } else if let centerDocument, CFEqual(hit, centerDocument) {
+                    presentationRecheck = .model
+                }
+            }
+        }
         if !readPass.interrupted, result != .visible || probes > 1 {
             // Diagnostics must not issue extra AX calls. A timeout in the old
             // ancestry dump could turn a completed hit test into an aborted pass.
@@ -1924,11 +2364,13 @@ final class ComposerLocator {
         capturedRouteKind = kind
     }
 
-    private func path(to target: AXUIElement, from root: AXUIElement) -> ComposerPlacement.TreePath? {
+    private func path(to target: AXUIElement, from root: AXUIElement,
+                      deadline: TimeInterval? = nil) -> ComposerPlacement.TreePath? {
         var current = target
         var reversed: [Int] = []
         for _ in 0..<40 {
             if CFEqual(current, root) { return .init(childIndices: reversed.reversed()) }
+            if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
             guard let parent = element(attribute(current, kAXParentAttribute)),
                   let children = attribute(parent, kAXChildrenAttribute) as? [AXUIElement],
                   let index = children.firstIndex(where: { CFEqual($0, current) }) else { return nil }
@@ -2022,7 +2464,7 @@ final class ComposerLocator {
                 beginPhase("footer-fallback")
                 fallbackReport("root", "reason=scanning editor=\(editor.frame) container=\(bounds)")
                 let controls = findControlsInComposer(node, windowFrame: window, allowModel: true, budget: &budget)
-                lastModelScanAt = ProcessInfo.processInfo.systemUptime
+                nextModelScanAt = ProcessInfo.processInfo.systemUptime + 0.6
                 if let foundEditor = controls.editor, CFEqual(foundEditor.element, editor.element),
                    let anchor = controls.indicator {
                     // Re-read the pair after discovery so layout animation cannot
@@ -2265,6 +2707,12 @@ final class ComposerLocator {
         defer { search = scan.pending.isEmpty ? nil : scan }
         let deadline = Date().addingTimeInterval(0.06)
         for _ in 0..<120 {
+            // A model-only footer needs the complete tree pass. A small AX
+            // tree can finish it now, within the SAME node and time budgets.
+            if scan.pending.isEmpty && scan.spatialOnly && cachedEditor == nil && scan.editors.count == 1 &&
+                scan.candidates.isEmpty && !scan.hasSecondaryPane && !readPass.interrupted {
+                scan.beginFullSearch(in: window)
+            }
             guard Date() < deadline, let (current, parentPane) = scan.pending.popLast() else { break }
             scan.visited += 1
             let discovery = scan.spatialOnly ? discoverySample(current) : nil
@@ -2304,9 +2752,12 @@ final class ComposerLocator {
             }
             // Text leaves and editors contain no toolbar indicators. Skip their
             // descendants so a long transcript cannot starve the composer search.
-            if role == kAXTextAreaRole, let editor = makeEditor(current, pane: pane, windowFrame: windowFrame) {
-                scan.editors.append(editor)
-                foundControl = true
+            if role == kAXTextAreaRole {
+                scan.editorCandidates += 1
+                if let editor = makeEditor(current, pane: pane, windowFrame: windowFrame) {
+                    scan.editors.append(editor)
+                    foundControl = true
+                }
             }
             if foundControl, !scan.candidates.isEmpty, !scan.editors.isEmpty {
                 let controls = refreshedControls(scan, windowFrame: windowFrame)
@@ -2331,13 +2782,14 @@ final class ComposerLocator {
         }
         guard scan.pending.isEmpty else { return (nil, scan.hasSecondaryPane) }
         if scan.spatialOnly {
-            scan.spatialOnly = false
-            scan.pending = [(window, .unmarked)]
-            scan.candidates = []
-            scan.editors = []
+            scan.beginFullSearch(in: window)
             return (nil, scan.hasSecondaryPane)
         }
         if scan.rightPaneBoundary == nil { cachedDivider = nil }
+        if !readPass.interrupted {
+            completedEditorScan = PlacementEditorScan(candidates: scan.editorCandidates,
+                accepted: scan.editors.count, secondary: scan.hasSecondaryPane)
+        }
         // Pane dragging can reflow controls while a bounded search is in flight.
         // Refresh both halves of the anchor before pairing them.
         let controls = refreshedControls(scan, windowFrame: windowFrame)
@@ -2381,7 +2833,7 @@ final class ComposerLocator {
     }
 
     private func noteCovered(_ reason: String) {
-        if gapTrace != nil && (reason == "sidebar-at-model" || reason == "sidebar-at-overlay") {
+        if reason == "sidebar-at-model" || reason == "sidebar-at-overlay" || reason == "sidebar-at-question-card" {
             observedSidebarHit = true
         }
         if !sidebarCoverage.hidden { log.notice("Main composer covered: \(reason)") }
@@ -2462,13 +2914,14 @@ final class ComposerLocator {
             default: break
             }
             if sidebarCoverage.hidden && !mainHit { mainHit = belongsToMainWindow(current) }
-            // A retained position may briefly overlap an ordinary toolbar
-            // control, but must never be held over a menu or the side chat.
+            // The old position is probed for occlusion diagnostics only.
             if checking == .retained { continue }
             for _ in 0..<4 {
                 let role = attribute(current, kAXRoleAttribute) as? String ?? ""
                 if interactiveRoles.contains(role),
                    let bounds = self.frame(current), bounds.contains(point) {
+                    if checking == .toolbar, let ring = cachedIndicator, ring.kind == .nativeRing,
+                       CFEqual(current, ring.element), bounds != ring.frame { ringBlockedGap = true }
                     gapBlocks.append("role=\(role), bounds=\(bounds), overlay=\(frame)")
                     gapBlockRects.append(bounds)
                     if role == kAXTextAreaRole || role == kAXTextFieldRole {

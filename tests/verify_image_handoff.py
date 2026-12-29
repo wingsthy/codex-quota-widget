@@ -42,8 +42,29 @@ def check(directory, binary, mode):
     mount = Path("/Volumes") / ("QuotaTest" + token[:12])
     run("hdiutil", "create", "-quiet", "-format", "UDZO", "-srcfolder", image, dmg)
     run("hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint", mount, dmg)
+    def launches():
+        return sorted(p.read_text() for p in root.glob("pid-*"))
+
+    if mode in ("drag-personal", "drag-shared"):
+        # Test the copy/eject/open order without sending Apple Events to Finder.
+        destination = target if mode == "drag-personal" else root / "Shared" / name
+        try:
+            destination.parent.mkdir()
+            run("/usr/bin/ditto", mount / name, destination)
+            run("codesign", "--verify", "--strict", "--deep", destination)
+        finally:
+            run("hdiutil", "detach", "-quiet", mount)
+        assert not launches()
+        run("open", "-W", destination)
+        pid = wait_for(root / "started-2.0.0")
+        assert launches() == ["installed"] and (root / ("pid-" + pid)).is_file()
+        assert not (root / "receipt").exists() and not (root / "Library").exists()
+        assert destination == target or not target.exists()
+        print(mode, launches(), "passed", flush=True)
+        return
+
     try:
-        if mode not in ("fresh", "confirmation", "same-process", "relocated"):
+        if mode not in ("running", "guide", "fresh", "confirmation", "same-process", "relocated", "pending", "stalled"):
             (root / "update").touch()
             if mode in ("replace_failure", "early_exit", "changed_receipt", "one_click", "no_receipt"):
                 (root / mode).touch()
@@ -53,7 +74,41 @@ def check(directory, binary, mode):
             run("open", target)
             previous = wait_for(root / "started-1.0.0")
             (root / "started-1.0.0").unlink()
-        if mode == "relocated":
+        if mode in ("guide", "fresh"):
+            (root / mode).touch()
+            run("open", "-W", mount / name)
+            assert wait_for(root / "choice") == mode
+            if mode == "guide":
+                assert launches() == ["image"] and not target.exists() and not (root / "receipt").exists()
+                print(mode, launches(), "passed", flush=True)
+                return
+        elif mode == "running":
+            make(target, "2.0.0")
+            (root / mode).touch()
+            run("open", target)
+            try:
+                previous = wait_for(root / "ready")
+                run("open", "-n", "-W", mount / name)
+                assert (root / "notice").is_file(), "Ready instance silently swallowed the open"
+                assert (root / "notice").read_text() == "existingIndicator"
+                assert (root / "started-2.0.0").read_text() == previous
+                assert launches() == ["image", "installed"]
+            finally:
+                (root / "release").touch()
+        elif mode == "stalled":
+            make(target, "2.0.0")
+            (root / mode).touch()
+            run("open", target)
+            previous = wait_for(root / "started-2.0.0")
+            start = time.monotonic()
+            try:
+                run("open", "-W", mount / name)
+                assert wait_for(root / "result") == "launchPending"
+                assert time.monotonic() - start < 5
+                assert (root / "started-2.0.0").read_text() == previous
+            finally:
+                (root / "release").touch()
+        elif mode == "relocated":
             # Launch Services runs the same signed app under a temporary path.
             # Supply only the mount origin in the fixture, without touching Gatekeeper.
             make(target, "2.0.0")
@@ -63,9 +118,9 @@ def check(directory, binary, mode):
             run("open", "-W", moved)
             assert not (root / "reentered").exists(), "Installed copy ran setup again"
             assert wait_for(root / "started-2.0.0")
-        elif mode in ("confirmation", "same-process"):
+        elif mode in ("confirmation", "same-process", "pending"):
             (root / "confirmation").touch()
-            if mode == "same-process":
+            if mode in ("same-process", "pending"):
                 (root / mode).touch()
             run("open", mount / name)
             waiting = wait_for(root / "waiting")
@@ -82,9 +137,9 @@ def check(directory, binary, mode):
             assert wait_for(root / "started-2.0.0") != previous
         else:
             run("open", "-W", mount / name)
-        if mode == "relocated":
+        if mode in ("running", "stalled", "relocated"):
             assert not (root / "receipt").exists(), "Ordinary Finder launch created a receipt"
-        elif mode == "same-process":
+        elif mode in ("same-process", "pending"):
             assert not (root / "started-2.0.0").exists(), "Unexpected retry"
         elif mode in ("rollback", "replace_failure", "early_exit", "changed_receipt", "no_receipt"):
             assert wait_for(root / "result") == "restored(true)", (root / "result").read_text()
@@ -99,7 +154,9 @@ def check(directory, binary, mode):
                 assert wait_for(root / "result") == "ready", (root / "result").read_text()
             assert wait_for(root / "receipt") == "2.0.0"
         assert list(target.parent.iterdir()) == [target]
-        print(mode + " passed", flush=True)
+        if mode == "fresh":
+            assert launches() == ["image", "installed"]
+        print(mode, launches(), "passed", flush=True)
         time.sleep(2)
     finally:
         run("hdiutil", "detach", "-quiet", mount)
@@ -111,6 +168,6 @@ if __name__ == "__main__":
         binary = directory / "fixture"
         run("swiftc", "QuotaLanguage.swift", "InstallLifecycle.swift", "QuotaUpdates.swift",
             "QuotaImageInstall.swift", "tests/ImageOpenFixture.swift", "-o", binary)
-        for scenario in ("fresh", "confirmation", "relocated", "same-process", "upgrade", "one_click", "rollback", "replace_failure",
+        for scenario in ("running", "drag-personal", "drag-shared", "guide", "stalled", "pending", "fresh", "confirmation", "relocated", "same-process", "upgrade", "one_click", "rollback", "replace_failure",
                          "early_exit", "changed_receipt", "no_receipt"):
             check(directory, binary, scenario)

@@ -2,9 +2,29 @@ import AppKit
 
 @main
 struct QuotaSettingsWindowTests {
+    // Restrict AX to this disposable test process.
+    private static func hasHistorySetting() -> Bool {
+        func read(_ item: AXUIElement, _ key: String) -> AnyObject? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(item, key as CFString, &value) == .success else { return nil }
+            return value
+        }
+        let app = AXUIElementCreateApplication(getpid())
+        var nodes = read(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        for _ in 0..<160 {
+            guard let node = nodes.popLast() else { break }
+            for key in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+                if read(node, key) as? String == "Record quota history on this Mac" { return true }
+            }
+            nodes.append(contentsOf: read(node, kAXChildrenAttribute) as? [AXUIElement] ?? [])
+        }
+        return false
+    }
+
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        app.finishLaunching()
         let suite = "quota-settings-test-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -27,8 +47,11 @@ struct QuotaSettingsWindowTests {
             precondition(QuotaPreferences(defaults: defaults).updateFrequency == frequency)
             precondition(defaults.bool(forKey: "quotaAutoCheckUpdates") == (frequency != .never))
         }
-        let preferences = QuotaPreferencesWindow(preferences: QuotaPreferences(defaults: defaults),
-            mode: .composer, updates: QuotaUpdates(defaults: defaults), save: { _ in },
+        var input = QuotaPreferences(defaults: defaults)
+        input.language = .english
+        var saves = 0
+        let preferences = QuotaPreferencesWindow(preferences: input,
+            mode: .composer, updates: QuotaUpdates(defaults: defaults), save: { _ in saves += 1 },
             changeMode: { _ in }, changeStartup: { _ in }, appearance: {}, status: {},
             pause: { _ in }, diagnostics: {}, clearHistory: {})
         let diagnostics = QuotaDiagnosticsWindow(language: .english, capture: PlacementRecoveryCapture())
@@ -48,6 +71,15 @@ struct QuotaSettingsWindowTests {
                 failures += 1
             }
             if controller === preferences {
+                preferences.showQuotaSettings()
+                let deadline = Date().addingTimeInterval(2)
+                while !hasHistorySetting() && Date() < deadline {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                }
+                if !hasHistorySetting() || saves != 0 || QuotaPreferences(defaults: defaults).historyEnabled {
+                    print("The history shortcut must open Quota settings without changing any preference.")
+                    failures += 1
+                }
                 preferences.showUpdateDetails()
                 RunLoop.current.run(until: Date().addingTimeInterval(0.1))
                 if window.contentView?.bounds.size != expected { failures += 1 }

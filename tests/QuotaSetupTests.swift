@@ -352,23 +352,116 @@ struct QuotaSetupTests {
         precondition(model.creditCount == 1 && model.canReadCredits)
     }
 
-    private static func testGatewayUsage() throws {
-        let valid = QuotaGateway.dashboard("https://gateway.example:8443/dashboard")!
-        precondition(QuotaGateway.endpoint(for: valid)?.absoluteString == "https://gateway.example:8443/v1/usage")
-        for address in ["http://gateway.example", "https://user:password@gateway.example", "https://gateway.example/?key=abc", "https://gateway.example/#token"] {
-            precondition(QuotaGateway.dashboard(address) == nil)
+    private static func testCycleComparison() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func overview(_ percent: Int?, minutes: Int? = 10_080, left: TimeInterval? = 160 * 3600,
+                      cached: Bool = false, recording: Bool = false, apiKey: Bool = false) -> QuotaSetupOverview {
+            let item = QuotaWindow(bucket: "codex", label: nil, window_minutes: minutes,
+                                   remaining_percent: percent, resets_at: left.map { now.timeIntervalSince1970 + $0 })
+            let snapshot = QuotaSnapshot(status: "ok", fetched_at: now.timeIntervalSince1970, windows: [item])
+            return QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                                      snapshot: snapshot, cached: cached, apiKeyBilling: apiKey, now: now,
+                                      historyEnabled: recording)
         }
-        func rows(_ json: String) throws -> [(String, String)] {
-            try JSONDecoder().decode(QuotaGateway.Usage.self, from: Data(json.utf8)).rows(in: .english)
+        let week = overview(69)
+        let stats = week.windows[0].cycle
+        precondition(stats?.used == 31 && stats?.elapsed == 4 && stats?.difference == 27)
+        precondition(stats?.paceLabel(in: .english) == "27 pts above pace")
+        precondition(stats?.paceLabel(in: .chinese) == "用量超前 27 个百分点")
+        let five = overview(80, minutes: 300, left: 2.5 * 3600).windows[0].cycle
+        precondition(five?.elapsed == 50 && five?.difference == -30)
+        precondition(five?.paceLabel(in: .english) == "30 pts below pace")
+        precondition(five?.paceLabel(in: .chinese) == "用量低于进度 30 个百分点")
+        precondition(overview(96).windows[0].cycle?.paceLabel(in: .english) == "On pace")
+        precondition(overview(95).windows[0].cycle?.paceLabel(in: .english) == "1 pt above pace")
+        precondition(overview(0).windows[0].cycle?.used == 100)
+        precondition(overview(100).windows[0].cycle?.used == 0)
+        precondition(overview(42, left: nil).windows[0].cycle == nil)
+        precondition(overview(42, minutes: nil).windows[0].cycle == nil)
+        precondition(overview(42, minutes: 0).windows[0].cycle == nil)
+        precondition(overview(42, minutes: 300, left: 7 * 3600).windows[0].cycle == nil)
+        precondition(overview(nil).windows[0].cycle == nil)
+        for seconds in [0.0, -1.0] {
+            let expired = overview(18, left: seconds)
+            precondition(expired.windows[0].cycle == nil && !expired.offersHistorySettings)
         }
-        let wallet = try rows(#"{"balance":0}"#)
-        precondition(wallet.count == 1 && wallet[0].0 == "Wallet balance" && wallet[0].1.contains("0"))
-        let cap = try rows(#"{"mode":"quota_limited","status":"quota_exhausted","quota":{"remaining":0,"used":12,"limit":12}}"#)
-        precondition(cap.map { $0.0 } == ["Status", "Remaining quota", "Used", "Limit"])
-        let plan = try rows(#"{"subscription":{"weekly_usage_usd":2,"weekly_limit_usd":8},"balance":99}"#)
-        precondition(plan.count == 1 && plan[0].0 == "This week")
-        let missing = try rows("{}")
-        precondition(missing.isEmpty)
+        precondition(week.offersHistorySettings)
+        precondition(!overview(69, recording: true).offersHistorySettings)
+        precondition(!overview(69, cached: true).offersHistorySettings)
+        precondition(!overview(nil).offersHistorySettings)
+        let api = overview(69, apiKey: true)
+        precondition(api.windows.isEmpty && api.resetsAvailable == nil && !api.offersHistorySettings)
+        print("Status cycle, pace, missing dates, reset, API key and local history privacy passed")
+    }
+
+    private static func testStatusPeriodsAndFreshness() {
+        let time = 1_900_000_000.0
+        let now = Date(timeIntervalSince1970: time)
+        let model = QuotaSetupPresentation()
+        func view(_ policy: QuotaDisplayPolicy = .fiveHour, drift: Double = 0, account: String = "a",
+                  sync: Bool = false, credits: Int? = 2, cached: Bool = false) -> QuotaSetupOverview {
+            let items = [
+                QuotaWindow(bucket: "codex", label: nil, window_minutes: 10_080, remaining_percent: 42, resets_at: time + 280_800 + drift),
+                QuotaWindow(bucket: "codex", label: nil, window_minutes: 300, remaining_percent: 80, resets_at: time + 7_200),
+                QuotaWindow(bucket: "secondary", label: "Extra", window_minutes: 300, remaining_percent: 1, resets_at: time + 9_000)
+            ]
+            let snapshot = QuotaSnapshot(status: "ok", fetched_at: time, windows: items, plan_type: "plus",
+                reset_credits_available: credits, usage_request_id: 2, usage_account_key: String(repeating: account, count: 64))
+            return QuotaSetupOverview(trusted: true, codexActive: true, aligned: true, obstructed: false,
+                snapshot: snapshot, cached: cached, now: now, historyEnabled: true, checkingAccount: sync, policy: policy)
+        }
+        for (preference, expected) in [(QuotaDisplayPolicy.automatic, 42), (.weekly, 42), (.dual, 80),
+                                       (.fiveHour, 80), (.lowest, 42)] {
+            model.update(view(preference), now: now)
+            precondition(model.statusWindow?.quotaPercent == expected, "Respect the saved period within the primary bucket")
+        }
+        model.update(view(), now: now)
+        model.inspectPeriod(0)
+        model.statusPage = .analysis
+        model.update(view(drift: 1), now: now)
+        guard model.statusWindow?.quotaPercent == 42, model.statusPage == .analysis else {
+            fputs("A minor reset-time correction must not dismiss an open analysis or switch the selected period.\n", stderr)
+            exit(1)
+        }
+        model.update(view(drift: 604_800), now: now)
+        precondition(model.statusWindow?.quotaPercent == 80 && model.statusPage == .home)
+        model.inspectPeriod(0)
+        model.update(view(drift: 604_800, account: "b"), now: now)
+        precondition(model.statusWindow?.quotaPercent == 80 && model.statusPage == .home)
+        model.inspectPeriod(0)
+        model.statusPage = .analysis
+        model.update(view(sync: true), now: now)
+        precondition(model.statusPage == .home && model.statusWindow == nil)
+        precondition(model.overview.updatedAt == nil && model.overview.planTitle == nil && model.overview.resetsAvailable == nil)
+        model.update(view(), now: now)
+        model.inspectPeriod(2)
+        model.resetStatusNavigation()
+        precondition(model.statusWindow?.quotaPercent == 80 && model.statusPage == .home)
+        model.inspectPeriod(1_000)
+        precondition(model.statusWindow?.quotaPercent == 80)
+
+        let earlier = QuotaResetCredit(expiresAt: Int(time) + 172_800)
+        let later = QuotaResetCredit(expiresAt: Int(time) + 864_000)
+        model.prepareCreditDetails(now: now) {
+            model.finishCreditDetails($0, result: .loaded([later, earlier]), now: now)
+        }
+        precondition(model.statusCreditSummary(at: now).contains("最早 2 天后到期"))
+        model.update(view(cached: true), now: now)
+        precondition(!model.statusCreditSummary(at: now).contains("到期"))
+        model.update(view(credits: 0), now: now)
+        precondition(model.statusCreditSummary(at: now) == "0 张")
+        model.update(view(credits: nil), now: now)
+        precondition(!model.statusCreditSummary(at: now).contains("0 张"))
+        model.statusWindowOpen = true
+        model.prepareCreditDetails(now: now) {
+            model.finishCreditDetails($0, result: .failed, now: now)
+        }
+        precondition(model.statusCreditSummary(at: now) == "暂不可用")
+        model.prepareCreditDetails(now: now) {
+            model.finishCreditDetails($0, result: .loaded(nil), now: now)
+        }
+        precondition(model.statusCreditSummary(at: now) == "未提供")
+        print("Status policy, reset correction, account isolation, cache and reset summary passed")
     }
 
     static func main() throws {
@@ -401,7 +494,8 @@ struct QuotaSetupTests {
         testPrefetchAccountChange()
         testCreditTimeoutRecovery()
         testCreditRetriesAndIndependentExpiry()
-        try testGatewayUsage()
+        testCycleComparison()
+        testStatusPeriodsAndFreshness()
         testRecoveryControls()
         testInstallationMessages()
         try testLaunchReportRetry()
@@ -477,7 +571,31 @@ struct QuotaSetupTests {
         precondition(!QuotaSetupInvitation.useMenuOverview(distribution: .direct, mode: .menuBar, statusRequested: true))
         precondition(!QuotaSetupInvitation.useMenuOverview(distribution: .direct, mode: .both, statusRequested: false))
         precondition(!QuotaSetupInvitation.useMenuOverview(distribution: .legacy, mode: .menuBar, statusRequested: false))
+        let finder = QuotaSetupInvitation.needsFirstWindow
+        precondition(finder(.direct, .menuBar, false, false))
+        precondition(!finder(.direct, .menuBar, true, false))
+        precondition(!finder(.direct, .menuBar, false, true))
+        precondition(!finder(.legacy, .menuBar, false, false))
+        precondition(!finder(.direct, .composer, false, false))
         let handoff = [QuotaLaunchStatus.prefix + UUID().uuidString]
+        // Do not dismiss the only visible confirmation on a switch to System Settings.
+        for fromImage in [false, true] {
+            let entry = QuotaSetupInvitation.presentation(arguments: fromImage ? handoff : [], defaults: defaults,
+                preview: false, automaticLaunch: fromImage, imageHandoff: fromImage, firstInstall: true)
+            precondition(entry == .firstRun, "A fresh install must open a persistent window")
+        }
+        precondition(QuotaSetupInvitation.presentation(arguments: [], defaults: defaults, preview: true,
+            automaticLaunch: false, firstInstall: true) == .silent)
+        precondition(QuotaSetupInvitation.presentation(arguments: ["--show-setup"], defaults: defaults, preview: false,
+            automaticLaunch: false, firstInstall: true) == .status)
+        precondition(QuotaSetupInvitation.presentation(arguments: [], defaults: defaults, preview: false,
+            automaticLaunch: true) == .silent)
+        precondition(QuotaSetupInvitation.presentation(arguments: [], defaults: defaults, preview: false,
+            automaticLaunch: false) == .status)
+        precondition(QuotaSetupInvitation.showInstanceIssue(distribution: .direct, arguments: [], automaticLaunch: false))
+        precondition(!QuotaSetupInvitation.showInstanceIssue(distribution: .legacy, arguments: [], automaticLaunch: false))
+        precondition(!QuotaSetupInvitation.showInstanceIssue(distribution: .direct, arguments: [], automaticLaunch: true))
+        precondition(!QuotaSetupInvitation.showInstanceIssue(distribution: .direct, arguments: handoff, automaticLaunch: false))
         let screens = [CGRect(x: -1200, y: 0, width: 1200, height: 800), CGRect(x: 0, y: 0, width: 1440, height: 900)]
         precondition(!QuotaSetupInvitation.usableMenuAnchor(nil, on: screens))
         precondition(!QuotaSetupInvitation.usableMenuAnchor(.zero, on: screens))

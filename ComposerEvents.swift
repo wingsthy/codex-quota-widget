@@ -83,6 +83,7 @@ struct ComposerEventBatch {
     private var entries: [(String, Int)] = []
     private(set) var count = 0
     private(set) var latestLayoutAt: TimeInterval?
+    private(set) var windowGeometryNotified = false
     private(set) var menuOpened = false
     private(set) var menuClosed = false
     mutating func record(_ name: String, at time: TimeInterval) {
@@ -90,6 +91,7 @@ struct ComposerEventBatch {
         count += 1
         if entries.count < 12 { entries.append(entry) }
         else { entries[11] = entry }
+        if name == kAXMovedNotification || name == kAXResizedNotification { windowGeometryNotified = true }
         if name == kAXMenuOpenedNotification { menuOpened = true }
         if name == kAXMenuClosedNotification { menuClosed = true }
         switch name {

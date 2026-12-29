@@ -21,7 +21,44 @@ struct QuotaFeedTests {
         }
     }
 
+    static func testTimeoutPathChanges() {
+        var path = QuotaFeed.RetryPath()
+        precondition(path.observe(available: true, interfaces: [14, 25]) == .unchanged)
+        precondition(path.observe(available: true, interfaces: [25, 14, 14]) == .unchanged)
+        precondition(path.observe(available: true, interfaces: [14]) == .settle)
+        precondition(path.observe(available: false, interfaces: [14]) == .cancel)
+        precondition(path.observe(available: true, interfaces: []) == .unchanged)
+        precondition(path.observe(available: true, interfaces: [14, 26]) == .settle)
+        precondition(path.observe(available: true, interfaces: [14, 26]) == .unchanged)
+        precondition(path.observe(available: true, interfaces: [14, 27]) == .settle)
+        var offline = QuotaFeed.RetryPath()
+        precondition(offline.observe(available: false, interfaces: []) == .unchanged)
+        precondition(offline.observe(available: true, interfaces: [14]) == .settle)
+
+        func token(_ message: String, _ stage: String, _ id: Int) -> Int? {
+            QuotaFeed.decodeFailureRecord(Data("""
+            {"status":"unavailable","message":"\(message)","stage":"\(stage)","path_retry_id":\(id)}
+            """.utf8)).pathRetryID
+        }
+        precondition(token("读取额度超时", "read", 41) == 41)
+        precondition(token("读取额度超时", "initialize", 42) == nil)
+        precondition(token("读取额度超时", "read", 0) == nil)
+        precondition(token("Codex 额度接口限流", "read", 43) == nil)
+        guard case .retryDelay(let delay) = QuotaFeed.decodeRecord(Data(
+            #"{"type":"quota_retry_delay","retry_in_seconds":12.5}"#.utf8)) else {
+            preconditionFailure("Rescheduled retries should update the existing estimate")
+        }
+        precondition(delay == 12.5)
+        for value in ["-1", "999", "true", "null"] {
+            guard case .diagnostic(nil) = QuotaFeed.decodeRecord(Data(
+                "{\"type\":\"quota_retry_delay\",\"retry_in_seconds\":\(value)}".utf8)) else {
+                preconditionFailure("Invalid retry estimates must not change the last read")
+            }
+        }
+    }
+
     static func main() {
+        testTimeoutPathChanges()
         testRefreshDuringCreditRead()
         precondition(QuotaFeed.retryDelay(active: true, launchedAt: 10, now: 11) == 29)
         precondition(QuotaFeed.retryDelay(active: true, launchedAt: 10, now: 39.5) == 0.5)
@@ -360,6 +397,13 @@ struct QuotaFeedTests {
         }
         precondition(reading.failure?.presentation?.label == "读取超时")
         reading.update(.snapshot(snapshot(55, at: 110, reset: 1200)), uptime: 10)
+        let now = Date(timeIntervalSince1970: 114)
+        reading.update(.retryDelay(10), uptime: 11)
+        precondition(reading.estimatedRetry(at: now, uptime: 11) == nil)
+        reading.update(.failure(retainPrevious: true, reason: .timeout, retryDelay: 54), uptime: 12)
+        reading.update(.retryDelay(22), uptime: 14)
+        precondition(reading.estimatedRetry(at: now, uptime: 14) == now.addingTimeInterval(22))
+        precondition(reading.failure == .timeout && reading.snapshot?.fetched_at == 110)
         reading.update(.failure(retainPrevious: true), uptime: 15)
         reading.update(.failure(retainPrevious: true), uptime: 100)
         guard case .available(let old, cached: true) = reading.display(now: 609, uptime: 509) else {
