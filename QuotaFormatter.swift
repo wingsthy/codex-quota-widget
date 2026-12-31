@@ -373,18 +373,19 @@ enum QuotaFormatter {
         if let icon = menuBarRings.object(forKey: key) { return icon }
         let size = menuBarGauge?.size ?? NSSize(width: 15, height: 15)
         let image = NSImage(size: size, flipped: true) { bounds in
-            let width: CGFloat = low ? 2.5 : 2
+            let width: CGFloat = low ? 3 : 2.5
             // Align noon to a pixel boundary even when the symbol canvas is an odd size.
             let radius = min(7, floor(min(bounds.width, bounds.height) / 2)) - width / 2
             let ring = NSRect(x: floor(bounds.midX) - radius, y: floor(bounds.midY) - radius,
                               width: 2 * radius, height: 2 * radius)
-            let ink: NSColor = low ? .systemRed : .black
+            let ink: NSColor = low ? .systemRed : (percent < 30 ? .systemOrange : .systemGreen)
             QuotaRing.draw(percent, in: ring, lineWidth: width,
                            trackColor: percent == 0 ? ink : ink.withAlphaComponent(0.25),
                            progressColor: { _ in ink })
             return true
         }
-        image.isTemplate = !low
+        // Template tinting would replace the quota color with the menu bar's text color.
+        image.isTemplate = false
         if let gauge = menuBarGauge { image.alignmentRect = gauge.alignmentRect }
         menuBarRings.setObject(image, forKey: key)
         return image

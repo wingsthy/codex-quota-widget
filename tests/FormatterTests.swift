@@ -53,8 +53,9 @@ struct FormatterTests {
             QuotaDisplay(percentText: "\(value)%", resetText: "", detailText: "", titleText: "", remainingPercent: value)
         }
         for scale in [1, 2] {
-            func render(_ percent: Int) -> NSBitmapImageRep {
-                let icon = QuotaFormatter.menuBarIcon([entry(percent)])!
+            func render(_ percent: Int, secondary: Int? = nil) -> NSBitmapImageRep {
+                let entries = [entry(percent)] + (secondary.map { [entry($0)] } ?? [])
+                let icon = QuotaFormatter.menuBarIcon(entries)!
                 let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(icon.size.width) * scale,
                     pixelsHigh: Int(icon.size.height) * scale, bitsPerSample: 8, samplesPerPixel: 4,
                     hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 32)!
@@ -65,7 +66,6 @@ struct FormatterTests {
                 icon.draw(in: NSRect(origin: .zero, size: icon.size), from: .zero, operation: .copy, fraction: 1)
                 return image
             }
-            // macOS tints template images using their alpha channel.
             let full = render(100), first = render(99), second = render(98), half = render(50)
             let x = Int(full.size.width / 2) * scale, y = Int(full.size.height / 2) * scale
             func alpha(_ image: NSBitmapImageRep, _ dx: Int, _ dy: Int) -> CGFloat {
@@ -80,6 +80,37 @@ struct FormatterTests {
                 exit(1)
             }
             let tiny = render(1), zero = render(0)
+            // Measure the visible stroke, including antialiasing, without changing the outside diameter.
+            func thickness(_ image: NSBitmapImageRep) -> CGFloat {
+                (0..<(image.pixelsWide - x)).reduce(CGFloat.zero) { $0 + alpha(image, $1, 0) } / CGFloat(scale)
+            }
+            guard abs(thickness(full) - 2.5) < 0.2, abs(thickness(zero) - 3) < 0.2 else {
+                print("FAIL: \(scale)x menu bar line widths were \(thickness(full)), \(thickness(zero))")
+                exit(1)
+            }
+            func checkInk(_ image: NSBitmapImageRep, _ expected: NSColor, _ label: String) {
+                let color = expected.usingColorSpace(.sRGB)!
+                for row in 0..<image.pixelsHigh {
+                    for column in 0..<image.pixelsWide {
+                        let pixel = image.colorAt(x: column, y: row)!.usingColorSpace(.sRGB)!
+                        if pixel.alphaComponent > 0.9,
+                           abs(pixel.redComponent - color.redComponent) < 0.05,
+                           abs(pixel.greenComponent - color.greenComponent) < 0.05,
+                           abs(pixel.blueComponent - color.blueComponent) < 0.05 { return }
+                    }
+                }
+                print("FAIL: \(scale)x menu bar ink at \(label)")
+                exit(1)
+            }
+            checkInk(full, .systemGreen, "100%")
+            checkInk(render(30), .systemGreen, "30%")
+            checkInk(render(29), .systemOrange, "29%")
+            checkInk(render(11), .systemOrange, "11%")
+            checkInk(render(10), .systemRed, "10%")
+            checkInk(tiny, .systemRed, "1%")
+            checkInk(zero, .systemRed, "0%")
+            checkInk(render(50, secondary: 10), .systemRed, "secondary warning")
+            checkInk(render(50), .systemGreen, "warning cleared")
             precondition(alpha(tiny, 0, top) > 0.8 && alpha(tiny, 0, -top) < 0.45)
             let exhausted = zero.colorAt(x: x, y: y - top)!.usingColorSpace(.sRGB)!
             precondition(exhausted.alphaComponent > 0.9 && exhausted.redComponent > exhausted.greenComponent)
@@ -175,7 +206,7 @@ struct FormatterTests {
                 let icon = QuotaFormatter.menuBarIcon(entries)
                 precondition(icon != nil && icon !== regularIcon)
                 precondition(QuotaFormatter.menuBarIcon(entries) === icon, "Unchanged quota should reuse the current icon")
-                precondition(icon?.isTemplate == (percent > 10))
+                precondition(icon?.isTemplate == false, "AppKit must preserve the percentage ring color")
                 precondition(icon?.size == regularIcon?.size, "A low-quota icon must not move the percentage")
                 let title = QuotaFormatter.menuBarTitle(entries)
                 check(title.string, entries.map(\.percentText).joined(separator: " / "), "menu bar percentages")
@@ -194,7 +225,7 @@ struct FormatterTests {
             }
         }
         let recovered = QuotaFormatter.menuBarIcon([ordered[0]])
-        precondition(recovered?.isTemplate == true && recovered !== regularIcon)
+        precondition(recovered?.isTemplate == false && recovered !== regularIcon)
         precondition(QuotaFormatter.menuBarIcon(ordered) === recovered, "The first percentage sets the ring length")
         precondition(QuotaFormatter.menuBarIcon([ordered[1], ordered[0]]) !== recovered)
         precondition(QuotaFormatter.menuBarIcon([QuotaFormatter.missingFiveHour(in: .english)]) === regularIcon)
